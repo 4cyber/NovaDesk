@@ -1,0 +1,42 @@
+# Python (vecchio server)
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.env
+venv/
+.venv/
+env/
+ENV/
+
+# Configurazione locale del vecchio server Python (contiene la password)
+novadesk_config.json
+
+# Node & Tauri
+client/node_modules/
+client/dist/
+client/dist-ssr/
+client/src-tauri/target/
+client/src-tauri/gen/schemas/
+*.log
+
+# Pacchetti compilati fuori da target/
+*.AppImage
+*.deb
+*.rpm
+*.msi
+*.dmg
+
+# Software di terze parti scaricato per confronto (non redistribuibile)
+anydesk-*/
+
+# Claude Code (impostazioni locali)
+.claude/settings.local.json
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

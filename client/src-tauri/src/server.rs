@@ -1,0 +1,724 @@
+use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
+use rand::Rng;
+use axum::{
+    Router,
+    routing::{get, post},
+    extract::{
+        State,
+        ws::{WebSocketUpgrade, WebSocket, Message},
+    },
+    response::{Html, IntoResponse, Json},
+};
+use futures_util::{StreamExt, SinkExt};
+use tokio::sync::{mpsc, watch, Notify};
+use xcap::Monitor;
+
+use crate::input::InputController;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostConfig {
+    pub device_id: String,
+    pub password: String,
+    pub host_ip: String,
+    pub port: u16,
+    pub allow_mouse_keyboard: bool,
+    pub allow_clipboard: bool,
+    pub allow_file_transfer: bool,
+}
+
+#[derive(Deserialize)]
+pub struct UpdatePermissionsPayload {
+    pub allow_mouse_keyboard: Option<bool>,
+    pub allow_clipboard: Option<bool>,
+    pub allow_file_transfer: Option<bool>,
+}
+
+pub struct AppState {
+    pub config: RwLock<HostConfig>,
+    pub input: InputController,
+}
+
+pub fn get_local_ip() -> String {
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                let ip = addr.ip().to_string();
+                if ip != "0.0.0.0" {
+                    return ip;
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+pub fn generate_device_id() -> String {
+    let mut rng = rand::rng();
+    let n1: u32 = rng.random_range(100..999);
+    let n2: u32 = rng.random_range(100..999);
+    let n3: u32 = rng.random_range(100..999);
+    format!("{}-{}-{}", n1, n2, n3)
+}
+
+pub fn generate_password() -> String {
+    let mut rng = rand::rng();
+    const CHARSET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    (0..6)
+        .map(|_| {
+            let idx = rng.random_range(0..CHARSET.len());
+            CHARSET[idx] as char
+        })
+        .collect()
+}
+
+pub fn create_initial_state() -> Arc<AppState> {
+    let ip = get_local_ip();
+    let device_id = generate_device_id();
+    let password = generate_password();
+
+    Arc::new(AppState {
+        config: RwLock::new(HostConfig {
+            device_id,
+            password,
+            host_ip: ip,
+            port: 7860,
+            allow_mouse_keyboard: true,
+            allow_clipboard: true,
+            allow_file_transfer: true,
+        }),
+        input: InputController::new(),
+    })
+}
+
+// HTTP Handlers
+async fn handle_index() -> impl IntoResponse {
+    const HTML: &str = include_str!("../../../static/index.html");
+    Html(HTML)
+}
+
+async fn handle_get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut cfg = state.config.read().unwrap().clone();
+    cfg.host_ip = get_local_ip();
+    Json(cfg)
+}
+
+async fn handle_regen_password(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let new_pass = generate_password();
+    state.config.write().unwrap().password = new_pass.clone();
+    Json(serde_json::json!({ "password": new_pass }))
+}
+
+async fn handle_update_permissions(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<UpdatePermissionsPayload>,
+) -> impl IntoResponse {
+    let mut cfg = state.config.write().unwrap();
+    if let Some(mk) = payload.allow_mouse_keyboard {
+        cfg.allow_mouse_keyboard = mk;
+    }
+    if let Some(c) = payload.allow_clipboard {
+        cfg.allow_clipboard = c;
+    }
+    if let Some(ft) = payload.allow_file_transfer {
+        cfg.allow_file_transfer = ft;
+    }
+    Json(serde_json::json!({ "success": true }))
+}
+
+// WebSocket handler
+async fn handle_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(|socket| handle_ws_session(socket, state))
+}
+
+/// Frames sent but not yet acknowledged by the viewer. Two keeps the link busy
+/// (one frame decoding, one in transit) without building up latency.
+const MAX_IN_FLIGHT: usize = 2;
+/// Viewers that stop acknowledging (or never do) get frames again after this long.
+const ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// Minimum interval between two screen grabs in the fallback capture loop (~60 FPS cap).
+const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Ack-based flow control between the streaming task and the viewer.
+struct FlowControl {
+    in_flight: AtomicUsize,
+    notify: Notify,
+}
+
+impl FlowControl {
+    fn new() -> Self {
+        Self { in_flight: AtomicUsize::new(0), notify: Notify::new() }
+    }
+
+    fn sent(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn ack(&self) {
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        while current > 0 {
+            match self.in_flight.compare_exchange_weak(current, current - 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    async fn wait_slot(&self) {
+        while self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
+            if tokio::time::timeout(ACK_TIMEOUT, self.notify.notified()).await.is_err() {
+                self.in_flight.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Quality settings shared between the receive loop and the streaming task.
+struct StreamSettings {
+    quality: AtomicU8,
+    scale_permille: AtomicU32,
+    version: AtomicU32,
+}
+
+impl StreamSettings {
+    fn new(quality: u8, scale: f32) -> Self {
+        Self {
+            quality: AtomicU8::new(quality),
+            scale_permille: AtomicU32::new((scale * 1000.0) as u32),
+            version: AtomicU32::new(0),
+        }
+    }
+
+    fn get(&self) -> (u8, f32) {
+        (
+            self.quality.load(Ordering::Relaxed),
+            self.scale_permille.load(Ordering::Relaxed) as f32 / 1000.0,
+        )
+    }
+
+    fn update(&self, quality: Option<u8>, scale: Option<f32>) {
+        if let Some(q) = quality {
+            self.quality.store(q.clamp(10, 100), Ordering::Relaxed);
+        }
+        if let Some(s) = scale {
+            self.scale_permille.store((s.clamp(0.1, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+        }
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn version(&self) -> u32 {
+        self.version.load(Ordering::Acquire)
+    }
+}
+
+/// Desktop rectangle of the monitor being streamed.
+#[derive(Clone, Copy)]
+struct ScreenGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn pick_monitor() -> Option<Monitor> {
+    let monitors = Monitor::all().unwrap_or_default();
+    let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
+    monitors.into_iter().nth(primary)
+}
+
+fn monitor_geometry() -> ScreenGeometry {
+    match pick_monitor() {
+        Some(m) => ScreenGeometry {
+            x: m.x().unwrap_or(0),
+            y: m.y().unwrap_or(0),
+            width: m.width().unwrap_or(1920),
+            height: m.height().unwrap_or(1080),
+        },
+        None => ScreenGeometry { x: 0, y: 0, width: 1920, height: 1080 },
+    }
+}
+
+async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>) {
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+
+    let expected_password = {
+        state.config.read().unwrap().password.clone()
+    };
+
+    let geometry = tokio::task::spawn_blocking(monitor_geometry)
+        .await
+        .unwrap_or(ScreenGeometry { x: 0, y: 0, width: 1920, height: 1080 });
+
+    // Matches the viewer's default "balanced" profile
+    let settings = Arc::new(StreamSettings::new(65, 0.75));
+    let flow = Arc::new(FlowControl::new());
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    // Outbound WebSocket messages (small buffer: frames must never queue up)
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(2);
+
+    let mut forwarder_handle = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ws_sender.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut streamer_handle: Option<tokio::task::JoinHandle<()>> = None;
+
+    // Main receive loop for incoming WebSocket messages
+    while let Some(Ok(msg)) = ws_receiver.next().await {
+        let Message::Text(text) = msg else {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+        if msg_type == "auth" {
+            if authenticated.load(Ordering::Relaxed) {
+                continue;
+            }
+            let pass = val.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            if !expected_password.is_empty() && pass != expected_password {
+                let res = serde_json::json!({
+                    "type": "auth_result",
+                    "success": false,
+                    "message": "Password non valida"
+                });
+                let _ = out_tx.send(Message::Text(res.to_string().into())).await;
+                break;
+            }
+
+            authenticated.store(true, Ordering::Relaxed);
+            let res = serde_json::json!({
+                "type": "auth_result",
+                "success": true,
+                "width": geometry.width,
+                "height": geometry.height
+            });
+            let _ = out_tx.send(Message::Text(res.to_string().into())).await;
+
+            streamer_handle = Some(tokio::spawn(run_streamer(
+                state.clone(),
+                out_tx.clone(),
+                settings.clone(),
+                flow.clone(),
+                stop_rx.clone(),
+                geometry,
+            )));
+            continue;
+        }
+
+        if !authenticated.load(Ordering::Relaxed) {
+            continue;
+        }
+
+        match msg_type {
+            "ack" | "frame_ack" => flow.ack(),
+            "set_quality" => {
+                let quality = val.get("quality").and_then(|v| v.as_u64()).map(|q| q.min(100) as u8);
+                let scale = val.get("scale").and_then(|v| v.as_f64()).map(|s| s as f32);
+                settings.update(quality, scale);
+            }
+            _ => {
+                if !state.config.read().unwrap().allow_mouse_keyboard {
+                    continue;
+                }
+                let input = &state.input;
+                let str_field = |name: &str| val.get(name).and_then(|v| v.as_str()).unwrap_or("");
+                let button = || val.get("button").and_then(|v| v.as_i64()).unwrap_or(0);
+                match msg_type {
+                    "mouse_move" => {
+                        let norm_x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let norm_y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        input.move_mouse_normalized(
+                            norm_x,
+                            norm_y,
+                            (geometry.x, geometry.y),
+                            (geometry.width, geometry.height),
+                        );
+                    }
+                    "mouse_move_relative" => {
+                        let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        input.move_mouse_relative(dx.round() as i32, dy.round() as i32);
+                    }
+                    "mouse_down" => input.mouse_down(button()),
+                    "mouse_up" => input.mouse_up(button()),
+                    "mouse_click" => input.mouse_click(button()),
+                    "mouse_wheel" => {
+                        let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
+                        input.mouse_wheel(delta_y);
+                    }
+                    "key_down" => input.key_down(str_field("code"), str_field("key")),
+                    "key_up" => input.key_up(str_field("code"), str_field("key")),
+                    "text_input" => input.text_input(str_field("text")),
+                    "special_key" => input.special_key(str_field("key")),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Let the streamer release the screen cast session cleanly before giving up on it
+    authenticated.store(false, Ordering::Relaxed);
+    let _ = stop_tx.send(true);
+    if let Some(mut h) = streamer_handle {
+        if tokio::time::timeout(Duration::from_secs(3), &mut h).await.is_err() {
+            h.abort();
+        }
+    }
+    // Flush pending messages (e.g. a failed auth_result) before closing
+    drop(out_tx);
+    if tokio::time::timeout(Duration::from_secs(1), &mut forwarder_handle).await.is_err() {
+        forwarder_handle.abort();
+    }
+}
+
+/// Resolves when the session asks the streamer to stop.
+async fn stopped(stop_rx: &mut watch::Receiver<bool>) {
+    let _ = stop_rx.wait_for(|stop| *stop).await;
+}
+
+async fn run_streamer(
+    state: Arc<AppState>,
+    out_tx: mpsc::Sender<Message>,
+    settings: Arc<StreamSettings>,
+    flow: Arc<FlowControl>,
+    mut stop_rx: watch::Receiver<bool>,
+    geometry: ScreenGeometry,
+) {
+    println!("🎬 [NovaDesk Stream] Client autenticato! Avvio live video stream...");
+
+    #[cfg(target_os = "linux")]
+    {
+        let is_wayland = std::env::var("XDG_SESSION_TYPE").map(|v| v == "wayland").unwrap_or(false);
+        if is_wayland {
+            let (q, s) = settings.get();
+            match crate::screencast::MutterScreenCastStream::start(q, s).await {
+                Ok(stream) => {
+                    run_wayland_stream(stream, &state, &out_tx, &settings, &flow, &mut stop_rx, geometry).await;
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("ℹ️ [NovaDesk Stream] Mutter ScreenCast non disponibile ({}), fallback a standard capture", e);
+                }
+            }
+        }
+    }
+
+    // Fallback streaming loop (Windows / Linux X11)
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = std::process::Command::new("gsettings");
+        crate::screencast::use_host_environment(&mut cmd);
+        let _ = cmd.args(["set", "org.gnome.desktop.sound", "event-sounds", "false"]).output();
+    }
+
+    let mut last_hash: u64 = 0;
+    let mut seen_version = settings.version();
+    let mut last_capture = Instant::now() - MIN_CAPTURE_INTERVAL;
+
+    loop {
+        tokio::select! {
+            _ = flow.wait_slot() => {}
+            _ = stopped(&mut stop_rx) => break,
+        }
+
+        let wait = MIN_CAPTURE_INTERVAL.saturating_sub(last_capture.elapsed());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        last_capture = Instant::now();
+
+        let version = settings.version();
+        if version != seen_version {
+            // New quality: force a frame even if the screen did not change
+            seen_version = version;
+            last_hash = 0;
+        }
+        let (q, s) = settings.get();
+        let input_state = state.clone();
+
+        let frame_result = tokio::task::spawn_blocking(move || {
+            let cursor = input_state.input.cursor_position();
+            capture_and_encode(geometry, cursor, q, s, last_hash)
+        }).await;
+
+        match frame_result {
+            Ok(Ok(Some((bytes, hash)))) => {
+                last_hash = hash;
+                if out_tx.send(Message::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+                flow.sent();
+            }
+            // Screen unchanged since the last frame: nothing to send
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                eprintln!("⚠️ [NovaDesk Stream] Errore cattura/codifica frame: {}", e);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => {
+                eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
+                break;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = std::process::Command::new("gsettings");
+        crate::screencast::use_host_environment(&mut cmd);
+        let _ = cmd.args(["set", "org.gnome.desktop.sound", "event-sounds", "true"]).output();
+    }
+
+    println!("🛑 [NovaDesk Stream] Sessione video terminata.");
+}
+
+#[cfg(target_os = "linux")]
+async fn run_wayland_stream(
+    mut stream: crate::screencast::MutterScreenCastStream,
+    state: &AppState,
+    out_tx: &mpsc::Sender<Message>,
+    settings: &StreamSettings,
+    flow: &FlowControl,
+    stop_rx: &mut watch::Receiver<bool>,
+    geometry: ScreenGeometry,
+) {
+    println!("✨ [NovaDesk Stream] Flusso video PipeWire Wayland nativo ATTIVO (cursore incorporato, frame solo su cambiamento)!");
+
+    // xcap reports logical monitor sizes on Wayland; only trust them if the aspect ratio matches
+    let logical = {
+        let stream_ratio = stream.width as f64 / stream.height as f64;
+        let geo_ratio = geometry.width as f64 / geometry.height.max(1) as f64;
+        ((stream_ratio - geo_ratio).abs() < 0.02).then_some((geometry.width, geometry.height))
+    };
+    let input_session = stream.input_session(logical);
+    let stream_path = input_session.stream_path().unwrap_or_default().to_string();
+    state.input.set_linked_session(input_session);
+
+    let screen_info = serde_json::json!({
+        "type": "screen_info",
+        "width": stream.width,
+        "height": stream.height
+    });
+    let _ = out_tx.send(Message::Text(screen_info.to_string().into())).await;
+
+    let mut seen_version = settings.version();
+    loop {
+        tokio::select! {
+            _ = flow.wait_slot() => {}
+            _ = stopped(stop_rx) => break,
+        }
+
+        let version = settings.version();
+        if version != seen_version {
+            seen_version = version;
+            let (q, s) = settings.get();
+            if let Err(e) = stream.reconfigure(q, s).await {
+                eprintln!("⚠️ [NovaDesk Wayland Stream] Riconfigurazione fallita: {}", e);
+                break;
+            }
+        }
+
+        let frame = tokio::select! {
+            f = stream.next_frame() => f,
+            _ = stopped(stop_rx) => break,
+            // Re-check settings periodically even while the screen is static
+            _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+        };
+
+        match frame {
+            Ok(frame) => {
+                if out_tx.send(Message::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+                flow.sent();
+            }
+            Err(e) => {
+                eprintln!("⚠️ [NovaDesk Wayland Stream] Frame error: {}", e);
+                break;
+            }
+        }
+    }
+
+    state.input.clear_linked_session(&stream_path);
+    stream.stop().await;
+    println!("🛑 [NovaDesk Stream] Sessione video Wayland terminata.");
+}
+
+/// Classic arrow pointer: 'B' = black outline, 'W' = white fill.
+const CURSOR_SPRITE: [&str; 19] = [
+    "B           ",
+    "BB          ",
+    "BWB         ",
+    "BWWB        ",
+    "BWWWB       ",
+    "BWWWWB      ",
+    "BWWWWWB     ",
+    "BWWWWWWB    ",
+    "BWWWWWWWB   ",
+    "BWWWWWWWWB  ",
+    "BWWWWWWWWWB ",
+    "BWWWWWWWWWWB",
+    "BWWWWWWBBBBB",
+    "BWWWBWWB    ",
+    "BWWBBWWB    ",
+    "BWB  BWWB   ",
+    "BB   BWWB   ",
+    "      BWWB  ",
+    "      BBB   ",
+];
+
+/// Draws the pointer on a captured frame (screen grabs never include it).
+fn draw_cursor(img: &mut image::RgbaImage, x: i32, y: i32, factor: u32) {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let f = factor.max(1) as i32;
+    for (row, line) in CURSOR_SPRITE.iter().enumerate() {
+        for (col, ch) in line.bytes().enumerate() {
+            let color = match ch {
+                b'B' => [0, 0, 0, 255],
+                b'W' => [255, 255, 255, 255],
+                _ => continue,
+            };
+            for dy in 0..f {
+                for dx in 0..f {
+                    let px = x + col as i32 * f + dx;
+                    let py = y + row as i32 * f + dy;
+                    if px >= 0 && py >= 0 && px < w && py < h {
+                        img.put_pixel(px as u32, py as u32, image::Rgba(color));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fast non-cryptographic hash used to skip unchanged frames.
+fn frame_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes(c.try_into().unwrap());
+        h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h | 1
+}
+
+fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let w = u16::try_from(width).map_err(|_| "Frame troppo largo per JPEG")?;
+    let h = u16::try_from(height).map_err(|_| "Frame troppo alto per JPEG")?;
+    let mut buf = Vec::with_capacity((width * height / 4) as usize);
+    let encoder = jpeg_encoder::Encoder::new(&mut buf, quality.clamp(10, 100));
+    encoder.encode(rgba, w, h, jpeg_encoder::ColorType::Rgba)?;
+    Ok(buf)
+}
+
+/// Captures the monitor, draws the cursor, and encodes a JPEG.
+/// Returns `None` if the frame is identical to the one with `last_hash`.
+fn capture_and_encode(
+    geometry: ScreenGeometry,
+    cursor: Option<(i32, i32)>,
+    quality: u8,
+    scale: f32,
+    last_hash: u64,
+) -> Result<Option<(Vec<u8>, u64)>, Box<dyn std::error::Error + Send + Sync>> {
+    let monitor = pick_monitor().ok_or("No monitor available")?;
+    let mut img = monitor.capture_image()?;
+
+    let scale = if scale > 0.05 && scale < 0.98 { scale } else { 1.0 };
+    if let Some((cx, cy)) = cursor {
+        // Map desktop coordinates to captured pixels (handles DPI-scaled captures)
+        let sx = img.width() as f32 / geometry.width.max(1) as f32;
+        let sy = img.height() as f32 / geometry.height.max(1) as f32;
+        let px = ((cx - geometry.x) as f32 * sx) as i32;
+        let py = ((cy - geometry.y) as f32 * sy) as i32;
+        // Enlarge the sprite so it keeps its size after downscaling
+        let factor = ((sx.max(1.0) / scale).round() as u32).max(1);
+        draw_cursor(&mut img, px, py, factor);
+    }
+
+    let hash = frame_hash(img.as_raw());
+    if hash == last_hash {
+        return Ok(None);
+    }
+
+    let img = if scale < 1.0 {
+        let target_w = ((img.width() as f32 * scale).round() as u32).max(1);
+        let target_h = ((img.height() as f32 * scale).round() as u32).max(1);
+        image::imageops::resize(&img, target_w, target_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+
+    let bytes = encode_jpeg(img.as_raw(), img.width(), img.height(), quality)?;
+    Ok(Some((bytes, hash)))
+}
+
+pub async fn start_server(state: Arc<AppState>) {
+    let port = state.config.read().unwrap().port;
+    let app = Router::new()
+        .route("/", get(handle_index))
+        .route("/api/config", get(handle_get_config))
+        .route("/api/regenerate_password", post(handle_regen_password))
+        .route("/api/update_permissions", post(handle_update_permissions))
+        .route("/ws", get(handle_ws))
+        .route("/ws/", get(handle_ws))
+        .route("/ws/session", get(handle_ws))
+        .with_state(state);
+
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+        Ok(l) => {
+            println!("🚀 [NovaDesk Host] In ascolto su http://0.0.0.0:{}", port);
+            l
+        }
+        Err(e) => {
+            eprintln!("❌ [NovaDesk Host] Errore bind sulla porta {}: {}", port, e);
+            return;
+        }
+    };
+
+    if let Err(e) = axum::serve(listener, app).await {
+        eprintln!("❌ [NovaDesk Host] Errore server Axum: {}", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_screen_capture() {
+        let monitors = Monitor::all().expect("Monitor::all() failed");
+        if !monitors.is_empty() {
+            let encoded = capture_and_encode(monitor_geometry(), Some((100, 100)), 70, 0.75, 0);
+            assert!(encoded.is_ok(), "Encoding failed");
+        }
+    }
+
+    #[test]
+    fn test_input_enigo() {
+        use crate::input::InputController;
+        let controller = InputController::new();
+        controller.move_mouse_normalized(0.5, 0.5, (0, 0), (1920, 1080));
+        controller.move_mouse_relative(10, 10);
+    }
+}

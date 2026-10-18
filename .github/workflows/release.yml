@@ -1,0 +1,121 @@
+# Compila NovaDesk per Linux e Windows e pubblica i pacchetti in una GitHub Release
+# a ogni push su main (le modifiche alla sola documentazione non avviano la build).
+#
+# Versione: MAJOR.MINOR viene da client/src-tauri/tauri.conf.json, la PATCH è il numero di
+# commit su main meno uno (primo commit = 1.0.0, poi 1.0.1, ...). Per passare a 1.1.x basta
+# cambiare "version" in 1.1.0: la patch continua a contare i commit (es. 1.1.37).
+
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "LICENSE*"
+      - ".gitignore"
+      - "**/.gitignore"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Una release alla volta: se arriva un nuovo push, quello in corso finisce comunque
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: version
+        run: |
+          BASE=$(node -p 'require("./client/src-tauri/tauri.conf.json").version')
+          PATCH=$(( $(git rev-list --count HEAD) - 1 ))
+          VERSION="$(echo "$BASE" | cut -d. -f1-2).$PATCH"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Versione: $VERSION"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 (glibc 2.35): i pacchetti girano anche su Ubuntu 22.04, Debian 12, Mint 21
+          - platform: ubuntu-22.04
+          - platform: windows-latest
+
+    runs-on: ${{ matrix.platform }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Dipendenze di sistema (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libpipewire-0.3-dev libspa-0.2-dev libclang-dev \
+            libdbus-1-dev libgbm-dev libegl1-mesa-dev libwayland-dev \
+            libxcb1-dev libxcb-randr0-dev libxrandr-dev libxdo-dev libudev-dev
+
+      - name: Imposta la versione
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = "client/src-tauri/tauri.conf.json";
+            const conf = JSON.parse(fs.readFileSync(file, "utf8"));
+            conf.version = process.env.VERSION;
+            fs.writeFileSync(file, JSON.stringify(conf, null, 2) + "\n");
+          '
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri -> target
+
+      - name: Dipendenze frontend
+        working-directory: client
+        run: npm ci
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: client
+          tagName: v${{ env.VERSION }}
+          releaseName: NovaDesk v${{ env.VERSION }}
+          releaseCommitish: ${{ github.sha }}
+          releaseBody: |
+            Build automatica dal commit ${{ github.sha }} su `main`.
+
+            ## Download
+            - **Linux**: `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) oppure `.AppImage` (qualsiasi distro).
+              Per lo streaming nativo su GNOME Wayland servono GStreamer e il plugin PipeWire: vedi il README.
+            - **Windows**: installer `.exe` (NSIS) oppure `.msi`. L'eseguibile non è firmato: SmartScreen mostrerà un avviso.
+
+            ## Modalità server (senza interfaccia)
+            ```
+            novadesk --server --password <password> [--port 7860]
+            ```
+          releaseDraft: false
+          prerelease: false

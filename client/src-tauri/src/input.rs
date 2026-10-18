@@ -1,0 +1,577 @@
+use std::sync::Mutex;
+use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings, Axis};
+
+#[cfg(target_os = "linux")]
+use evdev::{
+    uinput::VirtualDevice,
+    AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode,
+    RelativeAxisCode, UinputAbsSetup,
+};
+
+#[cfg(target_os = "linux")]
+use zbus::blocking::{Connection as ZbusConnection, Proxy as ZbusProxy};
+#[cfg(target_os = "linux")]
+use zbus::zvariant::OwnedObjectPath;
+
+/// GNOME/Mutter RemoteDesktop session. When linked to a screen cast stream it
+/// supports absolute pointer motion in stream coordinates.
+#[cfg(target_os = "linux")]
+pub struct MutterSession {
+    conn: ZbusConnection,
+    session_path: OwnedObjectPath,
+    stream: Option<(String, u32, u32)>,
+}
+
+#[cfg(target_os = "linux")]
+impl MutterSession {
+    fn new() -> Option<Self> {
+        let conn = ZbusConnection::session().ok()?;
+        let proxy = ZbusProxy::new(
+            &conn,
+            "org.gnome.Mutter.RemoteDesktop",
+            "/org/gnome/Mutter/RemoteDesktop",
+            "org.gnome.Mutter.RemoteDesktop",
+        ).ok()?;
+        let session_path: OwnedObjectPath = proxy.call("CreateSession", &()).ok()?;
+        let () = {
+            let session_proxy = ZbusProxy::new(
+                &conn,
+                "org.gnome.Mutter.RemoteDesktop",
+                &session_path,
+                "org.gnome.Mutter.RemoteDesktop.Session",
+            ).ok()?;
+            session_proxy.call("Start", &()).ok()?
+        };
+        println!("✅ [NovaDesk Input] Controllo nativo Wayland attivo tramite org.gnome.Mutter.RemoteDesktop (Zero popup, zero root)!");
+        Some(Self { conn, session_path, stream: None })
+    }
+
+    pub fn stream_path(&self) -> Option<&str> {
+        self.stream.as_ref().map(|(path, _, _)| path.as_str())
+    }
+
+    pub fn linked(conn: ZbusConnection, session_path: OwnedObjectPath, stream_path: String, width: u32, height: u32) -> Self {
+        Self { conn, session_path, stream: Some((stream_path, width, height)) }
+    }
+
+    fn proxy(&self) -> Option<ZbusProxy<'_>> {
+        ZbusProxy::new(
+            &self.conn,
+            "org.gnome.Mutter.RemoteDesktop",
+            &self.session_path,
+            "org.gnome.Mutter.RemoteDesktop.Session",
+        ).ok()
+    }
+
+    fn move_mouse_absolute(&self, norm_x: f64, norm_y: f64) -> bool {
+        let Some((ref stream, w, h)) = self.stream else { return false };
+        if let Some(p) = self.proxy() {
+            let x = norm_x.clamp(0.0, 1.0) * (w.saturating_sub(1)) as f64;
+            let y = norm_y.clamp(0.0, 1.0) * (h.saturating_sub(1)) as f64;
+            let _ = p.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(stream.as_str(), x, y));
+        }
+        true
+    }
+
+    fn move_mouse_relative(&self, dx: f64, dy: f64) {
+        if let Some(p) = self.proxy() {
+            let _ = p.call::<_, _, ()>("NotifyPointerMotionRelative", &(dx, dy));
+        }
+    }
+
+    fn mouse_button(&self, button: i32, pressed: bool) {
+        if let Some(p) = self.proxy() {
+            let _ = p.call::<_, _, ()>("NotifyPointerButton", &(button, pressed));
+        }
+    }
+
+    /// Discrete wheel clicks on the vertical axis (positive = down).
+    fn mouse_wheel_steps(&self, steps: i32) {
+        if let Some(p) = self.proxy() {
+            let _ = p.call::<_, _, ()>("NotifyPointerAxisDiscrete", &(0u32, steps));
+        }
+    }
+
+    fn keysym(&self, keysym: u32, pressed: bool) {
+        if let Some(p) = self.proxy() {
+            let _ = p.call::<_, _, ()>("NotifyKeyboardKeysym", &(keysym, pressed));
+        }
+    }
+}
+
+pub struct InputController {
+    #[cfg(target_os = "linux")]
+    mutter: Mutex<Option<MutterSession>>,
+    /// Session bound to the active screen cast stream; takes precedence over `mutter`.
+    #[cfg(target_os = "linux")]
+    linked: Mutex<Option<MutterSession>>,
+    #[cfg(target_os = "linux")]
+    uinput: Mutex<Option<VirtualDevice>>,
+    enigo: Mutex<Option<Enigo>>,
+    last_abs_pos: Mutex<(i32, i32)>,
+}
+
+impl InputController {
+    pub fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        let mutter = MutterSession::new();
+
+        #[cfg(target_os = "linux")]
+        let uinput = if mutter.is_none() {
+            Self::init_uinput()
+        } else {
+            None
+        };
+
+        let enigo = match Enigo::new(&Settings::default()) {
+            Ok(e) => Some(e),
+            Err(err) => {
+                eprintln!("⚠️ [NovaDesk Input] Errore inizializzazione Enigo: {:?}", err);
+                None
+            }
+        };
+
+        Self {
+            #[cfg(target_os = "linux")]
+            mutter: Mutex::new(mutter),
+            #[cfg(target_os = "linux")]
+            linked: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            uinput: Mutex::new(uinput),
+            enigo: Mutex::new(enigo),
+            last_abs_pos: Mutex::new((960, 540)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_linked_session(&self, session: MutterSession) {
+        *self.linked.lock().unwrap() = Some(session);
+    }
+
+    /// Detaches the linked session, unless another viewer has replaced it meanwhile.
+    #[cfg(target_os = "linux")]
+    pub fn clear_linked_session(&self, stream_path: &str) {
+        let mut guard = self.linked.lock().unwrap();
+        let is_ours = guard
+            .as_ref()
+            .and_then(|m| m.stream.as_ref())
+            .is_some_and(|(path, _, _)| path == stream_path);
+        if is_ours {
+            *guard = None;
+        }
+    }
+
+    /// Runs `f` on the linked Mutter session if present, otherwise on the global one.
+    #[cfg(target_os = "linux")]
+    fn with_mutter<R>(&self, f: impl FnOnce(&MutterSession) -> R) -> Option<R> {
+        if let Some(ref m) = *self.linked.lock().unwrap() {
+            return Some(f(m));
+        }
+        self.mutter.lock().unwrap().as_ref().map(f)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn init_uinput() -> Option<VirtualDevice> {
+        let mut keys = AttributeSet::<KeyCode>::new();
+        keys.insert(KeyCode::BTN_LEFT);
+        keys.insert(KeyCode::BTN_RIGHT);
+        keys.insert(KeyCode::BTN_MIDDLE);
+        keys.insert(KeyCode::BTN_SIDE);
+        keys.insert(KeyCode::BTN_EXTRA);
+        keys.insert(KeyCode::BTN_TOUCH);
+        for code in 1..255 {
+            keys.insert(KeyCode(code));
+        }
+
+        let mut rel_axes = AttributeSet::<RelativeAxisCode>::new();
+        rel_axes.insert(RelativeAxisCode::REL_X);
+        rel_axes.insert(RelativeAxisCode::REL_Y);
+        rel_axes.insert(RelativeAxisCode::REL_WHEEL);
+        rel_axes.insert(RelativeAxisCode::REL_HWHEEL);
+
+        let abs_x = UinputAbsSetup::new(
+            AbsoluteAxisCode::ABS_X,
+            AbsInfo::new(0, 0, 32767, 0, 0, 0),
+        );
+        let abs_y = UinputAbsSetup::new(
+            AbsoluteAxisCode::ABS_Y,
+            AbsInfo::new(0, 0, 32767, 0, 0, 0),
+        );
+
+        let dev_result = VirtualDevice::builder()
+            .and_then(|b| b.name("NovaDesk Virtual Input").with_keys(&keys))
+            .and_then(|b| b.with_relative_axes(&rel_axes))
+            .and_then(|b| b.with_absolute_axis(&abs_x))
+            .and_then(|b| b.with_absolute_axis(&abs_y))
+            .and_then(|b| b.build());
+
+        match dev_result {
+            Ok(dev) => {
+                println!("✅ [NovaDesk Input] Dispositivo virtuale uinput attivo!");
+                Some(dev)
+            }
+            Err(e) => {
+                eprintln!("ℹ️ [NovaDesk Input] /dev/uinput non disponibile ({:?})", e);
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn emit_uinput(&self, events: &[InputEvent]) -> bool {
+        let mut u_guard = self.uinput.lock().unwrap();
+        if let Some(ref mut dev) = *u_guard {
+            let _ = dev.emit(events);
+            return true;
+        }
+        false
+    }
+
+    fn with_enigo<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Enigo) -> R,
+    {
+        let mut guard = self.enigo.lock().unwrap();
+        if let Some(ref mut enigo) = *guard {
+            Some(f(enigo))
+        } else {
+            if let Ok(mut new_enigo) = Enigo::new(&Settings::default()) {
+                let res = f(&mut new_enigo);
+                *guard = Some(new_enigo);
+                Some(res)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Current pointer position in desktop coordinates (used to draw the cursor
+    /// on captured frames, since screen grabs do not include it).
+    pub fn cursor_position(&self) -> Option<(i32, i32)> {
+        self.with_enigo(|e| e.location().ok()).flatten()
+    }
+
+    /// Moves the pointer to a normalized (0..1) position of the captured monitor,
+    /// given its desktop origin and size.
+    pub fn move_mouse_normalized(&self, norm_x: f64, norm_y: f64, origin: (i32, i32), size: (u32, u32)) {
+        #[cfg(target_os = "linux")]
+        if self.with_mutter(|m| m.move_mouse_absolute(norm_x, norm_y)) == Some(true) {
+            return;
+        }
+        let x = origin.0 + (norm_x.clamp(0.0, 1.0) * size.0 as f64) as i32;
+        let y = origin.1 + (norm_y.clamp(0.0, 1.0) * size.1 as f64) as i32;
+        self.move_mouse(x, y);
+    }
+
+    pub fn move_mouse(&self, x: i32, y: i32) {
+        #[cfg(target_os = "linux")]
+        {
+            // Without an absolute-capable backend, emulate absolute motion with deltas
+            let (dx, dy) = {
+                let mut pos_guard = self.last_abs_pos.lock().unwrap();
+                let d = ((x - pos_guard.0) as f64, (y - pos_guard.1) as f64);
+                *pos_guard = (x, y);
+                d
+            };
+
+            if self.with_mutter(|m| m.move_mouse_relative(dx, dy)).is_some() {
+                return;
+            }
+
+            let ev_x = InputEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_X.0, dx as i32);
+            let ev_y = InputEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_Y.0, dy as i32);
+            if self.emit_uinput(&[ev_x, ev_y]) {
+                return;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            *self.last_abs_pos.lock().unwrap() = (x, y);
+        }
+
+        self.with_enigo(|e| {
+            let _ = e.move_mouse(x, y, Coordinate::Abs);
+        });
+    }
+
+    pub fn move_mouse_relative(&self, dx: i32, dy: i32) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.with_mutter(|m| m.move_mouse_relative(dx as f64, dy as f64)).is_some() {
+                return;
+            }
+
+            let ev_x = InputEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_X.0, dx);
+            let ev_y = InputEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_Y.0, dy);
+            if self.emit_uinput(&[ev_x, ev_y]) {
+                return;
+            }
+        }
+
+        self.with_enigo(|e| {
+            let _ = e.move_mouse(dx, dy, Coordinate::Rel);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn evdev_button(button: i64) -> KeyCode {
+        match button {
+            2 => KeyCode::BTN_RIGHT,
+            1 => KeyCode::BTN_MIDDLE,
+            _ => KeyCode::BTN_LEFT,
+        }
+    }
+
+    fn button_event(&self, button: i64, direction: Direction) {
+        #[cfg(target_os = "linux")]
+        {
+            let key = Self::evdev_button(button);
+            let handled = self.with_mutter(|m| match direction {
+                Direction::Press => m.mouse_button(key.0 as i32, true),
+                Direction::Release => m.mouse_button(key.0 as i32, false),
+                Direction::Click => {
+                    m.mouse_button(key.0 as i32, true);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    m.mouse_button(key.0 as i32, false);
+                }
+            });
+            if handled.is_some() {
+                return;
+            }
+
+            let events: Vec<InputEvent> = match direction {
+                Direction::Press => vec![InputEvent::new(EventType::KEY.0, key.0, 1)],
+                Direction::Release => vec![InputEvent::new(EventType::KEY.0, key.0, 0)],
+                Direction::Click => vec![
+                    InputEvent::new(EventType::KEY.0, key.0, 1),
+                    InputEvent::new(EventType::KEY.0, key.0, 0),
+                ],
+            };
+            if self.emit_uinput(&events) {
+                return;
+            }
+        }
+
+        let btn = Self::map_mouse_button(button);
+        self.with_enigo(|e| {
+            let _ = e.button(btn, direction);
+        });
+    }
+
+    pub fn mouse_down(&self, button: i64) {
+        self.button_event(button, Direction::Press);
+    }
+
+    pub fn mouse_up(&self, button: i64) {
+        self.button_event(button, Direction::Release);
+    }
+
+    pub fn mouse_click(&self, button: i64) {
+        self.button_event(button, Direction::Click);
+    }
+
+    pub fn mouse_wheel(&self, delta_y: i64) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.with_mutter(|m| m.mouse_wheel_steps(-delta_y as i32)).is_some() {
+                return;
+            }
+
+            let ev = InputEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_WHEEL.0, delta_y as i32);
+            if self.emit_uinput(&[ev]) {
+                return;
+            }
+        }
+
+        // Positive delta_y means "scroll up" on the wire; enigo uses positive = down
+        self.with_enigo(|e| {
+            let _ = e.scroll(-delta_y as i32, Axis::Vertical);
+        });
+    }
+
+    pub fn text_input(&self, text: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            let handled = self.with_mutter(|m| {
+                for ch in text.chars() {
+                    let sym = Self::char_keysym(ch);
+                    m.keysym(sym, true);
+                    m.keysym(sym, false);
+                }
+            });
+            if handled.is_some() {
+                return;
+            }
+        }
+
+        self.with_enigo(|e| {
+            let _ = e.text(text);
+        });
+    }
+
+    fn key_event(&self, code: &str, key: &str, pressed: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(sym) = Self::map_keysym(code, key) {
+            if self.with_mutter(|m| m.keysym(sym, pressed)).is_some() {
+                return;
+            }
+        }
+
+        if let Some(k) = Self::map_key(code, key) {
+            let direction = if pressed { Direction::Press } else { Direction::Release };
+            self.with_enigo(|e| {
+                let _ = e.key(k, direction);
+            });
+        }
+    }
+
+    pub fn key_down(&self, code: &str, key: &str) {
+        self.key_event(code, key, true);
+    }
+
+    pub fn key_up(&self, code: &str, key: &str) {
+        self.key_event(code, key, false);
+    }
+
+    fn tap_combo(&self, keys: &[(&str, &str)]) {
+        for (code, key) in keys {
+            self.key_event(code, key, true);
+        }
+        for (code, key) in keys.iter().rev() {
+            self.key_event(code, key, false);
+        }
+    }
+
+    pub fn special_key(&self, key: &str) {
+        let normalized: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "meta" | "win" | "windows" | "super" => self.tap_combo(&[("MetaLeft", "Meta")]),
+            "escape" | "esc" => self.tap_combo(&[("Escape", "Escape")]),
+            "tab" => self.tap_combo(&[("Tab", "Tab")]),
+            // Note: Windows ignores injected Ctrl+Alt+Del (Secure Attention Sequence);
+            // on GNOME it opens the log-out dialog.
+            "ctrlaltdel" | "ctrlaltcanc" => self.tap_combo(&[
+                ("ControlLeft", "Control"),
+                ("AltLeft", "Alt"),
+                ("Delete", "Delete"),
+            ]),
+            _ => {}
+        }
+    }
+
+    fn map_mouse_button(button: i64) -> Button {
+        match button {
+            1 => Button::Middle,
+            2 => Button::Right,
+            _ => Button::Left,
+        }
+    }
+
+    /// X11 keysym for a Unicode character.
+    #[cfg(target_os = "linux")]
+    fn char_keysym(ch: char) -> u32 {
+        match ch {
+            '\n' | '\r' => 0xff0d,
+            '\t' => 0xff09,
+            c if (c as u32) >= 0x20 && (c as u32) <= 0x7e => c as u32,
+            c if (c as u32) >= 0xa0 && (c as u32) <= 0xff => c as u32,
+            c => 0x0100_0000 + c as u32,
+        }
+    }
+
+    /// Maps a browser KeyboardEvent (code, key) to an X11 keysym.
+    #[cfg(target_os = "linux")]
+    fn map_keysym(code: &str, key: &str) -> Option<u32> {
+        let sym = match key {
+            "Enter" | "Return" => 0xff0d,
+            "Backspace" => 0xff08,
+            "Tab" => 0xff09,
+            "Escape" => 0xff1b,
+            "Space" | " " => 0x0020,
+            "ArrowLeft" | "Left" => 0xff51,
+            "ArrowUp" | "Up" => 0xff52,
+            "ArrowRight" | "Right" => 0xff53,
+            "ArrowDown" | "Down" => 0xff54,
+            "Control" => if code == "ControlRight" { 0xffe4 } else { 0xffe3 },
+            "Shift" => if code == "ShiftRight" { 0xffe2 } else { 0xffe1 },
+            "Alt" => 0xffe9,
+            "AltGraph" => 0xfe03,
+            "Meta" | "OS" | "Super" => 0xffeb,
+            "CapsLock" => 0xffe5,
+            "Delete" => 0xffff,
+            "Insert" => 0xff63,
+            "Home" => 0xff50,
+            "End" => 0xff57,
+            "PageUp" => 0xff55,
+            "PageDown" => 0xff56,
+            "ContextMenu" => 0xff67,
+            "PrintScreen" => 0xff61,
+            _ => {
+                if let Some(n) = key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
+                    if (1..=12).contains(&n) {
+                        return Some(0xffbe + n - 1);
+                    }
+                }
+                let mut chars = key.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Self::char_keysym(c),
+                    _ => return None,
+                }
+            }
+        };
+        Some(sym)
+    }
+
+    fn map_key(code: &str, key: &str) -> Option<Key> {
+        match key {
+            "Enter" | "Return" => Some(Key::Return),
+            "Backspace" => Some(Key::Backspace),
+            "Tab" => Some(Key::Tab),
+            "Escape" => Some(Key::Escape),
+            "Space" | " " => Some(Key::Space),
+            "ArrowUp" | "Up" => Some(Key::UpArrow),
+            "ArrowDown" | "Down" => Some(Key::DownArrow),
+            "ArrowLeft" | "Left" => Some(Key::LeftArrow),
+            "ArrowRight" | "Right" => Some(Key::RightArrow),
+            "Control" => Some(Key::Control),
+            "Alt" => Some(Key::Alt),
+            "Shift" => Some(Key::Shift),
+            "Meta" | "OS" => Some(Key::Meta),
+            "Delete" => Some(Key::Delete),
+            "Home" => Some(Key::Home),
+            "End" => Some(Key::End),
+            "PageUp" => Some(Key::PageUp),
+            "PageDown" => Some(Key::PageDown),
+            "CapsLock" => Some(Key::CapsLock),
+            "F1" => Some(Key::F1),
+            "F2" => Some(Key::F2),
+            "F3" => Some(Key::F3),
+            "F4" => Some(Key::F4),
+            "F5" => Some(Key::F5),
+            "F6" => Some(Key::F6),
+            "F7" => Some(Key::F7),
+            "F8" => Some(Key::F8),
+            "F9" => Some(Key::F9),
+            "F10" => Some(Key::F10),
+            "F11" => Some(Key::F11),
+            "F12" => Some(Key::F12),
+            _ => {
+                if key.chars().count() == 1 {
+                    Some(Key::Unicode(key.chars().next().unwrap()))
+                } else if code.starts_with("Key") && code.len() == 4 {
+                    let ch = code.chars().nth(3).unwrap().to_ascii_lowercase();
+                    Some(Key::Unicode(ch))
+                } else if code.starts_with("Digit") && code.len() == 6 {
+                    let ch = code.chars().nth(5).unwrap();
+                    Some(Key::Unicode(ch))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
