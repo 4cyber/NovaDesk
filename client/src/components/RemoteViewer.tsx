@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import type { FC, MouseEvent, WheelEvent, TouchEvent } from 'react';
-import { 
-  Maximize2, Minimize2, X, Sliders, 
-  MousePointer, Touchpad, ShieldAlert, Command
+import {
+  Maximize2, Minimize2, X, MousePointer2, Hand, ShieldAlert, Command,
+  Pin, PinOff, LoaderCircle
 } from 'lucide-react';
-import { TouchMode, StreamStats } from '../types';
+import { TouchMode } from '../types';
+import { createDecoders } from '../frameDecoder';
 
 interface RemoteViewerProps {
   host: string;
@@ -13,6 +14,17 @@ interface RemoteViewerProps {
   onDisconnect: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
 }
+
+type Phase = 'connecting' | 'authenticating' | 'waiting' | 'live';
+type Quality = 'high' | 'balanced' | 'fast';
+
+const QUALITY: Record<Quality, { label: string; scale: number; quality: number }> = {
+  high: { label: 'Alta', scale: 1.0, quality: 85 },
+  balanced: { label: 'Bilanciata', scale: 0.75, quality: 65 },
+  fast: { label: 'Veloce', scale: 0.5, quality: 45 },
+};
+
+const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 
 export const RemoteViewer: FC<RemoteViewerProps> = ({
   host,
@@ -25,19 +37,23 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const wsRef = useRef<WebSocket | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
+  const [phase, setPhase] = useState<Phase>('connecting');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
-  const [stats, setStats] = useState<StreamStats>({
-    fps: 0,
-    latencyMs: 0,
-    bytesReceived: 0,
-    width: 1920,
-    height: 1080
-  });
+  const [quality, setQuality] = useState<Quality>('balanced');
+  const [fps, setFps] = useState(0);
+  const [frameSize, setFrameSize] = useState<{ w: number; h: number } | null>(null);
+  const [hudVisible, setHudVisible] = useState(true);
+  const [hudPinned, setHudPinned] = useState(false);
+  const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [qualityProfile, setQualityProfile] = useState<'high' | 'balanced' | 'fast'>('balanced');
+  // Callbacks from the parent are read through refs so that the connection
+  // effect does not restart when they change identity.
+  const onToastRef = useRef(onToast);
+  const onDisconnectRef = useRef(onDisconnect);
+  onToastRef.current = onToast;
+  onDisconnectRef.current = onDisconnect;
 
-  // Stats calculation refs
   const frameCountRef = useRef(0);
   const lastFpsUpdateRef = useRef(performance.now());
   const touchStateRef = useRef<{
@@ -46,7 +62,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     startX: number;
     startY: number;
     startTime: number;
-    longPressTimer: any;
+    longPressTimer: ReturnType<typeof setTimeout> | null;
     isTwoFinger: boolean;
     twoFingerStartY: number;
   }>({
@@ -60,7 +76,6 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     twoFingerStartY: 0
   });
 
-  // Send JSON message over WebSocket
   const sendWs = useCallback((msg: object) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(msg));
@@ -116,82 +131,139 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
   }, []);
 
-  // Update quality profile
-  const changeQuality = (profile: 'high' | 'balanced' | 'fast') => {
-    setQualityProfile(profile);
-    let scale = 0.75;
-    let quality = 65;
-
-    if (profile === 'high') {
-      scale = 1.0;
-      quality = 85;
-    } else if (profile === 'fast') {
-      scale = 0.5;
-      quality = 45;
+  /** Client point -> normalized (0..1) position on the remote screen.
+   *  Accounts for letterboxing in case the canvas box and picture differ. */
+  const toRemote = (clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
+    const picture = canvas.width / canvas.height;
+    let w = rect.width;
+    let h = rect.height;
+    if (rect.width / rect.height > picture) {
+      w = rect.height * picture;
+    } else {
+      h = rect.width / picture;
     }
-
-    sendWs({ type: 'set_quality', scale, quality });
-    onToast(`Qualità impostata: ${profile.toUpperCase()}`, 'info');
+    const left = rect.left + (rect.width - w) / 2;
+    const top = rect.top + (rect.height - h) / 2;
+    return {
+      x: Math.max(0, Math.min(1, (clientX - left) / w)),
+      y: Math.max(0, Math.min(1, (clientY - top) / h)),
+    };
   };
 
-  // Special key injection
-  const sendSpecialKey = (key: string) => {
+  const changeQuality = (profile: Quality) => {
+    if (profile === quality) return;
+    setQuality(profile);
+    const { scale, quality: q } = QUALITY[profile];
+    sendWs({ type: 'set_quality', scale, quality: q });
+  };
+
+  const sendSpecialKey = (key: string, label: string) => {
     sendWs({ type: 'special_key', key });
-    onToast(`Inviato: ${key.toUpperCase()}`, 'info');
+    onToast(`Inviato ${label}`, 'info');
   };
 
-  // Toggle fullscreen
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
       containerRef.current?.requestFullscreen().catch(() => {});
-      setIsFullscreen(true);
     } else {
       document.exitFullscreen().catch(() => {});
-      setIsFullscreen(false);
     }
   };
 
+  // Toolbar: shown on connect, hidden after a few seconds unless pinned;
+  // the top edge of the window brings it back.
+  const scheduleHideHud = useCallback((delay = 1200) => {
+    if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = setTimeout(() => setHudVisible(false), delay);
+  }, []);
+
+  const keepHud = useCallback(() => {
+    setHudVisible(true);
+    if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+  }, []);
+
+  // Revealed from the top edge: hides again unless the pointer moves onto it
+  const revealHud = useCallback(() => {
+    setHudVisible(true);
+    if (!hudPinned) scheduleHideHud(2500);
+  }, [hudPinned, scheduleHideHud]);
+
+  useEffect(() => {
+    if (phase === 'live' && !hudPinned) scheduleHideHud(3000);
+    return () => {
+      if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+    };
+  }, [phase, hudPinned, scheduleHideHud]);
+
   // WebSocket lifecycle
   useEffect(() => {
-    const wsUrl = `ws://${host}:${port}/ws`;
-    onToast(`Connessione a ${host}:${port}...`, 'info');
-
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(`ws://${host}:${port}/ws`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
+    let closedByUs = false;
+    let authFailed = false;
+    let firstFrame = true;
 
-    // Decode one frame at a time; if more arrive meanwhile, only the newest is drawn.
-    let decoding = false;
+    // Up to two frames decode at once (the host keeps at most two in flight);
+    // a frame arriving while all decoders are busy waits, replacing any older
+    // waiting one, and frames that finish after a newer one are discarded.
+    const decoders = createDecoders(2);
+    const idle = [...decoders];
     let pendingFrame: ArrayBuffer | null = null;
+    let nextSeq = 0;
+    let drawnSeq = -1;
     const ack = () => {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'ack' }));
       }
     };
-    const renderFrame = async (data: ArrayBuffer) => {
-      decoding = true;
-      try {
-        const bitmap = await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
-        const canvas = canvasRef.current;
-        const ctx = canvas?.getContext('2d');
-        if (canvas && ctx) {
-          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const draw = (bitmap: ImageBitmap) => {
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext('2d', { alpha: false });
+      if (!canvas || !ctx) return;
+      // The frame size follows the host's quality profile
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        setFrameSize({ w: bitmap.width, h: bitmap.height });
+      }
+      ctx.drawImage(bitmap, 0, 0);
+      if (firstFrame) {
+        firstFrame = false;
+        setPhase('live');
+      }
+    };
+    const decodeFrame = (data: ArrayBuffer) => {
+      const decoder = idle.pop()!;
+      const seq = nextSeq++;
+      decoder.decode(data).then(bitmap => {
+        if (closedByUs) {
+          bitmap?.close();
+          return;
         }
-        bitmap.close();
-      } catch (err) {
-        console.error("Frame decode error:", err);
-      }
-      ack();
-      decoding = false;
-      if (pendingFrame) {
-        const next = pendingFrame;
-        pendingFrame = null;
-        renderFrame(next);
-      }
+        if (bitmap) {
+          if (seq > drawnSeq) {
+            drawnSeq = seq;
+            draw(bitmap);
+          }
+          bitmap.close();
+        }
+        ack();
+        idle.push(decoder);
+        if (pendingFrame) {
+          const next = pendingFrame;
+          pendingFrame = null;
+          decodeFrame(next);
+        }
+      });
     };
 
     ws.onopen = () => {
-      onToast(`Autenticazione in corso...`, 'info');
+      setPhase('authenticating');
       ws.send(JSON.stringify({ type: 'auth', password }));
     };
 
@@ -201,85 +273,70 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           const msg = JSON.parse(event.data);
           if (msg.type === 'auth_result') {
             if (msg.success) {
-              onToast('Connesso e Autenticato!', 'success');
-              if (msg.width && msg.height) {
-                setStats(s => ({ ...s, width: msg.width, height: msg.height }));
-                if (canvasRef.current) {
-                  canvasRef.current.width = msg.width;
-                  canvasRef.current.height = msg.height;
-                }
-              }
+              setPhase(p => (p === 'live' ? p : 'waiting'));
             } else {
-              onToast(`Errore autenticazione: ${msg.message || 'Password errata'}`, 'warning');
+              authFailed = true;
+              onToastRef.current(msg.message || 'Password non valida', 'warning');
             }
-          } else if (msg.type === 'screen_info') {
-            if (canvasRef.current) {
-              canvasRef.current.width = msg.width;
-              canvasRef.current.height = msg.height;
-            }
-            setStats(s => ({ ...s, width: msg.width, height: msg.height }));
           }
         } catch {
-          // Non-JSON message
+          // Not JSON
         }
         return;
       }
 
-      // Binary frame (JPEG / image data)
       if (event.data instanceof ArrayBuffer) {
         frameCountRef.current++;
         const now = performance.now();
         if (now - lastFpsUpdateRef.current >= 1000) {
-          const currentFps = Math.round((frameCountRef.current * 1000) / (now - lastFpsUpdateRef.current));
-          setStats(s => ({ ...s, fps: currentFps }));
+          setFps(Math.round((frameCountRef.current * 1000) / (now - lastFpsUpdateRef.current)));
           frameCountRef.current = 0;
           lastFpsUpdateRef.current = now;
         }
 
-        if (decoding) {
+        if (idle.length > 0) {
+          decodeFrame(event.data);
+        } else {
           // Superseded frame: acknowledge it so the host keeps streaming
           if (pendingFrame) ack();
           pendingFrame = event.data;
-        } else {
-          renderFrame(event.data);
         }
       }
     };
 
-    ws.onerror = (e) => {
-      console.error("WebSocket error:", e);
-      onToast(`Impossibile connettersi a ${host}:${port}. Verifica IP e che NovaDesk sia attivo.`, 'warning');
+    ws.onerror = () => {
+      if (!closedByUs && firstFrame && !authFailed) {
+        onToastRef.current(`Impossibile connettersi a ${host}:${port}. Verifica l'indirizzo e che NovaDesk sia aperto.`, 'warning');
+      }
     };
 
     ws.onclose = () => {
-      onToast("Sessione remota terminata", 'info');
-      onDisconnect();
+      if (closedByUs) return;
+      if (!firstFrame && !authFailed) {
+        onToastRef.current('Sessione remota terminata', 'info');
+      }
+      onDisconnectRef.current();
     };
 
     return () => {
+      closedByUs = true;
+      decoders.forEach(d => d.dispose());
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close();
       }
     };
-  }, [host, port, password, onToast, onDisconnect]);
+  }, [host, port, password]);
 
-  // Fullscreen change listener
   useEffect(() => {
-    const handleFsChange = () => {
-      setIsFullscreen(!!document.fullscreenElement);
-    };
+    const handleFsChange = () => setIsFullscreen(!!document.fullscreenElement);
     document.addEventListener('fullscreenchange', handleFsChange);
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
 
-  // Mouse event handlers
+  // Mouse
   const handleMouseMove = (e: MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    queueMove(x, y);
+    const p = toRemote(e.clientX, e.clientY);
+    if (p) queueMove(p.x, p.y);
   };
 
   const handleMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
@@ -293,17 +350,16 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   };
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const deltaY = e.deltaY > 0 ? -1 : 1;
-    sendWs({ type: 'mouse_wheel', delta_y: deltaY });
+    if (e.deltaY === 0) return;
+    sendWs({ type: 'mouse_wheel', delta_y: e.deltaY > 0 ? -1 : 1 });
   };
 
-  // Keyboard events
+  // Keyboard
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-      // Prevent browser default actions when in active remote control
-      if (['Tab', 'Alt', 'Meta', 'F5', 'F11'].includes(e.key)) {
+      // Keep keys that the browser/webview would otherwise act on
+      if (['Tab', 'Alt', 'Meta', 'F5', 'F11', 'Backspace'].includes(e.key) || e.ctrlKey || e.altKey) {
         e.preventDefault();
       }
       sendWs({ type: 'key_down', code: e.code, key: e.key });
@@ -322,7 +378,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     };
   }, [sendWs]);
 
-  // Touch event handlers (Direct Touch & Trackpad mode)
+  // Touch (direct touch and trackpad modes)
   const handleTouchStart = (e: TouchEvent<HTMLCanvasElement>) => {
     const ts = touchStateRef.current;
     if (e.touches.length === 1) {
@@ -337,7 +393,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       if (ts.longPressTimer) clearTimeout(ts.longPressTimer);
       ts.longPressTimer = setTimeout(() => {
         sendWithMoves({ type: 'mouse_click', button: 2 });
-        onToast("Click Destro", 'info');
+        onToast('Click destro', 'info');
       }, 500);
     } else if (e.touches.length === 2) {
       ts.isTwoFinger = true;
@@ -348,8 +404,6 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
   const handleTouchMove = (e: TouchEvent<HTMLCanvasElement>) => {
     const ts = touchStateRef.current;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
 
     if (e.touches.length === 1 && !ts.isTwoFinger) {
       const t = e.touches[0];
@@ -365,10 +419,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       if (touchMode === 'trackpad') {
         queueRelativeMove(dx * 1.8, dy * 1.8);
       } else {
-        const rect = canvas.getBoundingClientRect();
-        const x = Math.max(0, Math.min(1, (t.clientX - rect.left) / rect.width));
-        const y = Math.max(0, Math.min(1, (t.clientY - rect.top) / rect.height));
-        queueMove(x, y);
+        const p = toRemote(t.clientX, t.clientY);
+        if (p) queueMove(p.x, p.y);
       }
 
       ts.lastX = t.clientX;
@@ -393,107 +445,40 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     if (!ts.isTwoFinger && e.changedTouches.length > 0) {
       const duration = performance.now() - ts.startTime;
       const dist = Math.hypot(
-        e.changedTouches[0].clientX - ts.startX, 
+        e.changedTouches[0].clientX - ts.startX,
         e.changedTouches[0].clientY - ts.startY
       );
 
       if (duration < 350 && dist < 10) {
-        // Tap -> Left Click
+        // Tap -> left click
         if (touchMode === 'direct') {
-          const canvas = canvasRef.current;
-          if (canvas) {
-            const rect = canvas.getBoundingClientRect();
-            const x = Math.max(0, Math.min(1, (ts.startX - rect.left) / rect.width));
-            const y = Math.max(0, Math.min(1, (ts.startY - rect.top) / rect.height));
-            queueMove(x, y);
-          }
+          const p = toRemote(ts.startX, ts.startY);
+          if (p) queueMove(p.x, p.y);
         }
         sendWithMoves({ type: 'mouse_click', button: 0 });
       }
     }
   };
 
+  const phaseText: Record<Exclude<Phase, 'live'>, string> = {
+    connecting: 'Connessione in corso…',
+    authenticating: 'Verifica della password…',
+    waiting: 'In attesa del primo fotogramma…',
+  };
+
   return (
-    <div className="viewer-fullscreen-container" ref={containerRef}>
-      {/* Floating HUD Toolbar */}
-      <div className="viewer-hud">
-        <div className="hud-title">
-          <span>{host}</span>
-        </div>
-
-        <div className="hud-stats">
-          {stats.fps} FPS
-        </div>
-
-        <div className="hud-divider" />
-
-        {/* Touch mode toggle */}
-        <button 
-          className="hud-btn"
-          onClick={() => {
-            const next = touchMode === 'trackpad' ? 'direct' : 'trackpad';
-            setTouchMode(next);
-            onToast(next === 'trackpad' ? "Modalità Trackpad" : "Modalità Touch Diretto", 'info');
-          }}
-          title="Modalità Touch / Trackpad"
-        >
-          {touchMode === 'trackpad' ? <Touchpad size={16} /> : <MousePointer size={16} />}
-          <span>{touchMode === 'trackpad' ? 'Trackpad' : 'Diretto'}</span>
-        </button>
-
-        {/* Special keys quick menu */}
-        <button 
-          className="hud-btn"
-          onClick={() => sendSpecialKey('windows')}
-          title="Tasto Windows / Super"
-        >
-          <Command size={15} />
-          <span>Win</span>
-        </button>
-
-        <button 
-          className="hud-btn"
-          onClick={() => sendSpecialKey('ctrl_alt_del')}
-          title="Invia Ctrl+Alt+Canc"
-        >
-          <ShieldAlert size={15} />
-          <span>Ctrl+Alt+Canc</span>
-        </button>
-
-        {/* Quality profile */}
-        <button 
-          className="hud-btn"
-          onClick={() => {
-            const nextProfile = qualityProfile === 'high' ? 'balanced' : qualityProfile === 'balanced' ? 'fast' : 'high';
-            changeQuality(nextProfile);
-          }}
-          title="Qualità streaming"
-        >
-          <Sliders size={15} />
-          <span>{qualityProfile.toUpperCase()}</span>
-        </button>
-
-        <div className="hud-divider" />
-
-        {/* Fullscreen */}
-        <button className="hud-btn" onClick={toggleFullscreen}>
-          {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-        </button>
-
-        {/* Disconnect */}
-        <button className="hud-btn danger" onClick={onDisconnect}>
-          <X size={16} />
-          <span>Disconnetti</span>
-        </button>
-      </div>
-
-      {/* Main Viewport */}
-      <div className="canvas-viewport">
+    <div
+      className="viewer"
+      ref={containerRef}
+      style={frameSize ? { ['--ar' as string]: `${frameSize.w / frameSize.h}` } : undefined}
+    >
+      <div className="viewer-stage">
         <canvas
           ref={canvasRef}
-          className="remote-canvas"
-          width={stats.width}
-          height={stats.height}
+          className={`remote-canvas${phase === 'live' ? '' : ' hidden'}`}
+          width={1920}
+          height={1080}
+          tabIndex={0}
           onMouseMove={handleMouseMove}
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
@@ -504,6 +489,92 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           onTouchEnd={handleTouchEnd}
         />
       </div>
+
+      {!hudVisible && (
+        <>
+          <div className="hud-trigger" onMouseEnter={revealHud} />
+          <button className="hud-handle" aria-label="Mostra barra strumenti" onMouseEnter={revealHud} onClick={revealHud} />
+        </>
+      )}
+
+      <div
+        className={`hud${hudVisible ? '' : ' hidden'}`}
+        onMouseEnter={keepHud}
+        onMouseLeave={() => { if (!hudPinned) scheduleHideHud(); }}
+      >
+        <div className="hud-host">
+          <span className={`status-dot${phase === 'live' ? ' on' : ''}`} />
+          <span className="mono">{host}</span>
+        </div>
+
+        <div className="hud-stats">
+          <b>{fps}</b> fps{frameSize && <> · {frameSize.w}×{frameSize.h}</>}
+        </div>
+
+        <div className="hud-sep" />
+
+        <div className="segmented" role="radiogroup" aria-label="Qualità">
+          {(Object.keys(QUALITY) as Quality[]).map(q => (
+            <button
+              key={q}
+              role="radio"
+              aria-checked={quality === q}
+              className={`hud-btn${quality === q ? ' active' : ''}`}
+              onClick={() => changeQuality(q)}
+            >
+              {QUALITY[q].label}
+            </button>
+          ))}
+        </div>
+
+        <div className="hud-sep" />
+
+        <div className="hud-group">
+          {IS_TOUCH && (
+            <button
+              className="hud-btn"
+              title={touchMode === 'trackpad' ? 'Modalità trackpad: tocca per passare al tocco diretto' : 'Tocco diretto: tocca per passare al trackpad'}
+              onClick={() => setTouchMode(m => (m === 'trackpad' ? 'direct' : 'trackpad'))}
+            >
+              {touchMode === 'trackpad' ? <MousePointer2 size={16} /> : <Hand size={16} />}
+            </button>
+          )}
+          <button className="hud-btn" title="Tasto Windows / Super" onClick={() => sendSpecialKey('windows', 'tasto Super')}>
+            <Command size={16} />
+          </button>
+          <button className="hud-btn" title="Invia Ctrl+Alt+Canc" onClick={() => sendSpecialKey('ctrl_alt_del', 'Ctrl+Alt+Canc')}>
+            <ShieldAlert size={16} />
+          </button>
+          <button className="hud-btn" title={isFullscreen ? 'Esci da schermo intero' : 'Schermo intero'} onClick={toggleFullscreen}>
+            {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+          </button>
+          <button
+            className={`hud-btn${hudPinned ? ' active' : ''}`}
+            title={hudPinned ? 'Nascondi automaticamente la barra' : 'Tieni la barra sempre visibile'}
+            onClick={() => setHudPinned(p => !p)}
+          >
+            {hudPinned ? <PinOff size={16} /> : <Pin size={16} />}
+          </button>
+        </div>
+
+        <div className="hud-sep" />
+
+        <button className="hud-btn danger" onClick={onDisconnect}>
+          <X size={16} />
+          <span>Disconnetti</span>
+        </button>
+      </div>
+
+      {phase !== 'live' && (
+        <div className="viewer-overlay">
+          <div className="overlay-box">
+            <LoaderCircle size={28} className="spin" />
+            <h2>{phaseText[phase]}</h2>
+            <span className="mono">{host}:{port}</span>
+            <button className="btn btn-secondary btn-sm" onClick={onDisconnect}>Annulla</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

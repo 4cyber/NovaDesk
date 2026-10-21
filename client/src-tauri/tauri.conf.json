@@ -14,12 +14,13 @@
     "windows": [
       {
         "label": "main",
-        "title": "NovaDesk Ultra",
+        "title": "NovaDesk",
         "width": 1100,
         "height": 720,
         "minWidth": 850,
         "minHeight": 600,
-        "center": true
+        "center": true,
+        "visible": false
       }
     ],
     "security": {
@@ -43,15 +44,17 @@
         },
         "depends": [
           "gstreamer1.0-tools",
-          "gstreamer1.0-pipewire",
-          "gstreamer1.0-plugins-good"
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good",
+          "libayatana-appindicator3-1"
         ]
       },
       "rpm": {
         "depends": [
           "gstreamer1",
+          "gstreamer1-plugins-base",
           "gstreamer1-plugins-good",
-          "pipewire-gstreamer"
+          "libayatana-appindicator-gtk3"
         ]
       }
     }

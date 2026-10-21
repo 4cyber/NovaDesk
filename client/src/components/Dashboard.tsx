@@ -1,45 +1,101 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import type { FC, FormEvent, MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { 
-  Laptop, Shield, Copy, ArrowRight, 
-  Trash2, Wifi, RefreshCw
+import {
+  Copy, Check, RefreshCw, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
+import { Header } from './Header';
+import { Settings } from './Settings';
+
+const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 interface DashboardProps {
   onConnect: (host: string, port: number, password?: string) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
 }
 
+const DEVICES_KEY = 'novadesk_devices';
+
+function loadDevices(): SavedDevice[] {
+  try {
+    const saved = localStorage.getItem(DEVICES_KEY);
+    return saved ? JSON.parse(saved) : [];
+  } catch {
+    return [];
+  }
+}
+
+function storeDevices(devices: SavedDevice[]) {
+  try {
+    localStorage.setItem(DEVICES_KEY, JSON.stringify(devices.slice(0, 12)));
+  } catch {
+    // Storage unavailable: the list only lives for this session
+  }
+}
+
+function formatId(id: string): string {
+  return /\d/.test(id) ? id.replace(/-/g, ' ') : '··· ··· ···';
+}
+
+function timeAgo(ts?: number): string {
+  if (!ts) return 'mai';
+  const s = Math.round((Date.now() - ts) / 1000);
+  if (s < 60) return 'adesso';
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min fa`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} h fa`;
+  const d = Math.round(h / 24);
+  return d === 1 ? 'ieri' : `${d} giorni fa`;
+}
+
+/** Copy button that briefly turns into a check mark. */
+const CopyButton: FC<{ text: string; label: string; onToast: DashboardProps['onToast'] }> = ({ text, label, onToast }) => {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      className={`icon-btn${done ? ' done' : ''}`}
+      title={`Copia ${label.toLowerCase()}`}
+      onClick={() => {
+        navigator.clipboard.writeText(text).then(
+          () => {
+            setDone(true);
+            setTimeout(() => setDone(false), 1400);
+          },
+          () => onToast('Impossibile accedere agli appunti', 'warning')
+        );
+      }}
+    >
+      {done ? <Check size={16} /> : <Copy size={16} />}
+    </button>
+  );
+};
+
 export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
-  // Remote connection form
   const [targetHost, setTargetHost] = useState('');
   const [targetPassword, setTargetPassword] = useState('');
+  const passwordRef = useRef<HTMLInputElement | null>(null);
 
-  // Local host configuration
   const [localConfig, setLocalConfig] = useState<LocalHostConfig>({
     device_id: '--- --- ---',
     password: '------',
     host_ip: '127.0.0.1',
     port: 7860,
-    allow_mouse_keyboard: true,
-    allow_clipboard: true,
-    allow_file_transfer: true,
   });
   const [isServerRunning, setIsServerRunning] = useState(false);
+  const [recentDevices, setRecentDevices] = useState<SavedDevice[]>(loadDevices);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [unattended, setUnattended] = useState(false);
 
-  // Address book / recent devices
-  const [recentDevices, setRecentDevices] = useState<SavedDevice[]>(() => {
-    try {
-      const saved = localStorage.getItem('novadesk_devices');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  useEffect(() => {
+    if (!IN_TAURI) return;
+    invoke<{ unattended_enabled: boolean }>('get_settings')
+      .then(s => setUnattended(s.unattended_enabled))
+      .catch(() => {});
+  }, []);
 
-  // Check if local host server is running (via Tauri invoke or HTTP)
+  // Host config from the Tauri backend, or from the local HTTP API in a browser
   const fetchLocalServerConfig = async () => {
     try {
       const cfg = await invoke<LocalHostConfig>('get_host_config');
@@ -49,14 +105,13 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
         return;
       }
     } catch {
-      // Fallback to HTTP API
+      // Not running inside Tauri
     }
 
     try {
       const res = await fetch('http://127.0.0.1:7860/api/config');
       if (res.ok) {
-        const data = await res.json();
-        setLocalConfig(data);
+        setLocalConfig(await res.json());
         setIsServerRunning(true);
       } else {
         setIsServerRunning(false);
@@ -70,18 +125,22 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     try {
       const newPass = await invoke<string>('regenerate_password');
       setLocalConfig(c => ({ ...c, password: newPass }));
-      onToast("Nuova password generata!", 'success');
+      onToast('Nuova password generata', 'success');
       return;
-    } catch {}
+    } catch {
+      // Not running inside Tauri
+    }
 
     try {
       const res = await fetch('http://127.0.0.1:7860/api/regenerate_password', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
         setLocalConfig(c => ({ ...c, password: data.password }));
-        onToast("Nuova password generata!", 'success');
+        onToast('Nuova password generata', 'success');
       }
-    } catch {}
+    } catch {
+      onToast('Impossibile rigenerare la password', 'warning');
+    }
   };
 
   useEffect(() => {
@@ -90,245 +149,230 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     return () => clearInterval(timer);
   }, []);
 
-  // Save address book to localStorage
-  const saveDevice = (host: string, port: number, name?: string) => {
-    const updated = [...recentDevices];
-    const existingIndex = updated.findIndex(d => d.host === host && d.port === port);
-    const newDevice: SavedDevice = {
-      id: `${host}:${port}`,
-      name: name || `PC ${host}`,
-      host,
-      port,
-      lastConnected: Date.now()
-    };
-
-    if (existingIndex >= 0) {
-      updated[existingIndex] = { ...updated[existingIndex], lastConnected: Date.now() };
-    } else {
-      updated.unshift(newDevice);
-    }
-
+  const saveDevice = (host: string, port: number) => {
+    const id = `${host}:${port}`;
+    const existing = recentDevices.find(d => d.id === id);
+    const device: SavedDevice = existing
+      ? { ...existing, lastConnected: Date.now() }
+      : { id, name: `PC ${host}`, host, port, lastConnected: Date.now() };
+    const updated = [device, ...recentDevices.filter(d => d.id !== id)];
     setRecentDevices(updated);
-    try {
-      localStorage.setItem('novadesk_devices', JSON.stringify(updated.slice(0, 10)));
-    } catch {}
+    storeDevices(updated);
   };
 
   const removeDevice = (id: string, e: MouseEvent) => {
     e.stopPropagation();
     const updated = recentDevices.filter(d => d.id !== id);
     setRecentDevices(updated);
-    try {
-      localStorage.setItem('novadesk_devices', JSON.stringify(updated));
-    } catch {}
-    onToast("Dispositivo rimosso dalla rubrica", 'info');
+    storeDevices(updated);
+    onToast('Dispositivo rimosso', 'info');
   };
 
-  // Handle Connect
-  const handleSubmitConnect = (e: FormEvent) => {
-    e.preventDefault();
-    let raw = targetHost.trim();
-    if (!raw) {
-      onToast("Inserisci un IP valido (es. 192.168.1.50)", 'warning');
-      return;
-    }
-
-    // Check if user entered an ID like 123-456-789
-    const idPattern = /^\d{3}[-\s]?\d{3}[-\s]?\d{3}$/;
-    if (idPattern.test(raw)) {
-      onToast("Per il controllo diretto usa l'indirizzo IP locale (es. 192.168.1.X:7860). La connessione via ID è prevista tramite relay.", 'warning');
-      return;
-    }
-
-    // Strip http://, ws://, trailing slashes
-    let cleaned = raw
-      .replace(/^(http|https|ws|wss):\/\//i, '')
-      .replace(/\/.*$/, '');
-
-    let host = cleaned;
-    let port = 7860;
-
-    if (cleaned.includes(':')) {
-      const parts = cleaned.split(':');
-      host = parts[0];
-      port = parseInt(parts[1], 10) || 7860;
-    }
-
+  const connectTo = (host: string, port: number) => {
     saveDevice(host, port);
     onConnect(host, port, targetPassword);
   };
 
-  const copyToClipboard = (text: string, label: string) => {
-    navigator.clipboard.writeText(text);
-    onToast(`${label} copiato negli appunti!`, 'success');
+  const handleSubmitConnect = (e: FormEvent) => {
+    e.preventDefault();
+    const raw = targetHost.trim();
+    if (!raw) {
+      onToast('Inserisci l\'indirizzo IP del computer remoto (es. 192.168.1.50)', 'warning');
+      return;
+    }
+
+    if (/^\d{3}[-\s]?\d{3}[-\s]?\d{3}$/.test(raw)) {
+      onToast('La connessione tramite ID non è ancora disponibile: usa l\'indirizzo IP mostrato sul PC remoto', 'warning');
+      return;
+    }
+
+    // Accept "host", "host:port" and pasted URLs
+    const cleaned = raw.replace(/^(http|https|ws|wss):\/\//i, '').replace(/\/.*$/, '');
+    let host = cleaned;
+    let port = 7860;
+    if (cleaned.includes(':')) {
+      const [h, p] = cleaned.split(':');
+      host = h;
+      port = parseInt(p, 10) || 7860;
+    }
+
+    connectTo(host, port);
   };
 
+  const selectDevice = (device: SavedDevice) => {
+    setTargetHost(device.port === 7860 ? device.host : `${device.host}:${device.port}`);
+    passwordRef.current?.focus();
+  };
+
+  const address = `${localConfig.host_ip}:${localConfig.port || 7860}`;
+  const selectedId = (() => {
+    const t = targetHost.trim();
+    return t.includes(':') ? t : `${t}:7860`;
+  })();
+
   return (
-    <main className="main-dashboard">
-      <div className="grid-cards">
-        {/* Left Card: This Device (Host) */}
-        <div className="glass-card">
-          <div className="card-header">
-            <div className="card-title-group">
-              <div className="card-icon cyan">
-                <Laptop size={20} />
-              </div>
-              <div>
-                <h2 className="card-title">Questo Host</h2>
-                <p className="card-subtitle">
-                  {isServerRunning ? "Server NovaDesk attivo su questo PC" : "Server locale in attesa o spento"}
-                </p>
-              </div>
+    <div className="app-shell">
+      <Header hostActive={isServerRunning} onOpenSettings={IN_TAURI ? () => setSettingsOpen(true) : undefined} />
+
+      <div className="layout">
+        <aside className="sidebar">
+          <div className="sidebar-intro">
+            <span className="section-label">Questo dispositivo</span>
+            <p>Comunica ID, indirizzo e password a chi deve collegarsi a questo PC.</p>
+          </div>
+
+          <div className="field-block">
+            <span className="field-name">ID NovaDesk</span>
+            <div className="value-row hero">
+              <span className="value">{formatId(localConfig.device_id)}</span>
+              <CopyButton text={localConfig.device_id} label="ID" onToast={onToast} />
             </div>
-            {isServerRunning ? (
-              <span className="logo-badge" style={{ margin: 0 }}>ATTIVO</span>
-            ) : (
-              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>STANDBY</span>
+          </div>
+
+          <div className="field-block">
+            <span className="field-name">Indirizzo</span>
+            <div className="value-row">
+              <span className="value">{address}</span>
+              <CopyButton text={address} label="Indirizzo" onToast={onToast} />
+            </div>
+          </div>
+
+          <div className="field-block">
+            <span className="field-name">Password temporanea</span>
+            <div className="value-row">
+              <span className="value">{localConfig.password}</span>
+              <button className="icon-btn" title="Genera una nuova password" onClick={handleRegenPassword}>
+                <RefreshCw size={16} />
+              </button>
+              <CopyButton text={localConfig.password || ''} label="Password" onToast={onToast} />
+            </div>
+            {IN_TAURI && (
+              <button className="unattended-link" onClick={() => setSettingsOpen(true)}>
+                <LockKeyhole size={13} />
+                {unattended ? 'Accesso non presidiato attivo' : 'Imposta un accesso non presidiato'}
+              </button>
             )}
           </div>
 
-          <div className="id-display-box">
-            <div>
-              <div className="id-label">ID NovaDesk</div>
-              <div className="id-number">{localConfig.device_id}</div>
-            </div>
-            <button 
-              className="btn-copy" 
-              onClick={() => copyToClipboard(localConfig.device_id, "ID")}
-            >
-              <Copy size={14} />
-              <span>Copia</span>
-            </button>
+          <div className="hint-card">
+            <Smartphone size={16} />
+            <span>
+              Da smartphone o tablet apri <strong className="mono">http://{address}</strong> nel browser,
+              senza installare nulla.
+            </span>
           </div>
+        </aside>
 
-          <div className="password-box">
-            <div>
-              <div className="id-label">Password Sessione</div>
-              <div className="password-value">{localConfig.password}</div>
-            </div>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <button 
-                className="btn-copy" 
-                title="Genera nuova password"
-                onClick={handleRegenPassword}
-              >
-                <RefreshCw size={14} />
-              </button>
-              <button 
-                className="btn-copy" 
-                title="Copia password"
-                onClick={() => copyToClipboard(localConfig.password || '', "Password")}
-              >
-                <Copy size={14} />
-              </button>
-            </div>
-          </div>
+        <main className="main">
+          <div className="main-inner">
+            <section>
+              <h1 className="page-title">Connetti a un computer</h1>
+              <p className="page-subtitle">Inserisci l'indirizzo e la password mostrati su NovaDesk nell'altro PC.</p>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-            <Wifi size={14} />
-            <span>IP Locale: <strong style={{ color: '#fff' }}>{localConfig.host_ip}:{localConfig.port || 7860}</strong></span>
-          </div>
-        </div>
+              <div className="connect-card">
+                <form className="connect-form" onSubmit={handleSubmitConnect}>
+                  <div className="input-group">
+                    <label htmlFor="target-host">Indirizzo remoto</label>
+                    <input
+                      id="target-host"
+                      className="input mono"
+                      placeholder="192.168.1.50"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={targetHost}
+                      onChange={(e) => setTargetHost(e.target.value)}
+                    />
+                  </div>
 
-        {/* Right Card: Connect to Remote */}
-        <div className="glass-card">
-          <div className="card-header">
-            <div className="card-title-group">
-              <div className="card-icon violet">
-                <Shield size={20} />
+                  <div className="input-group">
+                    <label htmlFor="target-password">Password</label>
+                    <input
+                      id="target-password"
+                      ref={passwordRef}
+                      type="password"
+                      className="input"
+                      placeholder="Password del PC remoto"
+                      value={targetPassword}
+                      onChange={(e) => setTargetPassword(e.target.value)}
+                    />
+                  </div>
+
+                  <button type="submit" className="btn btn-primary">
+                    <span>Connetti</span>
+                    <ArrowRight size={16} />
+                  </button>
+                </form>
+                <p className="connect-note">La porta predefinita è 7860: scrivi <span className="mono">indirizzo:porta</span> solo se è diversa.</p>
               </div>
-              <div>
-                <h2 className="card-title">Controllo Remoto</h2>
-                <p className="card-subtitle">Accedi a un altro computer o server</p>
+            </section>
+
+            <section>
+              <div className="section-head">
+                <h2 className="section-title">
+                  Dispositivi recenti
+                  {recentDevices.length > 0 && <span className="section-count">{recentDevices.length}</span>}
+                </h2>
               </div>
-            </div>
+
+              {recentDevices.length === 0 ? (
+                <div className="empty-state">
+                  <Plug size={22} />
+                  <strong>Nessun dispositivo recente</strong>
+                  <span>I computer a cui ti colleghi compariranno qui.</span>
+                </div>
+              ) : (
+                <div className="device-grid">
+                  {recentDevices.map(device => (
+                    <div
+                      key={device.id}
+                      className={`device-card${selectedId === device.id ? ' selected' : ''}`}
+                      onClick={() => selectDevice(device)}
+                    >
+                      <button
+                        className="icon-btn danger device-remove"
+                        title="Rimuovi dai recenti"
+                        onClick={(e) => removeDevice(device.id, e)}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+
+                      <div className="device-top">
+                        <div className="device-thumb">
+                          <Monitor size={20} />
+                        </div>
+                        <div className="device-text">
+                          <div className="device-name">{device.name}</div>
+                          <div className="device-addr">{device.host}:{device.port}</div>
+                        </div>
+                      </div>
+
+                      <div className="device-bottom">
+                        <span className="device-meta">
+                          <Clock size={13} />
+                          {timeAgo(device.lastConnected)}
+                        </span>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            connectTo(device.host, device.port);
+                          }}
+                        >
+                          Connetti
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
           </div>
-
-          <form onSubmit={handleSubmitConnect} style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
-            <div className="input-group">
-              <label className="input-label">Indirizzo IP o ID Host Remoto</label>
-              <input
-                type="text"
-                className="input-field"
-                placeholder="es. 192.168.1.50 oppure ID"
-                value={targetHost}
-                onChange={(e) => setTargetHost(e.target.value)}
-              />
-            </div>
-
-            <div className="input-group">
-              <label className="input-label">Password di Accesso</label>
-              <input
-                type="password"
-                className="input-field"
-                placeholder="Inserisci password del computer remoto"
-                value={targetPassword}
-                onChange={(e) => setTargetPassword(e.target.value)}
-              />
-            </div>
-
-            <button type="submit" className="btn-primary" style={{ marginTop: '0.5rem' }}>
-              <span>CONNETTI ORA</span>
-              <ArrowRight size={18} />
-            </button>
-          </form>
-        </div>
+        </main>
       </div>
 
-      {/* Address Book / Recent Devices */}
-      <div className="glass-card recent-devices-card">
-        <div className="card-header">
-          <div className="card-title-group">
-            <h3 style={{ fontSize: '1.05rem', fontWeight: 700 }}>Dispositivi Recenti</h3>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>({recentDevices.length})</span>
-          </div>
-        </div>
-
-        {recentDevices.length === 0 ? (
-          <div style={{ padding: '1.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-            Nessun dispositivo recente. Connettiti a un PC per salvarlo qui automaticamente.
-          </div>
-        ) : (
-          <div className="recent-devices-list">
-            {recentDevices.map(device => (
-              <div 
-                key={device.id} 
-                className="device-item"
-                onClick={() => {
-                  setTargetHost(`${device.host}:${device.port}`);
-                  onToast(`Selezionato ${device.name}`, 'info');
-                }}
-                style={{ cursor: 'pointer' }}
-              >
-                <div className="device-info">
-                  <div className="device-name">{device.name}</div>
-                  <div className="device-host">{device.host}:{device.port}</div>
-                </div>
-
-                <div className="device-actions">
-                  <button 
-                    className="btn-icon" 
-                    title="Rimuovi"
-                    onClick={(e) => removeDevice(device.id, e)}
-                  >
-                    <Trash2 size={14} color="#f43f5e" />
-                  </button>
-                  <button 
-                    className="btn-copy" 
-                    style={{ padding: '5px 10px' }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onConnect(device.host, device.port, targetPassword);
-                    }}
-                  >
-                    Connetti
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </main>
+      {settingsOpen && (
+        <Settings onClose={() => setSettingsOpen(false)} onToast={onToast} onUnattendedChange={setUnattended} />
+      )}
+    </div>
   );
 };

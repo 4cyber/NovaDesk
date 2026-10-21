@@ -1,34 +1,31 @@
 import type { FC } from 'react';
-import { Monitor } from 'lucide-react';
+import { MonitorSmartphone, Settings as SettingsIcon } from 'lucide-react';
 
 interface HeaderProps {
-  statusText?: string;
-  isConnected?: boolean;
+  hostActive: boolean;
+  /** Shown only inside the desktop app, where settings exist. */
+  onOpenSettings?: () => void;
 }
 
-export const Header: FC<HeaderProps> = ({ 
-  statusText = 'Pronto', 
-  isConnected = false 
-}) => {
-  return (
-    <header>
-      <div className="logo-box">
-        <div className="logo-icon">
-          <Monitor size={20} />
-        </div>
-        <div>
-          <span className="logo-title">NovaDesk</span>
-          <span className="logo-badge">Ultra</span>
-        </div>
+export const Header: FC<HeaderProps> = ({ hostActive, onOpenSettings }) => (
+  <header className="topbar">
+    <div className="brand">
+      <div className="brand-mark">
+        <MonitorSmartphone size={16} />
       </div>
+      <span>NovaDesk</span>
+    </div>
 
-      <div className="header-status">
-        <div 
-          className="status-dot" 
-          style={{ background: isConnected ? '#06b6d4' : '#10b981' }} 
-        />
-        <span>{statusText}</span>
+    <div className="topbar-actions">
+      <div className="status-pill">
+        <span className={`status-dot${hostActive ? ' on' : ''}`} />
+        <span>{hostActive ? 'Pronto a ricevere connessioni' : 'Host non attivo'}</span>
       </div>
-    </header>
-  );
-};
+      {onOpenSettings && (
+        <button className="icon-btn" title="Impostazioni" aria-label="Impostazioni" onClick={onOpenSettings}>
+          <SettingsIcon size={18} />
+        </button>
+      )}
+    </div>
+  </header>
+);

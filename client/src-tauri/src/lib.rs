@@ -1,10 +1,18 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::State;
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 pub mod input;
 #[cfg(target_os = "linux")]
 pub mod screencast;
+#[cfg(target_os = "linux")]
+pub mod pwcapture;
 pub mod server;
+pub mod settings;
 use server::{AppState, HostConfig, create_initial_state, start_server, generate_password};
 
 #[tauri::command]
@@ -19,11 +27,115 @@ fn regenerate_password(state: State<Arc<AppState>>) -> String {
     new_pass
 }
 
+/// Settings as shown in the settings dialog.
+#[derive(Serialize)]
+struct SettingsView {
+    autostart: bool,
+    start_minimized: bool,
+    close_to_tray: bool,
+    unattended_enabled: bool,
+    /// False when no tray icon could be created: tray options are then unavailable.
+    tray_available: bool,
+}
+
+/// Whether the tray icon exists (needs AppIndicator support on Linux).
+struct TrayAvailable(AtomicBool);
+
+#[tauri::command]
+fn get_settings(app: AppHandle, state: State<Arc<AppState>>, tray: State<TrayAvailable>) -> SettingsView {
+    let s = state.settings.read().unwrap();
+    SettingsView {
+        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        start_minimized: s.start_minimized,
+        close_to_tray: s.close_to_tray,
+        unattended_enabled: s.unattended_enabled(),
+        tray_available: tray.0.load(Ordering::Relaxed),
+    }
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let launcher = app.autolaunch();
+    let result = if enabled { launcher.enable() } else { launcher.disable() };
+    result.map_err(|e| format!("Impossibile modificare l'avvio automatico: {}", e))
+}
+
+#[tauri::command]
+fn update_settings(
+    state: State<Arc<AppState>>,
+    start_minimized: Option<bool>,
+    close_to_tray: Option<bool>,
+) -> Result<(), String> {
+    let mut s = state.settings.write().unwrap();
+    if let Some(v) = start_minimized {
+        s.start_minimized = v;
+    }
+    if let Some(v) = close_to_tray {
+        s.close_to_tray = v;
+    }
+    s.save()
+}
+
+/// Sets the fixed password for unattended access; `None` disables it.
+#[tauri::command]
+async fn set_unattended_password(state: State<'_, Arc<AppState>>, password: Option<String>) -> Result<(), String> {
+    let mut updated = state.settings.read().unwrap().clone();
+    // Hashing is slow on purpose: keep it off the main thread
+    let updated = tauri::async_runtime::spawn_blocking(move || {
+        updated.set_unattended_password(password.as_deref()).map(|_| updated)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    updated.save()?;
+    *state.settings.write().unwrap() = updated;
+    Ok(())
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Apri NovaDesk", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "Esci", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &separator, &quit])?;
+
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("NovaDesk")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        // Windows/macOS only: on Linux the tray icon just opens its menu
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+/// Argument the autostart entry launches the app with.
+const AUTOSTART_ARG: &str = "--minimized";
+
 const USAGE: &str = "\
 NovaDesk Ultra
 
 Uso:
   novadesk                       Avvia l'app con interfaccia grafica
+  novadesk --minimized           Come sopra, ma resta nella tray se impostato (avvio automatico)
   novadesk --server [opzioni]    Avvia solo il server host, senza interfaccia
 
 Opzioni (--server):
@@ -88,8 +200,23 @@ fn attach_parent_console() {
     }
 }
 
+/// Makes screen sizes and pointer coordinates physical pixels. The GUI gets
+/// this from tao when it opens the window; without it, display scaling makes
+/// enigo (logical GetSystemMetrics) disagree with xcap (physical capture).
+#[cfg(windows)]
+fn enable_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 /// Runs only the HTTP + WebSocket host, without the Tauri window.
 fn run_server(opts: ServerOptions) {
+    #[cfg(windows)]
+    enable_dpi_awareness();
     let state = create_initial_state();
     {
         let mut cfg = state.config.write().unwrap();
@@ -148,11 +275,48 @@ fn run_gui() {
     });
 
     tauri::Builder::default()
+        // Launching NovaDesk again shows the running instance (which owns port 7860)
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
+        .manage(TrayAvailable(AtomicBool::new(false)))
+        .setup(|app| {
+            let tray_ok = match build_tray(app) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("ℹ️ [NovaDesk] Icona nella tray non disponibile: {}", e);
+                    false
+                }
+            };
+            app.state::<TrayAvailable>().0.store(tray_ok, Ordering::Relaxed);
+
+            // The window starts hidden (tauri.conf.json) to avoid a flash when staying in the tray
+            let autostarted = std::env::args().any(|a| a == AUTOSTART_ARG);
+            let start_minimized = app.state::<Arc<AppState>>().settings.read().unwrap().start_minimized;
+            if !(autostarted && start_minimized && tray_ok) {
+                show_main_window(app.handle());
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let tray_ok = app.state::<TrayAvailable>().0.load(Ordering::Relaxed);
+                let close_to_tray = app.state::<Arc<AppState>>().settings.read().unwrap().close_to_tray;
+                if tray_ok && close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_host_config,
-            regenerate_password
+            regenerate_password,
+            get_settings,
+            set_autostart,
+            update_settings,
+            set_unattended_password
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

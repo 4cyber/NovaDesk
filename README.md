@@ -19,10 +19,12 @@ Condividi lo schermo del tuo PC e controllalo da un altro computer o direttament
 ## ✨ Caratteristiche
 
 - ♾️ **Nessun limite**: niente timer di sessione, niente popup di "uso commerciale", niente account.
-- ⚡ **Streaming fino a 60 fps**: su GNOME Wayland usa la cattura nativa di Mutter tramite PipeWire, con cursore incorporato e frame inviati solo quando lo schermo cambia.
+- ⚡ **Streaming fino a 60 fps**: su GNOME Wayland usa la cattura nativa di Mutter tramite un client PipeWire integrato (buffer DMA-BUF, senza il limitatore di framerate di Mutter), con cursore incorporato e frame inviati solo quando lo schermo cambia.
 - 🌐 **Accesso dal browser**: da qualsiasi telefono, tablet o PC basta aprire `http://<IP_DEL_PC>:7860`, senza installare nulla.
 - 🖱️ **Mouse, tastiera e touch**: trackpad virtuale o touch diretto, scroll a due dita, tasti speciali (`Win`, `Ctrl+Alt+Canc`).
 - 🎚️ **Profili di qualità**: *Alta / Bilanciata / Veloce*, modificabili durante la sessione.
+- 🔐 **Accesso non presidiato**: password fissa (salvata solo come hash Argon2) per collegarsi a un PC senza nessuno davanti, con blocco dopo 5 tentativi errati.
+- 🚀 **Avvio con il sistema e tray**: parte all'accesso, può restare nella tray e continua ad accettare connessioni a finestra chiusa.
 - 🖥️ **Modalità server**: `novadesk --server` avvia solo l'host, senza finestra (ideale come servizio).
 - 🪶 **Leggero**: pacchetto da ~3,5 MB, nessun runtime da installare (niente Python, niente Electron).
 
@@ -49,7 +51,7 @@ Scarica l'ultima versione dalla pagina **[Releases](https://github.com/4cyber/No
 sudo apt install ./NovaDesk_*_amd64.deb
 ```
 
-Il pacchetto installa da solo tutte le dipendenze (WebKitGTK, GStreamer, plugin PipeWire) e la regola udev per l'input.
+Il pacchetto installa da solo tutte le dipendenze (WebKitGTK, GStreamer) e la regola udev per l'input.
 
 ### Fedora / openSUSE (`.rpm`)
 
@@ -63,13 +65,13 @@ L'AppImage contiene l'interfaccia ma **non** GStreamer, che serve per lo streami
 
 ```bash
 # Ubuntu / Debian / Mint
-sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good
+sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 
 # Fedora
-sudo dnf install gstreamer1 gstreamer1-plugins-good pipewire-gstreamer
+sudo dnf install gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good
 
 # Arch / Manjaro / EndeavourOS
-sudo pacman -S gstreamer gst-plugins-good gst-plugin-pipewire
+sudo pacman -S gstreamer gst-plugins-base gst-plugins-good
 
 # Poi avvia l'AppImage
 chmod +x NovaDesk_*_amd64.AppImage
@@ -119,11 +121,22 @@ Esegui l'installer `.exe` (o il `.msi`). Note:
 
 ## 🎮 Utilizzo
 
-1. **Sul PC da controllare** avvia NovaDesk: la scheda *Questo Host* mostra IP, ID e password di sessione.
+1. **Sul PC da controllare** avvia NovaDesk: la colonna *Questo dispositivo* mostra ID, indirizzo e password temporanea.
 2. **Dall'altro dispositivo**:
-   - con l'app NovaDesk: scheda *Controllo Remoto*, inserisci IP e password;
-   - dal browser: apri `http://<IP_DEL_PC>:7860` e inserisci la password.
-3. Durante la sessione, l'HUD in alto mostra gli FPS e permette di cambiare qualità, modalità touch, schermo intero e tasti speciali.
+   - con l'app NovaDesk: inserisci indirizzo e password in *Connetti a un computer*;
+   - dal browser: apri `http://<IP_DEL_PC>:7860` e inserisci la password (il browser non la riceve mai in automatico).
+3. Durante la sessione, la barra in alto (si nasconde da sola: porta il mouse sul bordo superiore per riaprirla, o fissala con la puntina) mostra FPS e risoluzione e permette di cambiare qualità, modalità touch, schermo intero e tasti speciali.
+
+### ⚙️ Impostazioni
+
+Dall'icona a ingranaggio in alto a destra:
+
+- **Avvia con il sistema**: crea la voce di avvio automatico (`~/.config/autostart` su Linux, registro su Windows).
+- **All'avvio automatico resta nella tray**: all'accesso NovaDesk non apre la finestra.
+- **Chiudendo la finestra resta nella tray** (attivo di default): il PC resta raggiungibile; per uscire usa *Esci* dal menu dell'icona. Riaprire NovaDesk dal menu delle applicazioni mostra la finestra già in esecuzione.
+- **Accesso non presidiato**: una password fissa valida insieme a quella temporanea. È salvata come hash in `~/.config/novadesk/settings.json` (`%APPDATA%\novadesk\settings.json` su Windows) e vale anche per `novadesk --server`. Dopo 5 tentativi sbagliati un indirizzo è bloccato per un minuto.
+
+Su GNOME l'icona nella tray richiede l'estensione *AppIndicator* (già presente su Ubuntu e Zorin).
 
 ### 🖥️ Modalità server (senza interfaccia)
 
@@ -193,19 +206,19 @@ sudo apt install build-essential curl wget file pkg-config libssl-dev \
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
   libpipewire-0.3-dev libspa-0.2-dev libclang-dev libdbus-1-dev libgbm-dev libegl1-mesa-dev \
   libwayland-dev libxcb1-dev libxcb-randr0-dev libxrandr-dev libudev-dev \
-  gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good
+  gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 
 # Fedora
 sudo dnf group install c-development
 sudo dnf install curl wget file openssl-devel webkit2gtk4.1-devel libappindicator-gtk3-devel \
   librsvg2-devel libxdo-devel pipewire-devel clang-devel dbus-devel mesa-libgbm-devel \
   mesa-libEGL-devel wayland-devel libxcb-devel libXrandr-devel systemd-devel \
-  gstreamer1 gstreamer1-plugins-good pipewire-gstreamer
+  gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good
 
 # Arch / Manjaro
 sudo pacman -S --needed base-devel curl wget file openssl webkit2gtk-4.1 libappindicator-gtk3 \
   librsvg xdotool pipewire clang dbus mesa wayland libxcb libxrandr \
-  gstreamer gst-plugins-good gst-plugin-pipewire
+  gstreamer gst-plugins-base gst-plugins-good
 ```
 
 Su **Windows** servono [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (carico di lavoro *Sviluppo di applicazioni desktop con C++*) e WebView2 (già presente in Windows 10/11).
@@ -233,8 +246,8 @@ Variabili utili per il debug:
 
 Ogni push su `main` avvia la GitHub Action [`release.yml`](.github/workflows/release.yml), che compila Linux (Ubuntu 22.04) e Windows e pubblica una nuova Release con tutti i pacchetti.
 
-- La versione è `MAJOR.MINOR` da `client/src-tauri/tauri.conf.json` più il numero di commit su `main` (il primo commit è `v1.0.0`, poi `v1.0.1`, ...).
-  Per passare alla serie `1.1.x` cambia `"version"` in `1.1.0`.
+- La versione è `MAJOR.MINOR` da `client/src-tauri/tauri.conf.json` più il primo numero di patch libero tra i tag esistenti (`v1.0.0`, poi `v1.0.1`, ...).
+  Per passare alla serie `1.1.x` cambia `"version"` in `1.1.0`: la prima release sarà `v1.1.0`.
 - I push che toccano solo documentazione (`*.md`) o `.gitignore` non avviano la build.
 - Si può anche lanciare a mano da *Actions → Release → Run workflow*.
 

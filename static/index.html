@@ -663,13 +663,16 @@
                 const res = await fetch('/api/config');
                 myConfig = await res.json();
                 document.getElementById('my-device-id').textContent = myConfig.device_id;
-                document.getElementById('my-password').textContent = myConfig.password;
+                // The host only reveals its password to itself (127.0.0.1): elsewhere it must be typed
+                document.getElementById('my-password').textContent = myConfig.password || '••••••';
                 
                 // Smart Host Pre-filling:
                 // If viewing from phone (e.g. 192.168.1.138:7860), auto-target the server's IP
                 const currentHost = window.location.hostname;
                 document.getElementById('target-id').value = currentHost;
-                document.getElementById('target-password').value = myConfig.password;
+                if (myConfig.password) {
+                    document.getElementById('target-password').value = myConfig.password;
+                }
 
                 const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
                 if (isMobile) {
@@ -695,6 +698,10 @@
 
         async function regeneratePassword() {
             const res = await fetch('/api/regenerate_password', { method: 'POST' });
+            if (!res.ok) {
+                showToast("Si può fare solo sul PC host");
+                return;
+            }
             const data = await res.json();
             myConfig.password = data.password;
             document.getElementById('my-password').textContent = data.password;
@@ -707,12 +714,12 @@
                 allow_mouse_keyboard: document.getElementById('perm-input').checked,
                 allow_clipboard: document.getElementById('perm-clip').checked
             };
-            await fetch('/api/update_permissions', {
+            const res = await fetch('/api/update_permissions', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body)
             });
-            showToast("Permessi aggiornati!");
+            showToast(res.ok ? "Permessi aggiornati!" : "Si può fare solo sul PC host");
         }
 
         function startRemoteSession() {

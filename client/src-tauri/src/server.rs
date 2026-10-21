@@ -1,4 +1,6 @@
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
@@ -8,16 +10,19 @@ use axum::{
     Router,
     routing::{get, post},
     extract::{
+        ConnectInfo,
         State,
         ws::{WebSocketUpgrade, WebSocket, Message},
     },
-    response::{Html, IntoResponse, Json},
+    http::StatusCode,
+    response::{Html, IntoResponse, Json, Response},
 };
 use futures_util::{StreamExt, SinkExt};
 use tokio::sync::{mpsc, watch, Notify};
 use xcap::Monitor;
 
 use crate::input::InputController;
+use crate::settings::{self, Settings};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostConfig {
@@ -39,7 +44,39 @@ pub struct UpdatePermissionsPayload {
 
 pub struct AppState {
     pub config: RwLock<HostConfig>,
+    pub settings: RwLock<Settings>,
     pub input: InputController,
+    /// Failed logins per address, to slow down password guessing.
+    auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+/// Failed attempts after which an address is locked out for `AUTH_LOCKOUT`.
+const AUTH_MAX_FAILURES: u32 = 5;
+const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+
+impl AppState {
+    fn locked_out(&self, ip: IpAddr) -> bool {
+        let mut failures = self.auth_failures.lock().unwrap();
+        match failures.get(&ip) {
+            Some(&(count, last)) if last.elapsed() < AUTH_LOCKOUT => count >= AUTH_MAX_FAILURES,
+            Some(_) => {
+                failures.remove(&ip);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_auth(&self, ip: IpAddr, success: bool) {
+        let mut failures = self.auth_failures.lock().unwrap();
+        if success {
+            failures.remove(&ip);
+        } else {
+            let entry = failures.entry(ip).or_insert((0, Instant::now()));
+            entry.0 += 1;
+            entry.1 = Instant::now();
+        }
+    }
 }
 
 pub fn get_local_ip() -> String {
@@ -90,7 +127,9 @@ pub fn create_initial_state() -> Arc<AppState> {
             allow_clipboard: true,
             allow_file_transfer: true,
         }),
+        settings: RwLock::new(Settings::load()),
         input: InputController::new(),
+        auth_failures: Mutex::new(HashMap::new()),
     })
 }
 
@@ -100,22 +139,39 @@ async fn handle_index() -> impl IntoResponse {
     Html(HTML)
 }
 
-async fn handle_get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// The session password is only shown to this machine: anyone else must type it.
+async fn handle_get_config(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
     let mut cfg = state.config.read().unwrap().clone();
     cfg.host_ip = get_local_ip();
+    if !addr.ip().is_loopback() {
+        cfg.password.clear();
+    }
     Json(cfg)
 }
 
-async fn handle_regen_password(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn handle_regen_password(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !addr.ip().is_loopback() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let new_pass = generate_password();
     state.config.write().unwrap().password = new_pass.clone();
-    Json(serde_json::json!({ "password": new_pass }))
+    Json(serde_json::json!({ "password": new_pass })).into_response()
 }
 
 async fn handle_update_permissions(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<UpdatePermissionsPayload>,
-) -> impl IntoResponse {
+) -> Response {
+    if !addr.ip().is_loopback() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut cfg = state.config.write().unwrap();
     if let Some(mk) = payload.allow_mouse_keyboard {
         cfg.allow_mouse_keyboard = mk;
@@ -126,15 +182,30 @@ async fn handle_update_permissions(
     if let Some(ft) = payload.allow_file_transfer {
         cfg.allow_file_transfer = ft;
     }
-    Json(serde_json::json!({ "success": true }))
+    Json(serde_json::json!({ "success": true })).into_response()
 }
 
 // WebSocket handler
 async fn handle_ws(
     ws: WebSocketUpgrade,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_ws_session(socket, state))
+    ws.on_upgrade(move |socket| handle_ws_session(socket, state, addr.ip()))
+}
+
+/// Accepts the session password, or the unattended-access password if one is set.
+async fn check_password(state: &Arc<AppState>, session_password: &str, given: &str) -> bool {
+    if !session_password.is_empty() && given == session_password {
+        return true;
+    }
+    let Some(hash) = state.settings.read().unwrap().unattended_password_hash.clone() else {
+        return false;
+    };
+    let given = given.to_string();
+    tokio::task::spawn_blocking(move || settings::verify_password(&hash, &given))
+        .await
+        .unwrap_or(false)
 }
 
 /// Frames sent but not yet acknowledged by the viewer. Two keeps the link busy
@@ -245,7 +316,7 @@ fn monitor_geometry() -> ScreenGeometry {
     }
 }
 
-async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
     let expected_password = {
@@ -293,11 +364,22 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>) {
                 continue;
             }
             let pass = val.get("password").and_then(|v| v.as_str()).unwrap_or("");
-            if !expected_password.is_empty() && pass != expected_password {
+            let failure = if state.locked_out(peer) {
+                Some("Troppi tentativi errati: riprova tra un minuto")
+            } else if check_password(&state, &expected_password, pass).await {
+                state.record_auth(peer, true);
+                None
+            } else {
+                state.record_auth(peer, false);
+                // Slows down guessing on a single connection
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some("Password non valida")
+            };
+            if let Some(message) = failure {
                 let res = serde_json::json!({
                     "type": "auth_result",
                     "success": false,
-                    "message": "Password non valida"
+                    "message": message
                 });
                 let _ = out_tx.send(Message::Text(res.to_string().into())).await;
                 break;
@@ -411,7 +493,7 @@ async fn run_streamer(
             let (q, s) = settings.get();
             match crate::screencast::MutterScreenCastStream::start(q, s).await {
                 Ok(stream) => {
-                    run_wayland_stream(stream, &state, &out_tx, &settings, &flow, &mut stop_rx, geometry).await;
+                    run_wayland_stream(stream, &state, &out_tx, &settings, &flow, &mut stop_rx).await;
                     return;
                 }
                 Err(e) => {
@@ -498,17 +580,10 @@ async fn run_wayland_stream(
     settings: &StreamSettings,
     flow: &FlowControl,
     stop_rx: &mut watch::Receiver<bool>,
-    geometry: ScreenGeometry,
 ) {
     println!("✨ [NovaDesk Stream] Flusso video PipeWire Wayland nativo ATTIVO (cursore incorporato, frame solo su cambiamento)!");
 
-    // xcap reports logical monitor sizes on Wayland; only trust them if the aspect ratio matches
-    let logical = {
-        let stream_ratio = stream.width as f64 / stream.height as f64;
-        let geo_ratio = geometry.width as f64 / geometry.height.max(1) as f64;
-        ((stream_ratio - geo_ratio).abs() < 0.02).then_some((geometry.width, geometry.height))
-    };
-    let input_session = stream.input_session(logical);
+    let input_session = stream.input_session();
     let stream_path = input_session.stream_path().unwrap_or_default().to_string();
     state.input.set_linked_session(input_session);
 
@@ -530,10 +605,7 @@ async fn run_wayland_stream(
         if version != seen_version {
             seen_version = version;
             let (q, s) = settings.get();
-            if let Err(e) = stream.reconfigure(q, s).await {
-                eprintln!("⚠️ [NovaDesk Wayland Stream] Riconfigurazione fallita: {}", e);
-                break;
-            }
+            stream.reconfigure(q, s);
         }
 
         let frame = tokio::select! {
@@ -696,7 +768,7 @@ pub async fn start_server(state: Arc<AppState>) {
         }
     };
 
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
         eprintln!("❌ [NovaDesk Host] Errore server Axum: {}", e);
     }
 }
@@ -717,6 +789,7 @@ mod tests {
     #[test]
     fn test_input_enigo() {
         use crate::input::InputController;
+use crate::settings::{self, Settings};
         let controller = InputController::new();
         controller.move_mouse_normalized(0.5, 0.5, (0, 0), (1920, 1080));
         controller.move_mouse_relative(10, 10);
