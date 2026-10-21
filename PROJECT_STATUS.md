@@ -115,6 +115,7 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
   Verificato con test unitari e dal vivo. `cargo audit` non riporta vulnerabilità (solo dipendenze non mantenute dello stack GTK/zbus); `npm audit`: 0.
 - **Rischio noto, non risolto**: il protocollo è in chiaro (HTTP/WebSocket senza TLS). Password e schermo sono leggibili da chi intercetta il traffico in rete. Usare solo in LAN fidate o via VPN finché non c'è la cifratura.
 - **Aggiornamento automatico**: `tauri-plugin-updater`, endpoint `https://github.com/4cyber/NovaDesk/releases/latest/download/latest.json`, verifica la firma con la chiave pubblica in `tauri.conf.json`. Si offre ma non si installa mai da solo.
+  - **Non attivo finché il repo è privato**: GitHub risponde 404 a `latest.json` e ai pacchetti per chi non è autenticato. Il repo resterà privato finché l'app non è stata testata a fondo e giudicata sicura (in particolare: protocollo ancora in chiaro, host Windows non provato). Fino ad allora gli aggiornamenti si installano a mano dalla pagina della release.
   - **Chiave privata**: `~/.tauri/novadesk-updater.key` (password in `~/.tauri/novadesk-updater.password`), copiata nei secret GitHub. **Va conservata in un backup**: se si perde, le app installate non accetteranno più aggiornamenti.
 - **CI**: `apt-get` con più tentativi e senza traduzioni; header PipeWire 1.0 dall'archivio Ubuntu invece che dal PPA (vedi sopra).
 
