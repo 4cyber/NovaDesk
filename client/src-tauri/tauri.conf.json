@@ -57,6 +57,18 @@
           "libayatana-appindicator-gtk3"
         ]
       }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFEODQzMkY3RUM2NkVGMDIKUldRQzcyYnM5ektFSFhiTVlTai9oYXBJZE9RVUJIemg3dWZEQWIwSC9WRWNsYXBUQjBOUGZTaksK",
+      "endpoints": [
+        "https://github.com/4cyber/NovaDesk/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

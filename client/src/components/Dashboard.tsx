@@ -2,13 +2,21 @@ import { useState, useEffect, useRef } from 'react';
 import type { FC, FormEvent, MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  Copy, Check, RefreshCw, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole
+  Copy, Check, RefreshCw, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole,
+  Download, LoaderCircle
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
 import { Header } from './Header';
 import { Settings } from './Settings';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+
+interface UpdateInfo {
+  version: string;
+  current_version: string;
+  notes?: string | null;
+}
 
 interface DashboardProps {
   onConnect: (host: string, port: number, password?: string) => void;
@@ -87,6 +95,28 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const [recentDevices, setRecentDevices] = useState<SavedDevice[]>(loadDevices);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [unattended, setUnattended] = useState(false);
+
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [installing, setInstalling] = useState(false);
+
+  // Updates are only offered, never installed by themselves
+  useEffect(() => {
+    if (!IN_TAURI) return;
+    const check = () => invoke<UpdateInfo | null>('check_update').then(setUpdate).catch(() => {});
+    check();
+    const timer = setInterval(check, UPDATE_CHECK_INTERVAL);
+    return () => clearInterval(timer);
+  }, []);
+
+  const installUpdate = async () => {
+    setInstalling(true);
+    try {
+      await invoke('install_update');
+    } catch (e) {
+      setInstalling(false);
+      onToast(String(e), 'warning');
+    }
+  };
 
   useEffect(() => {
     if (!IN_TAURI) return;
@@ -265,6 +295,19 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
 
         <main className="main">
           <div className="main-inner">
+            {update && (
+              <div className="update-banner" role="status">
+                <Download size={18} />
+                <div className="update-text">
+                  <strong>È disponibile NovaDesk {update.version}</strong>
+                  <span>Hai la versione {update.current_version}. L'aggiornamento chiude NovaDesk e lo riapre.</span>
+                </div>
+                <button className="btn btn-primary btn-sm" onClick={installUpdate} disabled={installing}>
+                  {installing ? <><LoaderCircle size={14} className="spin" /> Aggiornamento…</> : 'Aggiorna e riavvia'}
+                </button>
+              </div>
+            )}
+
             <section>
               <h1 className="page-title">Connetti a un computer</h1>
               <p className="page-subtitle">Inserisci l'indirizzo e la password mostrati su NovaDesk nell'altro PC.</p>

@@ -14,7 +14,7 @@ use axum::{
         State,
         ws::{WebSocketUpgrade, WebSocket, Message},
     },
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json, Response},
 };
 use futures_util::{StreamExt, SinkExt};
@@ -55,27 +55,62 @@ const AUTH_MAX_FAILURES: u32 = 5;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 
 impl AppState {
-    fn locked_out(&self, ip: IpAddr) -> bool {
+    /// Counts a login attempt before checking it, so parallel connections cannot
+    /// get more guesses than allowed. Returns false while the address is locked out.
+    fn begin_auth_attempt(&self, ip: IpAddr) -> bool {
         let mut failures = self.auth_failures.lock().unwrap();
-        match failures.get(&ip) {
-            Some(&(count, last)) if last.elapsed() < AUTH_LOCKOUT => count >= AUTH_MAX_FAILURES,
-            Some(_) => {
-                failures.remove(&ip);
-                false
-            }
-            None => false,
+        if failures.len() > 1024 {
+            failures.retain(|_, (_, last)| last.elapsed() < AUTH_LOCKOUT);
         }
+        let entry = failures.entry(ip).or_insert((0, Instant::now()));
+        if entry.1.elapsed() >= AUTH_LOCKOUT {
+            *entry = (0, Instant::now());
+        }
+        if entry.0 >= AUTH_MAX_FAILURES {
+            return false;
+        }
+        entry.0 += 1;
+        entry.1 = Instant::now();
+        true
     }
 
-    fn record_auth(&self, ip: IpAddr, success: bool) {
-        let mut failures = self.auth_failures.lock().unwrap();
-        if success {
-            failures.remove(&ip);
+    fn auth_succeeded(&self, ip: IpAddr) {
+        self.auth_failures.lock().unwrap().remove(&ip);
+    }
+}
+
+/// Unauthenticated connections are closed after this long.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Viewer messages are small JSON commands; anything bigger is rejected.
+const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
+
+/// A request from a program on this machine, not from a web page of another
+/// site: loopback peer, loopback Host (blocks DNS rebinding, where an attacker's
+/// domain resolves to 127.0.0.1) and no foreign Origin (blocks cross-site requests).
+fn is_local_request(addr: &SocketAddr, headers: &HeaderMap) -> bool {
+    fn loopback_host(host: &str) -> bool {
+        let host = host.trim();
+        let name = if let Some(rest) = host.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
         } else {
-            let entry = failures.entry(ip).or_insert((0, Instant::now()));
-            entry.0 += 1;
-            entry.1 = Instant::now();
-        }
+            host.rsplit_once(':').map_or(host, |(h, port)| if port.chars().all(|c| c.is_ascii_digit()) { h } else { host })
+        };
+        name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+    if !addr.ip().is_loopback() {
+        return false;
+    }
+    let header = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    if !header(header::HOST).is_some_and(loopback_host) {
+        return false;
+    }
+    match header(header::ORIGIN) {
+        None => true,
+        // The desktop app's own webview
+        Some("tauri://localhost") | Some("http://tauri.localhost") | Some("https://tauri.localhost") => true,
+        Some(origin) => origin
+            .split_once("://")
+            .is_some_and(|(scheme, rest)| (scheme == "http" || scheme == "https") && loopback_host(rest.trim_end_matches('/'))),
     }
 }
 
@@ -142,11 +177,12 @@ async fn handle_index() -> impl IntoResponse {
 /// The session password is only shown to this machine: anyone else must type it.
 async fn handle_get_config(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let mut cfg = state.config.read().unwrap().clone();
     cfg.host_ip = get_local_ip();
-    if !addr.ip().is_loopback() {
+    if !is_local_request(&addr, &headers) {
         cfg.password.clear();
     }
     Json(cfg)
@@ -154,9 +190,10 @@ async fn handle_get_config(
 
 async fn handle_regen_password(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if !addr.ip().is_loopback() {
+    if !is_local_request(&addr, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let new_pass = generate_password();
@@ -166,10 +203,11 @@ async fn handle_regen_password(
 
 async fn handle_update_permissions(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<UpdatePermissionsPayload>,
 ) -> Response {
-    if !addr.ip().is_loopback() {
+    if !is_local_request(&addr, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut cfg = state.config.write().unwrap();
@@ -191,7 +229,9 @@ async fn handle_ws(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_session(socket, state, addr.ip()))
+    ws.max_message_size(MAX_CLIENT_MESSAGE)
+        .max_frame_size(MAX_CLIENT_MESSAGE)
+        .on_upgrade(move |socket| handle_ws_session(socket, state, addr.ip()))
 }
 
 /// Accepts the session password, or the unattended-access password if one is set.
@@ -347,7 +387,18 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     let mut streamer_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     // Main receive loop for incoming WebSocket messages
-    while let Some(Ok(msg)) = ws_receiver.next().await {
+    let auth_deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
+    loop {
+        let next = if authenticated.load(Ordering::Relaxed) {
+            ws_receiver.next().await
+        } else {
+            match tokio::time::timeout_at(auth_deadline, ws_receiver.next()).await {
+                Ok(next) => next,
+                // No password within AUTH_TIMEOUT: drop the connection
+                Err(_) => break,
+            }
+        };
+        let Some(Ok(msg)) = next else { break };
         let Message::Text(text) = msg else {
             if matches!(msg, Message::Close(_)) {
                 break;
@@ -364,13 +415,12 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                 continue;
             }
             let pass = val.get("password").and_then(|v| v.as_str()).unwrap_or("");
-            let failure = if state.locked_out(peer) {
+            let failure = if !state.begin_auth_attempt(peer) {
                 Some("Troppi tentativi errati: riprova tra un minuto")
             } else if check_password(&state, &expected_password, pass).await {
-                state.record_auth(peer, true);
+                state.auth_succeeded(peer);
                 None
             } else {
-                state.record_auth(peer, false);
                 // Slows down guessing on a single connection
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 Some("Password non valida")
@@ -787,6 +837,47 @@ mod tests {
     }
 
     #[test]
+    fn local_requests_need_loopback_host_and_origin() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        let req = |host: &str, origin: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, host.parse().unwrap());
+            if let Some(o) = origin {
+                h.insert(header::ORIGIN, o.parse().unwrap());
+            }
+            h
+        };
+        assert!(is_local_request(&local, &req("127.0.0.1:7860", None)));
+        assert!(is_local_request(&local, &req("localhost:7860", Some("http://localhost:1420"))));
+        assert!(is_local_request(&local, &req("[::1]:7860", Some("tauri://localhost"))));
+        assert!(is_local_request(&local, &req("127.0.0.1:7860", Some("http://127.0.0.1:7860"))));
+        // DNS rebinding: loopback peer, but the attacker's host name
+        assert!(!is_local_request(&local, &req("evil.example:7860", None)));
+        // Cross-site request from a page of another site
+        assert!(!is_local_request(&local, &req("127.0.0.1:7860", Some("https://evil.example"))));
+        assert!(!is_local_request(&local, &req("127.0.0.1:7860", Some("http://127.0.0.1.evil.example"))));
+        assert!(!is_local_request(&lan, &req("127.0.0.1:7860", None)));
+    }
+
+    #[test]
+    fn login_attempts_are_limited_per_address() {
+        let state = create_initial_state();
+        let a: IpAddr = "192.168.1.20".parse().unwrap();
+        let b: IpAddr = "192.168.1.21".parse().unwrap();
+        // Attempts are counted when they start, so parallel ones are limited too
+        for _ in 0..AUTH_MAX_FAILURES {
+            assert!(state.begin_auth_attempt(a));
+        }
+        assert!(!state.begin_auth_attempt(a));
+        assert!(state.begin_auth_attempt(b));
+        state.auth_succeeded(b);
+        assert!(state.begin_auth_attempt(b));
+    }
+
+    /// Moves the real pointer: run by hand with `--ignored`.
+    #[test]
+    #[ignore]
     fn test_input_enigo() {
         use crate::input::InputController;
 use crate::settings::{self, Settings};

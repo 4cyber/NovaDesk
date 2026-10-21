@@ -96,7 +96,7 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 - **Misurato** (build debug, glxgears a 59 fps sullo schermo, client Node): 59-60 fps con tutti i profili (Alta ~226 KB/frame, Bilanciata ~100 KB, Veloce ~41 KB). Prima: ~33.
 - **Mouse in alto a sinistra (client → host Linux GNOME con scaling)**: con scaling 125% lo stream è 1728x1152, xcap riporta 1382x921 (diviso di nuovo per lo scale) e il server usava quello come spazio coordinate. Mutter però mappa `NotifyPointerMotionAbsolute` come `x / scale`, quindi lo spazio giusto è la risoluzione fisica (2160x1440), ora letta da `org.gnome.Mutter.DisplayConfig`. Verificato catturando il cursore nei frame in 3 punti e su 5 sessioni consecutive.
 - **Mouse su host Windows con scaling**: in `--server` il processo non era DPI-aware (lo diventa solo con la finestra Tauri), quindi enigo usava coordinate logiche e xcap fisiche. Ora `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` all'avvio del server (non testato su Windows reale, compila).
-- **Build Linux in CI fallita**: `libspa 0.10` (via xcap) non compila con le header PipeWire 0.3.48 di Ubuntu 22.04. La Action ora aggiunge il PPA `pipewire-debian/pipewire-upstream` (PipeWire 1.0.7) solo per compilare; il binario importa solo funzioni presenti da PipeWire 0.3.0, quindi i pacchetti girano ancora su 22.04.
+- **Build Linux in CI fallita**: `libspa 0.10` (via xcap) non compila con le header PipeWire 0.3.48 di Ubuntu 22.04. La Action ora scarica i pacchetti `libpipewire-0.3-dev`/`libspa-0.2-dev` di Ubuntu 24.04 (PipeWire 1.0), li estrae senza installarli e punta `PKG_CONFIG_PATH` alle loro header, solo per compilare. Il binario importa solo funzioni presenti da PipeWire 0.3.0, quindi i pacchetti girano ancora su 22.04. (Il primo tentativo con il PPA `pipewire-debian` è fallito: Launchpad ha risposto 503 per ore.)
 - **Client**: nuova interfaccia (layout "Questo dispositivo" + "Connetti", tema chiaro/scuro di sistema, niente font remoti), viewer con schermata di connessione, barra a scomparsa, qualità a selettore, canvas dimensionato sul frame reale e mappatura del puntatore che tiene conto delle bande nere. Corretto un bug per cui ogni toast ricreava le callback e faceva ripartire l'effetto WebSocket del viewer.
 
 ### ✅ Fatto (21/10/2026, sera): impostazioni, tray, accesso non presidiato, prima release 1.0.0
@@ -105,6 +105,18 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 - **Sicurezza (bug grave preesistente)**: `GET /api/config` restituiva la password di sessione a chiunque in LAN e il client web la precompilava, quindi bastava aprire `http://IP:7860` per entrare. Ora la password esce solo verso 127.0.0.1; `/api/regenerate_password` e `/api/update_permissions` rispondono 403 se non chiamati in locale.
 - **Release**: nuova numerazione (patch = primo numero libero tra i tag) e la vecchia `v1.0.0` (solo Windows, mouse sfasato) sostituita da questa.
 - **Da verificare a mano**: avvio automatico e tray funzionano a runtime solo in un'app vera (compilati e collegati, ma non provati con un riavvio della sessione).
+
+### ✅ Fatto (21/10/2026, notte): icona tray, revisione di sicurezza, aggiornamento automatico
+- **Icone**: `client/app-icon.png` (logo completo, da 64 px in su) e `client/app-icon-small.png` (solo simbolo, senza scritta) per tray (`icons/tray.png`, incorporata nel binario), `32x32.png` e le taglie 16-48 di `icon.ico`. Per rigenerare: `npx tauri icon app-icon.png`, poi rimettere le taglie piccole dalla variante small.
+- **Sicurezza** (`server.rs`):
+  - le richieste "locali" (password in `/api/config`, rigenerazione, permessi) richiedono peer loopback, Host loopback (contro il DNS rebinding) e nessun Origin estraneo (contro il CSRF);
+  - i tentativi di login vengono contati prima della verifica, così anche 30 connessioni in parallelo ottengono solo 5 tentativi;
+  - le connessioni non autenticate vengono chiuse dopo 10 s e i messaggi del client sono limitati a 64 KB.
+  Verificato con test unitari e dal vivo. `cargo audit` non riporta vulnerabilità (solo dipendenze non mantenute dello stack GTK/zbus); `npm audit`: 0.
+- **Rischio noto, non risolto**: il protocollo è in chiaro (HTTP/WebSocket senza TLS). Password e schermo sono leggibili da chi intercetta il traffico in rete. Usare solo in LAN fidate o via VPN finché non c'è la cifratura.
+- **Aggiornamento automatico**: `tauri-plugin-updater`, endpoint `https://github.com/4cyber/NovaDesk/releases/latest/download/latest.json`, verifica la firma con la chiave pubblica in `tauri.conf.json`. Si offre ma non si installa mai da solo.
+  - **Chiave privata**: `~/.tauri/novadesk-updater.key` (password in `~/.tauri/novadesk-updater.password`), copiata nei secret GitHub. **Va conservata in un backup**: se si perde, le app installate non accetteranno più aggiornamenti.
+- **CI**: `apt-get` con più tentativi e senza traduzioni; header PipeWire 1.0 dall'archivio Ubuntu invece che dal PPA (vedi sopra).
 
 ### ⚠️ Compatibilità nota
 - **AppImage/deb/rpm**: x86_64. Le build locali richiedono glibc ≥ 2.39 (quella della macchina di sviluppo); quelle della GitHub Action sono compilate su Ubuntu 22.04 e girano anche su Ubuntu 22.04 / Debian 12 / Mint 21.

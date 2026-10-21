@@ -25,6 +25,7 @@ Condividi lo schermo del tuo PC e controllalo da un altro computer o direttament
 - 🎚️ **Profili di qualità**: *Alta / Bilanciata / Veloce*, modificabili durante la sessione.
 - 🔐 **Accesso non presidiato**: password fissa (salvata solo come hash Argon2) per collegarsi a un PC senza nessuno davanti, con blocco dopo 5 tentativi errati.
 - 🚀 **Avvio con il sistema e tray**: parte all'accesso, può restare nella tray e continua ad accettare connessioni a finestra chiusa.
+- 🔄 **Aggiornamenti automatici**: l'app avvisa quando esce una nuova versione e si aggiorna con un clic (pacchetti firmati).
 - 🖥️ **Modalità server**: `novadesk --server` avvia solo l'host, senza finestra (ideale come servizio).
 - 🪶 **Leggero**: pacchetto da ~3,5 MB, nessun runtime da installare (niente Python, niente Electron).
 
@@ -138,6 +139,14 @@ Dall'icona a ingranaggio in alto a destra:
 
 Su GNOME l'icona nella tray richiede l'estensione *AppIndicator* (già presente su Ubuntu e Zorin).
 
+### 🔄 Aggiornamenti
+
+All'avvio (e poi ogni 6 ore) l'app controlla le Release di GitHub. Se c'è una versione nuova compare un avviso con *Aggiorna e riavvia*: non si installa mai da sola, per non interrompere una sessione remota in corso. Gli aggiornamenti sono firmati e l'app rifiuta pacchetti con firma non valida.
+
+- **Windows** (installer `.exe`/`.msi`) e **AppImage**: aggiornamento diretto.
+- **`.deb` / `.rpm`**: l'installazione chiede la password di amministratore.
+- La modalità `--server` non si aggiorna da sola.
+
 ### 🖥️ Modalità server (senza interfaccia)
 
 ```bash
@@ -248,6 +257,7 @@ Ogni push su `main` avvia la GitHub Action [`release.yml`](.github/workflows/rel
 
 - La versione è `MAJOR.MINOR` da `client/src-tauri/tauri.conf.json` più il primo numero di patch libero tra i tag esistenti (`v1.0.0`, poi `v1.0.1`, ...).
   Per passare alla serie `1.1.x` cambia `"version"` in `1.1.0`: la prima release sarà `v1.1.0`.
+- I pacchetti vengono firmati per l'aggiornamento automatico con la chiave nei secret del repo (`TAURI_SIGNING_PRIVATE_KEY` e `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`); la Action pubblica anche `latest.json`, letto dalle app installate.
 - I push che toccano solo documentazione (`*.md`) o `.gitignore` non avviano la build.
 - Si può anche lanciare a mano da *Actions → Release → Run workflow*.
 
