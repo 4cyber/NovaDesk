@@ -15,7 +15,7 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 ## 📦 Release: da dove vengono e come si pubblicano
 
 - **Canale**: il branch `main`. Ogni `git push` su `main` avvia la GitHub Action `.github/workflows/release.yml` (tab *Actions* su GitHub), che compila e pubblica una nuova Release in https://github.com/4cyber/NovaDesk/releases.
-- **Cosa viene compilato**: il codice del commit appena pushato. Linux su `ubuntu-22.04` (`.deb`, `.rpm`, `.AppImage`), Windows su `windows-latest` (`.exe` NSIS, `.msi`). Durata indicativa: 15-25 minuti.
+- **Cosa viene compilato**: il codice del commit appena pushato. Linux su `ubuntu-22.04` (`.deb`, `.rpm`, `.AppImage`), Windows su `windows-latest` (`.exe` NSIS, `.msi`), poi Android su `ubuntu-latest` (APK firmato, allegato alla stessa Release qualche minuto dopo). Ogni pacchetto desktop ha la sua firma `.sig` e la Release contiene `latest.json` per l'aggiornamento automatico. Durata indicativa: 25-35 minuti.
 - **Versione**: `MAJOR.MINOR` da `client/src-tauri/tauri.conf.json` (campo `"version"`, ora `1.0.0`) + patch = primo numero libero tra i tag `vMAJOR.MINOR.*` (nessun tag → `.0`, poi `.1`, `.2`...). Per una nuova serie cambia `"version"` (es. `1.1.0` → prima release `v1.1.0`).
 - **Push che NON creano release**: quelli che toccano solo `*.md`, `LICENSE*` o `.gitignore`.
 - **Avvio manuale**: *Actions → Release → Run workflow* (ricompila l'ultimo commit di `main` come nuova patch).
@@ -33,7 +33,7 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 2. **Client Desktop Tauri v2 (`client/`)**:
    - Creato progetto con **React 19 + TypeScript + Vite**.
    - Compilazione nativa Linux verificata con successo (`cargo check` e `vite build` a 0 errori).
-   - UI in stile **Cyber-Glassmorphism** (tema scuro `#07090e`, glow neon ciano/viola, font Plus Jakarta Sans e JetBrains Mono).
+   - UI iniziale in stile *Cyber-Glassmorphism*, sostituita il 21/10/2026 da un design più sobrio (vedi sezione 3).
    - Icone integrate con `lucide-react`.
 3. **Componenti UI Client**:
    - **`Dashboard.tsx`**:
@@ -151,16 +151,33 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 
 ## 🎯 4. Il da farsi (Roadmap & Prossimi Passi)
 
-### 📌 Fase Attuale:
-1. **Avvio e Test Live**:
-   - Avviare con `npm run tauri dev` in `client/` (oppure installare il pacchetto generato `client/src-tauri/target/release/bundle/deb/NovaDesk_0.1.0_amd64.deb`).
-   - Collegarsi da browser smartphone digitando l'IP mostrato (es. `http://<IP_PC>:7860`).
-2. **Packaging Windows (.exe)**:
-   - Su macchina Windows, eseguire `cd client && npm run tauri build` per generare l'eseguibile installer `.exe` / NSIS.
+> Aggiornato il 21/10/2026, notte. Ultima release: v1.0.3 (desktop + Android).
 
-### 📌 Fasi Successive:
-1. **Piattaforma Android (App Nativa APK)**:
-   - Inizializzare il target Android in Tauri v2 (`npm run tauri android init`).
-   - Compilare l'APK installabile su smartphone e tablet con la stessa UI React.
-2. **Rendezvous / Connessione via Internet (P2P / WebRTC)**:
-   - Integrare protocollo di signaling per connettersi anche fuori dalla rete locale senza aprire porte sul router.
+### 🔴 Prima di rendere pubblico il repo (bloccanti)
+Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. Fino ad allora l'aggiornamento automatico non funziona (vedi sezione 3).
+1. **Test reale su Windows** (mai fatto):
+   - Windows come host: mouse con scaling 125-150%, FPS, firewall (porta 7860 e mDNS), `novadesk --server` da terminale;
+   - Windows come client verso Linux;
+   - tray, chiusura nella tray, avvio automatico dopo un riavvio, password non presidiata.
+2. **Test dell'APK su un telefono vero**: connessione, trackpad/tocco diretto, tastiera, rotazione.
+3. **Avvio automatico e tray su Linux** dopo un riavvio vero della sessione (GNOME con AppIndicator).
+4. **Aggiornamento automatico**: verificarlo end-to-end (si può fare prima con un repo pubblico di prova).
+5. **Controllo della storia git** prima di pubblicarla (nessun dato privato nei commit).
+
+### 🟠 Miglioramenti importanti
+1. **Host Windows più veloce**: oggi cattura con xcap ed encoder JPEG in Rust su un solo thread, quindi probabilmente sotto i 60 fps. Opzioni: DXGI Desktop Duplication, codifica in pipeline su più thread, libjpeg-turbo.
+2. **ID NovaDesk persistente**: oggi cambia a ogni avvio. Va salvato nelle impostazioni (serve a rubrica, rilevamento e futura connessione via Internet).
+3. **Rilevamento mDNS anche su Android**: richiede un `MulticastLock` (piccolo plugin Kotlin); poi la sezione "Nella tua rete" anche nell'app.
+4. **Client web (`static/index.html`)**: ridisegnarlo con la nuova grafica, oggi è ancora nello stile vecchio. Valutare di generarlo dallo stesso codice React dell'app.
+5. **Decifratura nel worker** (o WebCrypto AES/ChaCha dove c'è un contesto sicuro) per alleggerire il main thread sui telefoni lenti.
+6. **Pulizia**: suggerimenti clippy preesistenti in `server.rs`; i test di cattura schermo/input girano sul desktop reale (andrebbero isolati).
+
+### 🟡 Funzioni nuove
+1. **Appunti condivisi** e **trasferimento file** (i toggle esistono già nel client web, il backend no).
+2. **Scelta del monitor** con più schermi (oggi si cattura il principale).
+3. **Audio** dal PC remoto.
+4. **Codifica H.264** (hardware dove possibile) per ridurre la banda rispetto al JPEG.
+5. **Wayland non GNOME** (KDE, Sway): cattura e input via `xdg-desktop-portal` (ScreenCast + RemoteDesktop) invece del fallback lento.
+6. **Connessione via Internet**: rendezvous/relay (o WebRTC) per collegarsi fuori dalla LAN senza aprire porte; la cifratura PAKE c'è già.
+7. **Controllare il telefono da PC** (Android come host): MediaProjection per lo schermo + servizio di accessibilità per l'input. Progetto a parte.
+8. **Firma del codice** su Windows (niente avviso SmartScreen) e pubblicazione su store (Play Store, Flathub).
