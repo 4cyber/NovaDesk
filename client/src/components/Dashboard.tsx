@@ -10,6 +10,9 @@ import { Header } from './Header';
 import { Settings } from './Settings';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+/** The mobile app is a viewer only: no host server, settings, updates or mDNS there. */
+const MOBILE_APP = IN_TAURI && /Android|iPhone|iPad/i.test(navigator.userAgent);
+const DESKTOP_APP = IN_TAURI && !MOBILE_APP;
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 
 const LAN_POLL_INTERVAL = 3000;
@@ -112,7 +115,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const [lanDevices, setLanDevices] = useState<LanDevice[]>([]);
 
   useEffect(() => {
-    if (!IN_TAURI) return;
+    if (!DESKTOP_APP) return;
     const poll = () => invoke<LanDevice[]>('list_lan_devices').then(setLanDevices).catch(() => {});
     poll();
     const timer = setInterval(poll, LAN_POLL_INTERVAL);
@@ -124,7 +127,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
 
   // Updates are only offered, never installed by themselves
   useEffect(() => {
-    if (!IN_TAURI) return;
+    if (!DESKTOP_APP) return;
     const check = () => invoke<UpdateInfo | null>('check_update').then(setUpdate).catch(() => {});
     check();
     const timer = setInterval(check, UPDATE_CHECK_INTERVAL);
@@ -142,7 +145,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   };
 
   useEffect(() => {
-    if (!IN_TAURI) return;
+    if (!DESKTOP_APP) return;
     invoke<{ unattended_enabled: boolean }>('get_settings')
       .then(s => setUnattended(s.unattended_enabled))
       .catch(() => {});
@@ -197,6 +200,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   };
 
   useEffect(() => {
+    if (MOBILE_APP) return;
     fetchLocalServerConfig();
     const timer = setInterval(fetchLocalServerConfig, 5000);
     return () => clearInterval(timer);
@@ -280,10 +284,13 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
 
   return (
     <div className="app-shell">
-      <Header hostActive={isServerRunning} onOpenSettings={IN_TAURI ? () => setSettingsOpen(true) : undefined} />
+      <Header
+        hostActive={MOBILE_APP ? undefined : isServerRunning}
+        onOpenSettings={DESKTOP_APP ? () => setSettingsOpen(true) : undefined}
+      />
 
-      <div className="layout">
-        <aside className="sidebar">
+      <div className={`layout${MOBILE_APP ? ' viewer-only' : ''}`}>
+        {!MOBILE_APP && <aside className="sidebar">
           <div className="sidebar-intro">
             <span className="section-label">Questo dispositivo</span>
             <p>Comunica ID, indirizzo e password a chi deve collegarsi a questo PC.</p>
@@ -314,7 +321,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
               </button>
               <CopyButton text={localConfig.password || ''} label="Password" onToast={onToast} />
             </div>
-            {IN_TAURI && (
+            {DESKTOP_APP && (
               <button className="unattended-link" onClick={() => setSettingsOpen(true)}>
                 <LockKeyhole size={13} />
                 {unattended ? 'Accesso non presidiato attivo' : 'Imposta un accesso non presidiato'}
@@ -329,7 +336,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
               senza installare nulla.
             </span>
           </div>
-        </aside>
+        </aside>}
 
         <main className="main">
           <div className="main-inner">
@@ -387,7 +394,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
               </div>
             </section>
 
-            {IN_TAURI && (
+            {DESKTOP_APP && (
               <section>
                 <div className="section-head">
                   <h2 className="section-title">

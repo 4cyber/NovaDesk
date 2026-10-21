@@ -128,6 +128,12 @@ Esegui l'installer `.exe` (o il `.msi`). Note:
 
 ---
 
+## 📱 App Android
+
+Scarica `NovaDesk_*_android.apk` dalla Release e installalo (Android 7 o successivo; serve consentire l'installazione da origini sconosciute). L'app serve a **controllare un PC** dal telefono: inserisci indirizzo e password come nell'app desktop. Il tocco funziona da trackpad (trascina per muovere, tocca per cliccare, tieni premuto per il tasto destro, due dita per scorrere) o da tocco diretto; il pulsante tastiera nella barra apre la tastiera del telefono. Il telefono non può (ancora) essere controllato da un PC.
+
+---
+
 ## 🎮 Utilizzo
 
 1. **Sul PC da controllare** avvia NovaDesk: la colonna *Questo dispositivo* mostra ID, indirizzo e password temporanea.
@@ -248,6 +254,19 @@ sudo pacman -S --needed base-devel curl wget file openssl webkit2gtk-4.1 libappi
 ```
 
 Su **Windows** servono [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (carico di lavoro *Sviluppo di applicazioni desktop con C++*) e WebView2 (già presente in Windows 10/11).
+
+### Build Android
+
+Servono JDK 17, Android SDK (platform 36, build-tools 36) e NDK 28.2, più i target Rust:
+
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+export JAVA_HOME=... ANDROID_HOME=... NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358
+cd client
+npm run tauri android build -- --apk --target aarch64
+```
+
+Per un APK di release firmato crea `client/src-tauri/gen/android/keystore.properties` (escluso da git) con `storeFile`, `password` e `keyAlias`; in CI la chiave arriva dai secret `NOVADESK_ANDROID_KEYSTORE_BASE64` e `NOVADESK_ANDROID_KEYSTORE_PASSWORD`.
 
 ### Build
 

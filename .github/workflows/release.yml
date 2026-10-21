@@ -149,6 +149,7 @@ jobs:
             - **Linux**: `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) oppure `.AppImage` (qualsiasi distro).
               Per lo streaming nativo su GNOME Wayland serve GStreamer (con il .deb/.rpm si installa da solo): vedi il README.
             - **Windows**: installer `.exe` (NSIS) oppure `.msi`. L'eseguibile non è firmato: SmartScreen mostrerà un avviso.
+            - **Android**: `NovaDesk_*_android.apk` (solo controllo di un PC; compare qualche minuto dopo gli altri file).
 
             ## Modalità server (senza interfaccia)
             ```
@@ -159,3 +160,74 @@ jobs:
           updaterJsonPreferNsis: true
           releaseDraft: false
           prerelease: false
+
+  # App Android (solo controllo remoto): APK firmato allegato alla stessa Release.
+  # Parte dopo le build desktop, che creano la Release.
+  android:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Imposta la versione
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = "client/src-tauri/tauri.conf.json";
+            const conf = JSON.parse(fs.readFileSync(file, "utf8"));
+            conf.version = process.env.VERSION;
+            fs.writeFileSync(file, JSON.stringify(conf, null, 2) + "\n");
+          '
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: NDK
+        run: |
+          # Stessa versione usata in locale (vedi README)
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri -> target
+          key: android
+
+      - name: Dipendenze frontend
+        working-directory: client
+        run: npm ci
+
+      - name: Chiave di firma
+        run: |
+          echo "${{ secrets.NOVADESK_ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/novadesk-release.jks"
+          echo "NOVADESK_ANDROID_KEYSTORE=$RUNNER_TEMP/novadesk-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        working-directory: client
+        env:
+          NOVADESK_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.NOVADESK_ANDROID_KEYSTORE_PASSWORD }}
+          NOVADESK_ANDROID_KEY_ALIAS: novadesk
+        run: npm run tauri android build -- --apk --target aarch64 --target armv7 --target x86_64
+
+      - name: Allega l'APK alla Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK=client/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
+          cp "$APK" "NovaDesk_${VERSION}_android.apk"
+          gh release upload "v${VERSION}" "NovaDesk_${VERSION}_android.apk" --clobber

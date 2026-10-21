@@ -2,7 +2,8 @@ import type { FC } from 'react';
 import { Settings as SettingsIcon } from 'lucide-react';
 
 interface HeaderProps {
-  hostActive: boolean;
+  /** Omitted on devices that cannot be controlled (mobile app). */
+  hostActive?: boolean;
   /** Shown only inside the desktop app, where settings exist. */
   onOpenSettings?: () => void;
 }
@@ -15,10 +16,12 @@ export const Header: FC<HeaderProps> = ({ hostActive, onOpenSettings }) => (
     </div>
 
     <div className="topbar-actions">
-      <div className="status-pill">
-        <span className={`status-dot${hostActive ? ' on' : ''}`} />
-        <span>{hostActive ? 'Pronto a ricevere connessioni' : 'Host non attivo'}</span>
-      </div>
+      {hostActive !== undefined && (
+        <div className="status-pill">
+          <span className={`status-dot${hostActive ? ' on' : ''}`} />
+          <span>{hostActive ? 'Pronto a ricevere connessioni' : 'Host non attivo'}</span>
+        </div>
+      )}
       {onOpenSettings && (
         <button className="icon-btn" title="Impostazioni" aria-label="Impostazioni" onClick={onOpenSettings}>
           <SettingsIcon size={18} />

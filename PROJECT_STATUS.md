@@ -134,6 +134,15 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 - Verificato: due daemon sulla stessa macchina si trovano e si perdono con `set_visible(false)`; Avahi di sistema risolve l'annuncio del server headless con indirizzo, porta e TXT.
 - Limiti: solo IPv4 nella lista; il client web dal browser non può usare mDNS; l'ID NovaDesk cambia a ogni avvio (la lista usa nome e indirizzo).
 
+### ✅ Fatto (21/10/2026, notte): app Android (solo viewer)
+- Il crate è diviso: `src/desktop.rs` (host + viewer) e `src/mobile.rs` (solo viewer); i moduli host e le loro dipendenze (server, cattura, input, tray, autostart, updater, mDNS, crittografia lato host) sono compilati solo su desktop (`cfg(desktop)` e dipendenze sotto `cfg(not(any(target_os = "android", target_os = "ios")))`). Il viewer e la cifratura lato client sono in JS, quindi identici su Android.
+- Progetto Android in `src-tauri/gen/android` (generato da `tauri android init`, nel repo): compile/target SDK 36, min SDK 24, `usesCleartextTraffic=true` anche in release (serve `ws://` verso la LAN; la riservatezza la dà la nostra cifratura), firma release da `gen/android/keystore.properties` o variabili `NOVADESK_ANDROID_KEYSTORE*`. Icona dal simbolo (`app-icon-small.png`).
+- Interfaccia: su Android niente colonna "Questo dispositivo", impostazioni, rete e aggiornamenti; nel viewer c'è il pulsante tastiera (testo → `text_input`, cancella/invio → tasti) e la barra va a capo sugli schermi stretti.
+- CI: job `android` dopo le build desktop, APK universale (arm64, armv7, x86_64) allegato alla Release come `NovaDesk_<versione>_android.apk`.
+- **Toolchain locale** (installata il 21/10 nella home, senza sudo): JDK 17 in `~/.local/jdk-17`, SDK in `~/Android/Sdk`, ambiente con `source ~/Android/env.sh`. Chiave di firma APK in `~/.android-keys/` (**da conservare in backup**: senza, gli aggiornamenti dell'APK non si installano sopra quello vecchio).
+- **Verificato**: APK release firmato (11 MB) costruito in locale; interfaccia mobile e viewer in formato telefono provati nel browser con emulazione touch contro un host reale. **Non provato su un telefono vero.** L'emulatore Android su questo PC va in OOM (7,6 GB di RAM) e il sistema lo chiude.
+- **Da fare**: rilevamento mDNS anche su Android (serve un `MulticastLock` lato Kotlin), controllare il telefono da PC (MediaProjection + servizio di accessibilità, progetto a parte).
+
 ### ⚠️ Compatibilità nota
 - **AppImage/deb/rpm**: x86_64. Le build locali richiedono glibc ≥ 2.39 (quella della macchina di sviluppo); quelle della GitHub Action sono compilate su Ubuntu 22.04 e girano anche su Ubuntu 22.04 / Debian 12 / Mint 21.
 - **Modalità server**: serve comunque una sessione grafica attiva da condividere (GNOME Wayland, X11 o Windows) e il binario richiede le librerie di WebKitGTK installate, anche se la finestra non viene aperta. Su un server senza desktop non c'è nulla da catturare.

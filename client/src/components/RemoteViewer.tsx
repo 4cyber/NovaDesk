@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import type { FC, MouseEvent, WheelEvent, TouchEvent } from 'react';
+import type { FC, FormEvent, MouseEvent, WheelEvent, TouchEvent } from 'react';
 import {
   Maximize2, Minimize2, X, MousePointer2, Hand, ShieldAlert, Command,
-  Pin, PinOff, LoaderCircle
+  Pin, PinOff, LoaderCircle, Keyboard
 } from 'lucide-react';
 import { TouchMode } from '../types';
 import { createDecoders } from '../frameDecoder';
@@ -39,6 +39,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   // Every message goes through the encrypted channel once authenticated
   const channelRef = useRef<SecureChannel | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  // Hidden field that opens the on-screen keyboard on touch devices
+  const softKeyboardRef = useRef<HTMLInputElement | null>(null);
 
   const [phase, setPhase] = useState<Phase>('connecting');
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -357,6 +359,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+      // Typing on the on-screen keyboard is sent by its own handler
+      if (e.target === softKeyboardRef.current) return;
       // Keep keys that the browser/webview would otherwise act on
       if (['Tab', 'Alt', 'Meta', 'F5', 'F11', 'Backspace'].includes(e.key) || e.ctrlKey || e.altKey) {
         e.preventDefault();
@@ -366,6 +370,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+      if (e.target === softKeyboardRef.current) return;
       sendWs({ type: 'key_up', code: e.code, key: e.key });
     };
 
@@ -459,6 +464,34 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     }
   };
 
+  /** On-screen keyboard: text goes as text_input, editing keys as key presses. */
+  const tapKey = (key: string) => {
+    sendWs({ type: 'key_down', code: key, key });
+    sendWs({ type: 'key_up', code: key, key });
+  };
+
+  const handleSoftKeyboard = (e: FormEvent<HTMLInputElement>) => {
+    const ev = e.nativeEvent as InputEvent;
+    e.preventDefault();
+    switch (ev.inputType) {
+      case 'insertText':
+      case 'insertCompositionText':
+      case 'insertReplacementText':
+        if (ev.data) sendWs({ type: 'text_input', text: ev.data });
+        break;
+      case 'insertLineBreak':
+      case 'insertParagraph':
+        tapKey('Enter');
+        break;
+      case 'deleteContentBackward':
+        tapKey('Backspace');
+        break;
+      case 'deleteContentForward':
+        tapKey('Delete');
+        break;
+    }
+  };
+
   const phaseText: Record<Exclude<Phase, 'live'>, string> = {
     connecting: 'Connessione in corso…',
     authenticating: 'Verifica della password…',
@@ -488,6 +521,20 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           onTouchEnd={handleTouchEnd}
         />
       </div>
+
+      <input
+        ref={softKeyboardRef}
+        className="soft-keyboard"
+        type="text"
+        autoCapitalize="off"
+        autoComplete="off"
+        autoCorrect="off"
+        spellCheck={false}
+        aria-hidden="true"
+        value=""
+        onChange={() => {}}
+        onBeforeInput={handleSoftKeyboard}
+      />
 
       {!hudVisible && (
         <>
@@ -529,6 +576,16 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         <div className="hud-sep" />
 
         <div className="hud-group">
+          {IS_TOUCH && (
+            <button
+              className="hud-btn"
+              title="Tastiera"
+              aria-label="Tastiera"
+              onClick={() => softKeyboardRef.current?.focus()}
+            >
+              <Keyboard size={16} />
+            </button>
+          )}
           {IS_TOUCH && (
             <button
               className="hud-btn"
