@@ -1,0 +1,282 @@
+/**
+ * Viewer side of the encrypted, password-authenticated channel (CPace on
+ * ristretto255 + ChaCha20-Poly1305). The host side and the wire format are
+ * described in `src-tauri/src/secure.rs`; keep the two in sync.
+ *
+ * Pure JavaScript (noble libraries) on purpose: the browser client is served
+ * over plain http://, where WebCrypto (`crypto.subtle`) is not available.
+ * Used by the desktop app and, bundled as `static/novadesk-secure.js`, by the
+ * browser client.
+ */
+import { ristretto255, ristretto255_hasher } from '@noble/curves/ed25519.js';
+import { bytesToNumberLE } from '@noble/curves/utils.js';
+import { sha256, sha512 } from '@noble/hashes/sha2.js';
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { hmac } from '@noble/hashes/hmac.js';
+import { argon2idAsync } from '@noble/hashes/argon2.js';
+import { concatBytes, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
+
+export const PROTOCOL_VERSION = 1;
+const KIND_JSON = 0;
+const KIND_FRAME = 1;
+
+type Point = InstanceType<typeof ristretto255.Point>;
+type Kind = 'session' | 'unattended';
+
+export interface ChannelHandlers {
+  /** Sends a raw WebSocket message. */
+  send(data: string | Uint8Array): void;
+  /** Authenticated: from now on everything is encrypted. */
+  onReady(): void;
+  onJson(msg: any): void;
+  onFrame(jpeg: Uint8Array): void;
+  /** Wrong password, locked out, outdated host, tampering... The socket should be closed. */
+  onFailure(message: string): void;
+}
+
+const enc = (s: string) => utf8ToBytes(s);
+const toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
+const fromB64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+function lv(data: Uint8Array): Uint8Array {
+  const len = new Uint8Array(4);
+  new DataView(len.buffer).setUint32(0, data.length, true);
+  return concatBytes(len, data);
+}
+
+function sessionPrs(password: string): Uint8Array {
+  return sha512(concatBytes(enc('NovaDesk session password v1'), enc(password)));
+}
+
+function generator(prs: Uint8Array, sid: Uint8Array, kind: Kind): Point {
+  const digest = sha512(concatBytes(lv(enc('NovaDesk-CPace-v1')), lv(prs), lv(sid), lv(enc(kind))));
+  return ristretto255_hasher.deriveToCurve!(digest) as Point;
+}
+
+function randomScalar(): bigint {
+  const n = ristretto255.Point.Fn.ORDER;
+  let s = 0n;
+  while (s === 0n) s = bytesToNumberLE(randomBytes(64)) % n;
+  return s;
+}
+
+interface Keys {
+  clientTag: Uint8Array;
+  serverTag: Uint8Array;
+  c2s: Uint8Array;
+  s2c: Uint8Array;
+}
+
+function deriveKeys(sid: Uint8Array, clientShare: Uint8Array, serverShare: Uint8Array, shared: Point): Keys {
+  const transcript = concatBytes(sid, clientShare, serverShare);
+  const isk = sha512(concatBytes(lv(enc('NovaDesk-ISK-v1')), lv(transcript), lv(shared.toBytes())));
+  const expand = (info: string) => hkdf(sha256, isk, sid, enc(info), 32);
+  return {
+    clientTag: hmac(sha256, expand('NovaDesk confirm client'), concatBytes(enc('client'), transcript)),
+    serverTag: hmac(sha256, expand('NovaDesk confirm server'), concatBytes(enc('server'), transcript)),
+    c2s: expand('NovaDesk client to server'),
+    s2c: expand('NovaDesk server to client'),
+  };
+}
+
+class Exchange {
+  private scalar = randomScalar();
+  readonly share: Uint8Array;
+  keys: Keys | null = null;
+
+  constructor(prs: Uint8Array, private sid: Uint8Array, kind: Kind) {
+    this.share = generator(prs, sid, kind).multiply(this.scalar).toBytes();
+  }
+
+  finish(serverShareB64: string): Keys | null {
+    try {
+      const serverShare = fromB64(serverShareB64);
+      const x = ristretto255.Point.fromBytes(serverShare);
+      const shared = x.multiply(this.scalar);
+      if (x.equals(ristretto255.Point.ZERO) || shared.equals(ristretto255.Point.ZERO)) return null;
+      this.keys = deriveKeys(this.sid, this.share, serverShare, shared);
+      return this.keys;
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** One direction of the encrypted channel (nonce = 64-bit LE counter + 4 zero bytes). */
+class CipherState {
+  private counter = 0n;
+  constructor(private key: Uint8Array) {}
+
+  private nextNonce(): Uint8Array {
+    const nonce = new Uint8Array(12);
+    new DataView(nonce.buffer).setBigUint64(0, this.counter, true);
+    this.counter += 1n;
+    return nonce;
+  }
+
+  seal(kind: number, payload: Uint8Array): Uint8Array {
+    return chacha20poly1305(this.key, this.nextNonce()).encrypt(concatBytes(Uint8Array.of(kind), payload));
+  }
+
+  open(sealed: Uint8Array): [number, Uint8Array] | null {
+    try {
+      const plain = chacha20poly1305(this.key, this.nextNonce()).decrypt(sealed);
+      return plain.length > 0 ? [plain[0], plain.subarray(1)] : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+export class SecureChannel {
+  private state: 'hello' | 'deriving' | 'reply' | 'ok' | 'ready' | 'failed' = 'hello';
+  private sid = new Uint8Array();
+  private exchanges: Partial<Record<Kind, Exchange>> = {};
+  private tx: CipherState | null = null;
+  private rx: CipherState | null = null;
+
+  constructor(private password: string, private handlers: ChannelHandlers) {}
+
+  get ready(): boolean {
+    return this.state === 'ready';
+  }
+
+  /** Feed every message received on the WebSocket. */
+  receive(data: string | ArrayBuffer): void {
+    if (this.state === 'failed') return;
+    if (typeof data !== 'string') {
+      if (this.state !== 'ready' || !this.rx) return;
+      const opened = this.rx.open(new Uint8Array(data));
+      if (!opened) {
+        this.fail('Messaggio non autentico: connessione interrotta');
+        return;
+      }
+      const [kind, payload] = opened;
+      if (kind === KIND_FRAME) {
+        this.handlers.onFrame(payload);
+      } else if (kind === KIND_JSON) {
+        try {
+          this.handlers.onJson(JSON.parse(new TextDecoder().decode(payload)));
+        } catch {
+          // Malformed JSON from an authenticated host: ignore
+        }
+      }
+      return;
+    }
+
+    let msg: any;
+    try {
+      msg = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (msg.type === 'auth_result' && msg.success === false) {
+      this.fail(msg.message || 'Accesso negato');
+      return;
+    }
+    if (this.state === 'hello' && msg.type === 'hello') {
+      void this.start(msg);
+    } else if (this.state === 'reply' && msg.type === 'pake_reply') {
+      this.confirm(msg);
+    } else if (this.state === 'ok' && msg.type === 'pake_ok') {
+      this.verifyHost(msg);
+    }
+  }
+
+  sendJson(msg: object): void {
+    if (this.state !== 'ready' || !this.tx) return;
+    this.handlers.send(this.tx.seal(KIND_JSON, enc(JSON.stringify(msg))));
+  }
+
+  private fail(message: string) {
+    if (this.state === 'failed') return;
+    this.state = 'failed';
+    this.handlers.onFailure(message);
+  }
+
+  private async start(hello: any) {
+    if (hello.protocol !== PROTOCOL_VERSION) {
+      this.fail('Versione di NovaDesk diversa sul PC remoto: aggiorna entrambi');
+      return;
+    }
+    this.state = 'deriving';
+    try {
+      this.sid = fromB64(hello.sid);
+      this.exchanges.session = new Exchange(sessionPrs(this.password), this.sid, 'session');
+      const u = hello.unattended;
+      if (u) {
+        // Same Argon2id computation that produced the hash stored on the host
+        const prs = await argon2idAsync(enc(this.password), fromB64(u.salt), {
+          t: u.t, m: u.m, p: u.p, dkLen: u.len, asyncTick: 10,
+        });
+        this.exchanges.unattended = new Exchange(prs, this.sid, 'unattended');
+      }
+    } catch {
+      this.fail('Risposta del PC remoto non valida');
+      return;
+    }
+    if (this.state !== 'deriving') return;
+    this.state = 'reply';
+    this.handlers.send(JSON.stringify({
+      type: 'pake_init',
+      session: toB64(this.exchanges.session.share),
+      unattended: this.exchanges.unattended ? toB64(this.exchanges.unattended.share) : null,
+    }));
+  }
+
+  private confirm(reply: any) {
+    const tags: Partial<Record<Kind, string>> = {};
+    for (const kind of ['session', 'unattended'] as Kind[]) {
+      const ex = this.exchanges[kind];
+      const share = reply[kind];
+      if (ex && typeof share === 'string') {
+        const keys = ex.finish(share);
+        if (keys) tags[kind] = toB64(keys.clientTag);
+      }
+    }
+    this.state = 'ok';
+    this.handlers.send(JSON.stringify({
+      type: 'pake_confirm',
+      session: tags.session ?? null,
+      unattended: tags.unattended ?? null,
+    }));
+  }
+
+  private verifyHost(ok: any) {
+    let tag: Uint8Array;
+    try {
+      tag = fromB64(ok.tag);
+    } catch {
+      this.fail('Risposta del PC remoto non valida');
+      return;
+    }
+    // The host proves it knows the password too: this rules out an impostor in between
+    const keys = Object.values(this.exchanges)
+      .map(ex => ex?.keys)
+      .find(k => k && sameBytes(k.serverTag, tag));
+    if (!keys) {
+      this.fail('Il PC remoto non ha dimostrato di conoscere la password: connessione interrotta');
+      return;
+    }
+    this.tx = new CipherState(keys.c2s);
+    this.rx = new CipherState(keys.s2c);
+    this.exchanges = {};
+    this.state = 'ready';
+    this.handlers.onReady();
+  }
+}
+
+/** Test hook: the generator for fixed inputs, compared with the Rust side. */
+export function _testVector(): string {
+  const g = generator(sessionPrs('abc123'), new Uint8Array(16).fill(7), 'session');
+  const y = bytesToNumberLE(new Uint8Array(32).fill(3)) % ristretto255.Point.Fn.ORDER;
+  return toB64(g.multiply(y).toBytes());
+}

@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { TouchMode } from '../types';
 import { createDecoders } from '../frameDecoder';
+import { SecureChannel } from '../secure/channel';
 
 interface RemoteViewerProps {
   host: string;
@@ -35,6 +36,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  // Every message goes through the encrypted channel once authenticated
+  const channelRef = useRef<SecureChannel | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const [phase, setPhase] = useState<Phase>('connecting');
@@ -78,7 +81,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
   const sendWs = useCallback((msg: object) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(msg));
+      channelRef.current?.sendJson(msg);
     }
   }, []);
 
@@ -216,10 +219,24 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     let pendingFrame: ArrayBuffer | null = null;
     let nextSeq = 0;
     let drawnSeq = -1;
+    const channel = new SecureChannel(password, {
+      send: data => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(data as string | Uint8Array<ArrayBuffer>);
+      },
+      onReady: () => setPhase(p => (p === 'live' ? p : 'waiting')),
+      onJson: () => {
+        // auth_result / screen_info: the canvas follows the size of the frames
+      },
+      onFrame: jpeg => onFrame(jpeg.slice().buffer),
+      onFailure: message => {
+        authFailed = true;
+        onToastRef.current(message, 'warning');
+        ws.close();
+      },
+    });
+    channelRef.current = channel;
     const ack = () => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'ack' }));
-      }
+      if (ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'ack' });
     };
     const draw = (bitmap: ImageBitmap) => {
       const canvas = canvasRef.current;
@@ -262,30 +279,12 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       });
     };
 
-    ws.onopen = () => {
-      setPhase('authenticating');
-      ws.send(JSON.stringify({ type: 'auth', password }));
-    };
+    // The host starts the key exchange (hello) as soon as the socket opens
+    ws.onopen = () => setPhase('authenticating');
+    ws.onmessage = (event) => channel.receive(event.data);
 
-    ws.onmessage = (event) => {
-      if (typeof event.data === 'string') {
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === 'auth_result') {
-            if (msg.success) {
-              setPhase(p => (p === 'live' ? p : 'waiting'));
-            } else {
-              authFailed = true;
-              onToastRef.current(msg.message || 'Password non valida', 'warning');
-            }
-          }
-        } catch {
-          // Not JSON
-        }
-        return;
-      }
-
-      if (event.data instanceof ArrayBuffer) {
+    function onFrame(data: ArrayBuffer) {
+      {
         frameCountRef.current++;
         const now = performance.now();
         if (now - lastFpsUpdateRef.current >= 1000) {
@@ -295,14 +294,14 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         }
 
         if (idle.length > 0) {
-          decodeFrame(event.data);
+          decodeFrame(data);
         } else {
           // Superseded frame: acknowledge it so the host keeps streaming
           if (pendingFrame) ack();
-          pendingFrame = event.data;
+          pendingFrame = data;
         }
       }
-    };
+    }
 
     ws.onerror = () => {
       if (!closedByUs && firstFrame && !authFailed) {

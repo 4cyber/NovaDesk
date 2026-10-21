@@ -113,11 +113,20 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
   - i tentativi di login vengono contati prima della verifica, così anche 30 connessioni in parallelo ottengono solo 5 tentativi;
   - le connessioni non autenticate vengono chiuse dopo 10 s e i messaggi del client sono limitati a 64 KB.
   Verificato con test unitari e dal vivo. `cargo audit` non riporta vulnerabilità (solo dipendenze non mantenute dello stack GTK/zbus); `npm audit`: 0.
-- **Rischio noto, non risolto**: il protocollo è in chiaro (HTTP/WebSocket senza TLS). Password e schermo sono leggibili da chi intercetta il traffico in rete. Usare solo in LAN fidate o via VPN finché non c'è la cifratura.
+- **Protocollo in chiaro**: risolto il 21/10 sera, vedi la sezione sulla cifratura qui sotto.
 - **Aggiornamento automatico**: `tauri-plugin-updater`, endpoint `https://github.com/4cyber/NovaDesk/releases/latest/download/latest.json`, verifica la firma con la chiave pubblica in `tauri.conf.json`. Si offre ma non si installa mai da solo.
-  - **Non attivo finché il repo è privato**: GitHub risponde 404 a `latest.json` e ai pacchetti per chi non è autenticato. Il repo resterà privato finché l'app non è stata testata a fondo e giudicata sicura (in particolare: protocollo ancora in chiaro, host Windows non provato). Fino ad allora gli aggiornamenti si installano a mano dalla pagina della release.
+  - **Non attivo finché il repo è privato**: GitHub risponde 404 a `latest.json` e ai pacchetti per chi non è autenticato. Il repo resterà privato finché l'app non è stata testata a fondo e giudicata sicura (in particolare: host Windows non provato). Fino ad allora gli aggiornamenti si installano a mano dalla pagina della release.
   - **Chiave privata**: `~/.tauri/novadesk-updater.key` (password in `~/.tauri/novadesk-updater.password`), copiata nei secret GitHub. **Va conservata in un backup**: se si perde, le app installate non accetteranno più aggiornamenti.
 - **CI**: `apt-get` con più tentativi e senza traduzioni; header PipeWire 1.0 dall'archivio Ubuntu invece che dal PPA (vedi sopra).
+
+### ✅ Fatto (21/10/2026, notte): connessione cifrata e autenticata (protocollo 1)
+- **Scelta**: niente TLS (certificati autofirmati rifiutati dai webview, avvisi nel browser del telefono). Si usa un PAKE: **CPace su ristretto255** + **ChaCha20-Poly1305**. Specifica del formato in testa a `src-tauri/src/secure.rs`; lato client `client/src/secure/channel.ts` (librerie `@noble`, JavaScript puro perché su `http://IP` non esiste `crypto.subtle`).
+- **Password**: quella temporanea entra come SHA-512; quella fissa come l'output Argon2id già salvato (il client lo ricalcola con sale e parametri ricevuti nel `hello`), quindi non va reimpostata. Il client non sa quale password è stata digitata: esegue due scambi in parallelo e l'host tiene quello il cui tag di conferma è valido.
+- **Garanzie**: password mai trasmessa; nessun attacco offline per chi intercetta; un tentativo per connessione per chi attacca attivamente (limitato dal blocco per IP); autenticazione reciproca (il client verifica il tag dell'host); chiavi nuove a ogni sessione; replay e manomissioni chiudono la sessione.
+- **Client web**: `static/novadesk-secure.js` è il bundle di `channel.ts` (`npm run build:secure`, incluso in `npm run build`; il file è nel repo perché il server lo incorpora con `include_str!`). L'host lo serve su `/novadesk-secure.js`.
+- **Incompatibile con la v1.0.0**: i client vecchi ricevono "Versione di NovaDesk non compatibile".
+- **Verificato**: vettori di test identici tra Rust e JS; test unitari (chiavi uguali, password o tipo sbagliati, punti non validi, replay); end-to-end con il server reale: password temporanea, password fissa, password errata, 0 JPEG in chiaro intercettati, bundle servito dall'host, client web in un browser vero senza contesto sicuro.
+- **Costo**: handshake ~0,4 s (Argon2 nel client se è impostata la password fissa); decifratura in JS ~1,6 ms per frame da 150 KB.
 
 ### ⚠️ Compatibilità nota
 - **AppImage/deb/rpm**: x86_64. Le build locali richiedono glibc ≥ 2.39 (quella della macchina di sviluppo); quelle della GitHub Action sono compilate su Ubuntu 22.04 e girano anche su Ubuntu 22.04 / Debian 12 / Mint 21.

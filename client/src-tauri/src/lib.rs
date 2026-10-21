@@ -13,6 +13,7 @@ pub mod screencast;
 #[cfg(target_os = "linux")]
 pub mod pwcapture;
 pub mod server;
+pub mod secure;
 pub mod settings;
 use server::{AppState, HostConfig, create_initial_state, start_server, generate_password};
 

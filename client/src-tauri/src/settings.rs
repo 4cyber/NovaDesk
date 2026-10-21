@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
 use serde::{Deserialize, Serialize};
 
@@ -96,13 +96,6 @@ impl Settings {
     }
 }
 
-/// Checks `password` against an Argon2 PHC hash (slow on purpose: call off the async runtime).
-pub fn verify_password(hash: &str, password: &str) -> bool {
-    PasswordHash::new(hash)
-        .map(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
-        .unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,9 +106,10 @@ mod tests {
         assert!(s.set_unattended_password(Some("corta")).is_err());
         s.set_unattended_password(Some("una-password-lunga")).unwrap();
         let hash = s.unattended_password_hash.clone().unwrap();
+        assert!(hash.starts_with("$argon2id$"));
         assert!(!hash.contains("una-password-lunga"));
-        assert!(verify_password(&hash, "una-password-lunga"));
-        assert!(!verify_password(&hash, "sbagliata"));
+        // The viewer recomputes this hash during the key exchange (secure.rs)
+        assert!(crate::secure::UnattendedSecret::from_phc(&hash).is_some());
         s.set_unattended_password(None).unwrap();
         assert!(!s.unattended_enabled());
     }

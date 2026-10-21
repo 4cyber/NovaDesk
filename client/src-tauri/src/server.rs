@@ -22,7 +22,10 @@ use tokio::sync::{mpsc, watch, Notify};
 use xcap::Monitor;
 
 use crate::input::InputController;
-use crate::settings::{self, Settings};
+use crate::secure::{self, CipherState, CredentialKind, HostExchange, UnattendedSecret};
+use crate::settings::Settings;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostConfig {
@@ -48,6 +51,18 @@ pub struct AppState {
     pub input: InputController,
     /// Failed logins per address, to slow down password guessing.
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+/// Messages to the viewer, in the order they are sent.
+pub enum Outgoing {
+    /// Handshake message, always in clear.
+    Plain(String),
+    /// From now on every message is encrypted with this state.
+    Encrypt(CipherState),
+    /// JSON message (dropped if the channel is not encrypted yet).
+    Json(String),
+    /// JPEG frame (dropped if the channel is not encrypted yet).
+    Frame(Vec<u8>),
 }
 
 /// Failed attempts after which an address is locked out for `AUTH_LOCKOUT`.
@@ -175,6 +190,12 @@ async fn handle_index() -> impl IntoResponse {
 }
 
 /// The session password is only shown to this machine: anyone else must type it.
+/// Encrypted-channel code for the browser client (built from client/src/secure).
+async fn handle_secure_js() -> impl IntoResponse {
+    const JS: &str = include_str!("../../../static/novadesk-secure.js");
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], JS)
+}
+
 async fn handle_get_config(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -234,19 +255,6 @@ async fn handle_ws(
         .on_upgrade(move |socket| handle_ws_session(socket, state, addr.ip()))
 }
 
-/// Accepts the session password, or the unattended-access password if one is set.
-async fn check_password(state: &Arc<AppState>, session_password: &str, given: &str) -> bool {
-    if !session_password.is_empty() && given == session_password {
-        return true;
-    }
-    let Some(hash) = state.settings.read().unwrap().unattended_password_hash.clone() else {
-        return false;
-    };
-    let given = given.to_string();
-    tokio::task::spawn_blocking(move || settings::verify_password(&hash, &given))
-        .await
-        .unwrap_or(false)
-}
 
 /// Frames sent but not yet acknowledged by the viewer. Two keeps the link busy
 /// (one frame decoding, one in transit) without building up latency.
@@ -374,10 +382,27 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     let (stop_tx, stop_rx) = watch::channel(false);
 
     // Outbound WebSocket messages (small buffer: frames must never queue up)
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(2);
+    let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(2);
 
+    // Sends to the viewer, encrypting everything once the channel is established
     let mut forwarder_handle = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        let mut cipher: Option<CipherState> = None;
+        while let Some(out) = out_rx.recv().await {
+            let msg = match out {
+                Outgoing::Plain(text) => Message::Text(text.into()),
+                Outgoing::Encrypt(c) => {
+                    cipher = Some(c);
+                    continue;
+                }
+                Outgoing::Json(text) => match cipher.as_mut() {
+                    Some(c) => Message::Binary(c.seal(secure::KIND_JSON, text.as_bytes()).into()),
+                    None => continue,
+                },
+                Outgoing::Frame(frame) => match cipher.as_mut() {
+                    Some(c) => Message::Binary(c.seal(secure::KIND_FRAME, &frame).into()),
+                    None => continue,
+                },
+            };
             if ws_sender.send(msg).await.is_err() {
                 break;
             }
@@ -386,123 +411,166 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
 
     let mut streamer_handle: Option<tokio::task::JoinHandle<()>> = None;
 
+    // Password-authenticated key exchange (see secure.rs): the password never travels
+    let sid = secure::new_session_id();
+    let unattended = state
+        .settings
+        .read()
+        .unwrap()
+        .unattended_password_hash
+        .as_deref()
+        .and_then(UnattendedSecret::from_phc);
+    let hello = serde_json::json!({
+        "type": "hello",
+        "protocol": secure::PROTOCOL_VERSION,
+        "sid": B64.encode(sid),
+        "unattended": unattended.as_ref().map(|u| serde_json::json!({
+            "salt": u.salt_b64,
+            "m": u.m_cost,
+            "t": u.t_cost,
+            "p": u.p_cost,
+            "len": u.prs.len(),
+        })),
+    });
+    let _ = out_tx.send(Outgoing::Plain(hello.to_string())).await;
+
+    let fail = |message: &str| {
+        Outgoing::Plain(serde_json::json!({ "type": "auth_result", "success": false, "message": message }).to_string())
+    };
+    // Exchanges answered with `pake_reply`, waiting for the viewer's confirmation
+    let mut exchanges: Option<Vec<(CredentialKind, HostExchange)>> = None;
+    let mut rx_cipher: Option<CipherState> = None;
+
     // Main receive loop for incoming WebSocket messages
     let auth_deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
     loop {
-        let next = if authenticated.load(Ordering::Relaxed) {
+        let next = if rx_cipher.is_some() {
             ws_receiver.next().await
         } else {
             match tokio::time::timeout_at(auth_deadline, ws_receiver.next()).await {
                 Ok(next) => next,
-                // No password within AUTH_TIMEOUT: drop the connection
+                // Not authenticated within AUTH_TIMEOUT: drop the connection
                 Err(_) => break,
             }
         };
         let Some(Ok(msg)) = next else { break };
-        let Message::Text(text) = msg else {
-            if matches!(msg, Message::Close(_)) {
+        if matches!(msg, Message::Close(_)) {
+            break;
+        }
+
+        // Authenticated: only encrypted messages are accepted
+        if let Some(rx) = rx_cipher.as_mut() {
+            let Message::Binary(sealed) = msg else { continue };
+            let Some((kind, payload)) = rx.open(&sealed) else {
+                // Forged, altered or replayed message: end the session
                 break;
+            };
+            if kind == secure::KIND_JSON
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload)
+            {
+                handle_viewer_command(&state, &val, &flow, &settings, geometry);
             }
             continue;
-        };
+        }
+
+        let Message::Text(text) = msg else { continue };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
-        let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let str_field = |name: &str| val.get(name).and_then(|v| v.as_str());
 
-        if msg_type == "auth" {
-            if authenticated.load(Ordering::Relaxed) {
-                continue;
-            }
-            let pass = val.get("password").and_then(|v| v.as_str()).unwrap_or("");
-            let failure = if !state.begin_auth_attempt(peer) {
-                Some("Troppi tentativi errati: riprova tra un minuto")
-            } else if check_password(&state, &expected_password, pass).await {
-                state.auth_succeeded(peer);
-                None
-            } else {
-                // Slows down guessing on a single connection
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                Some("Password non valida")
-            };
-            if let Some(message) = failure {
-                let res = serde_json::json!({
-                    "type": "auth_result",
-                    "success": false,
-                    "message": message
-                });
-                let _ = out_tx.send(Message::Text(res.to_string().into())).await;
+        match (val.get("type").and_then(|v| v.as_str()).unwrap_or(""), exchanges.is_some()) {
+            // Viewers before the encrypted protocol sent the password in clear
+            ("auth", _) => {
+                let _ = out_tx.send(fail("Versione di NovaDesk non compatibile: aggiorna l'app con cui ti colleghi")).await;
                 break;
             }
-
-            authenticated.store(true, Ordering::Relaxed);
-            let res = serde_json::json!({
-                "type": "auth_result",
-                "success": true,
-                "width": geometry.width,
-                "height": geometry.height
-            });
-            let _ = out_tx.send(Message::Text(res.to_string().into())).await;
-
-            streamer_handle = Some(tokio::spawn(run_streamer(
-                state.clone(),
-                out_tx.clone(),
-                settings.clone(),
-                flow.clone(),
-                stop_rx.clone(),
-                geometry,
-            )));
-            continue;
-        }
-
-        if !authenticated.load(Ordering::Relaxed) {
-            continue;
-        }
-
-        match msg_type {
-            "ack" | "frame_ack" => flow.ack(),
-            "set_quality" => {
-                let quality = val.get("quality").and_then(|v| v.as_u64()).map(|q| q.min(100) as u8);
-                let scale = val.get("scale").and_then(|v| v.as_f64()).map(|s| s as f32);
-                settings.update(quality, scale);
-            }
-            _ => {
-                if !state.config.read().unwrap().allow_mouse_keyboard {
-                    continue;
+            ("pake_init", false) => {
+                if !state.begin_auth_attempt(peer) {
+                    let _ = out_tx.send(fail("Troppi tentativi errati: riprova tra un minuto")).await;
+                    break;
                 }
-                let input = &state.input;
-                let str_field = |name: &str| val.get(name).and_then(|v| v.as_str()).unwrap_or("");
-                let button = || val.get("button").and_then(|v| v.as_i64()).unwrap_or(0);
-                match msg_type {
-                    "mouse_move" => {
-                        let norm_x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let norm_y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        input.move_mouse_normalized(
-                            norm_x,
-                            norm_y,
-                            (geometry.x, geometry.y),
-                            (geometry.width, geometry.height),
-                        );
+                let mut list = Vec::new();
+                let mut reply = serde_json::json!({ "type": "pake_reply", "session": null, "unattended": null });
+                let mut invalid = false;
+                if let Some(share) = str_field("session") {
+                    if expected_password.is_empty() {
+                        // No temporary password: answer anyway, no tag can match it
+                        reply["session"] = secure::decoy_share_b64().into();
+                    } else {
+                        let prs = secure::session_prs(&expected_password);
+                        match HostExchange::respond(&prs, &sid, CredentialKind::Session, share) {
+                            Some(ex) => {
+                                reply["session"] = ex.server_share_b64.clone().into();
+                                list.push((CredentialKind::Session, ex));
+                            }
+                            None => invalid = true,
+                        }
                     }
-                    "mouse_move_relative" => {
-                        let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        input.move_mouse_relative(dx.round() as i32, dy.round() as i32);
-                    }
-                    "mouse_down" => input.mouse_down(button()),
-                    "mouse_up" => input.mouse_up(button()),
-                    "mouse_click" => input.mouse_click(button()),
-                    "mouse_wheel" => {
-                        let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
-                        input.mouse_wheel(delta_y);
-                    }
-                    "key_down" => input.key_down(str_field("code"), str_field("key")),
-                    "key_up" => input.key_up(str_field("code"), str_field("key")),
-                    "text_input" => input.text_input(str_field("text")),
-                    "special_key" => input.special_key(str_field("key")),
-                    _ => {}
                 }
+                if let (Some(share), Some(secret)) = (str_field("unattended"), unattended.as_ref()) {
+                    match HostExchange::respond(&secret.prs, &sid, CredentialKind::Unattended, share) {
+                        Some(ex) => {
+                            reply["unattended"] = ex.server_share_b64.clone().into();
+                            list.push((CredentialKind::Unattended, ex));
+                        }
+                        None => invalid = true,
+                    }
+                }
+                if invalid {
+                    let _ = out_tx.send(fail("Richiesta di accesso non valida")).await;
+                    break;
+                }
+                exchanges = Some(list);
+                let _ = out_tx.send(Outgoing::Plain(reply.to_string())).await;
             }
+            ("pake_confirm", true) => {
+                // Every tag is checked, so timing does not reveal which password matched
+                let mut matched = None;
+                for (kind, ex) in exchanges.take().unwrap_or_default() {
+                    let field = match kind {
+                        CredentialKind::Session => "session",
+                        CredentialKind::Unattended => "unattended",
+                    };
+                    let ok = str_field(field)
+                        .and_then(|t| B64.decode(t).ok())
+                        .is_some_and(|tag| ex.keys().verify_client_tag(&tag));
+                    if ok && matched.is_none() {
+                        matched = Some(ex);
+                    }
+                }
+                let Some(ex) = matched else {
+                    // Slows down guessing on a single connection
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = out_tx.send(fail("Password non valida")).await;
+                    break;
+                };
+                state.auth_succeeded(peer);
+                let keys = ex.into_keys();
+                let ok = serde_json::json!({ "type": "pake_ok", "tag": B64.encode(keys.server_tag()) });
+                let _ = out_tx.send(Outgoing::Plain(ok.to_string())).await;
+                let _ = out_tx.send(Outgoing::Encrypt(CipherState::new(&keys.server_to_client))).await;
+                rx_cipher = Some(CipherState::new(&keys.client_to_server));
+                authenticated.store(true, Ordering::Relaxed);
+
+                let res = serde_json::json!({
+                    "type": "auth_result",
+                    "success": true,
+                    "width": geometry.width,
+                    "height": geometry.height
+                });
+                let _ = out_tx.send(Outgoing::Json(res.to_string())).await;
+
+                streamer_handle = Some(tokio::spawn(run_streamer(
+                    state.clone(),
+                    out_tx.clone(),
+                    settings.clone(),
+                    flow.clone(),
+                    stop_rx.clone(),
+                    geometry,
+                )));
+            }
+            _ => {}
         }
     }
 
@@ -521,6 +589,62 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     }
 }
 
+/// Runs one command from an authenticated viewer.
+fn handle_viewer_command(
+    state: &AppState,
+    val: &serde_json::Value,
+    flow: &FlowControl,
+    settings: &StreamSettings,
+    geometry: ScreenGeometry,
+) {
+    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match msg_type {
+        "ack" | "frame_ack" => flow.ack(),
+        "set_quality" => {
+            let quality = val.get("quality").and_then(|v| v.as_u64()).map(|q| q.min(100) as u8);
+            let scale = val.get("scale").and_then(|v| v.as_f64()).map(|s| s as f32);
+            settings.update(quality, scale);
+        }
+        _ => {
+            if !state.config.read().unwrap().allow_mouse_keyboard {
+                return;
+            }
+            let input = &state.input;
+            let str_field = |name: &str| val.get(name).and_then(|v| v.as_str()).unwrap_or("");
+            let button = || val.get("button").and_then(|v| v.as_i64()).unwrap_or(0);
+            match msg_type {
+                "mouse_move" => {
+                    let norm_x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let norm_y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    input.move_mouse_normalized(
+                        norm_x,
+                        norm_y,
+                        (geometry.x, geometry.y),
+                        (geometry.width, geometry.height),
+                    );
+                }
+                "mouse_move_relative" => {
+                    let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    input.move_mouse_relative(dx.round() as i32, dy.round() as i32);
+                }
+                "mouse_down" => input.mouse_down(button()),
+                "mouse_up" => input.mouse_up(button()),
+                "mouse_click" => input.mouse_click(button()),
+                "mouse_wheel" => {
+                    let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
+                    input.mouse_wheel(delta_y);
+                }
+                "key_down" => input.key_down(str_field("code"), str_field("key")),
+                "key_up" => input.key_up(str_field("code"), str_field("key")),
+                "text_input" => input.text_input(str_field("text")),
+                "special_key" => input.special_key(str_field("key")),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Resolves when the session asks the streamer to stop.
 async fn stopped(stop_rx: &mut watch::Receiver<bool>) {
     let _ = stop_rx.wait_for(|stop| *stop).await;
@@ -528,7 +652,7 @@ async fn stopped(stop_rx: &mut watch::Receiver<bool>) {
 
 async fn run_streamer(
     state: Arc<AppState>,
-    out_tx: mpsc::Sender<Message>,
+    out_tx: mpsc::Sender<Outgoing>,
     settings: Arc<StreamSettings>,
     flow: Arc<FlowControl>,
     mut stop_rx: watch::Receiver<bool>,
@@ -594,7 +718,7 @@ async fn run_streamer(
         match frame_result {
             Ok(Ok(Some((bytes, hash)))) => {
                 last_hash = hash;
-                if out_tx.send(Message::Binary(bytes.into())).await.is_err() {
+                if out_tx.send(Outgoing::Frame(bytes)).await.is_err() {
                     break;
                 }
                 flow.sent();
@@ -626,7 +750,7 @@ async fn run_streamer(
 async fn run_wayland_stream(
     mut stream: crate::screencast::MutterScreenCastStream,
     state: &AppState,
-    out_tx: &mpsc::Sender<Message>,
+    out_tx: &mpsc::Sender<Outgoing>,
     settings: &StreamSettings,
     flow: &FlowControl,
     stop_rx: &mut watch::Receiver<bool>,
@@ -642,7 +766,7 @@ async fn run_wayland_stream(
         "width": stream.width,
         "height": stream.height
     });
-    let _ = out_tx.send(Message::Text(screen_info.to_string().into())).await;
+    let _ = out_tx.send(Outgoing::Json(screen_info.to_string())).await;
 
     let mut seen_version = settings.version();
     loop {
@@ -667,7 +791,7 @@ async fn run_wayland_stream(
 
         match frame {
             Ok(frame) => {
-                if out_tx.send(Message::Binary(frame.into())).await.is_err() {
+                if out_tx.send(Outgoing::Frame(frame)).await.is_err() {
                     break;
                 }
                 flow.sent();
@@ -799,6 +923,7 @@ pub async fn start_server(state: Arc<AppState>) {
     let port = state.config.read().unwrap().port;
     let app = Router::new()
         .route("/", get(handle_index))
+        .route("/novadesk-secure.js", get(handle_secure_js))
         .route("/api/config", get(handle_get_config))
         .route("/api/regenerate_password", post(handle_regen_password))
         .route("/api/update_permissions", post(handle_update_permissions))
@@ -880,7 +1005,6 @@ mod tests {
     #[ignore]
     fn test_input_enigo() {
         use crate::input::InputController;
-use crate::settings::{self, Settings};
         let controller = InputController::new();
         controller.move_mouse_normalized(0.5, 0.5, (0, 0), (1920, 1080));
         controller.move_mouse_relative(10, 10);

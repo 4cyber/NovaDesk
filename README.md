@@ -193,13 +193,21 @@ Il servizio deve vedere le variabili della sessione grafica (`XDG_SESSION_TYPE`,
 
 ### 🌍 Connessione via Internet
 
-NovaDesk oggi comunica in **HTTP/WebSocket non cifrato** sulla rete locale. **Non esporre la porta 7860 direttamente su Internet.** Per collegarti da fuori casa:
+La connessione è cifrata e autenticata con la password (vedi *Sicurezza* più sotto), ma il servizio non è pensato per stare esposto su Internet: **non aprire la porta 7860 sul router.** Per collegarti da fuori casa:
 
 1. **[Tailscale](https://tailscale.com/)** (consigliato): VPN mesh gratuita e cifrata, poi usa l'IP Tailscale del PC.
 2. **Cloudflare Tunnel**: `cloudflared tunnel --url http://localhost:7860` fornisce un indirizzo HTTPS.
 3. **WireGuard** / VPN del router.
 
 ---
+
+## 🔒 Sicurezza
+
+- **La password non viaggia mai in rete.** App e browser si autenticano con un PAKE (CPace su ristretto255): entrambi i lati dimostrano di conoscere la password e ne ricavano una chiave di sessione nuova a ogni connessione. Chi intercetta il traffico non ottiene nulla su cui tentare la password offline, e un falso host in mezzo viene scoperto.
+- **Tutto il traffico è cifrato** (ChaCha20-Poly1305): schermo, mouse e tastiera. Messaggi alterati o ripetuti chiudono la sessione.
+- **Tentativi limitati**: 5 password sbagliate in un minuto bloccano quell'indirizzo; le connessioni che non si autenticano entro 10 s vengono chiuse.
+- **La password temporanea** è visibile solo sul PC host (mai inviata ad altri dispositivi). **La password fissa** è salvata solo come hash Argon2.
+- **Limite del client web**: la pagina `http://IP:7860` arriva in HTTP, quindi chi controlla attivamente la rete potrebbe modificarla. Contro l'intercettazione passiva è protetta come l'app; su reti non fidate usa l'app desktop.
 
 ## 🛠️ Compilare dai sorgenti
 
@@ -283,7 +291,7 @@ I file `*.py` nella radice sono il vecchio prototipo Python, non più usato dall
 
 - [ ] App Android (Tauri mobile)
 - [ ] Connessione via Internet senza VPN (rendezvous / WebRTC)
-- [ ] Connessione cifrata (TLS)
+- [x] Connessione cifrata (PAKE + ChaCha20-Poly1305)
 - [ ] Appunti e trasferimento file
 - [ ] Encoder video (H.264) al posto del MJPEG
 

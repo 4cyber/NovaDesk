@@ -589,6 +589,7 @@
         <span id="toast-message">Notifica</span>
     </div>
 
+    <script src="/novadesk-secure.js"></script>
     <script>
         let ws = null;
         let myConfig = {};
@@ -619,8 +620,11 @@
         let pendingRelDy = 0;
         let moveRaf = null;
 
+        // Encrypted channel (novadesk-secure.js): the password never travels
+        let channel = null;
+
         function wsSend(msg) {
-            if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+            if (ws && ws.readyState === WebSocket.OPEN && channel) channel.sendJson(msg);
         }
 
         function flushMoves() {
@@ -734,31 +738,37 @@
 
             ws = new WebSocket(wsUrl);
             ws.binaryType = 'arraybuffer';
+            const socket = ws;
 
-            ws.onopen = () => {
-                ws.send(JSON.stringify({ type: 'auth', password: password }));
-            };
-
-            ws.onmessage = (event) => {
-                if (typeof event.data === 'string') {
-                    const msg = JSON.parse(event.data);
-                    if (msg.type === 'auth_result') {
-                        if (msg.success) {
-                            showToast("Accesso autorizzato!");
-                            launchViewer();
-                        } else {
-                            alert("Password errata!");
-                            ws.close();
-                        }
+            channel = new NovaSecure.SecureChannel(password, {
+                send: (data) => {
+                    if (socket.readyState === WebSocket.OPEN) socket.send(data);
+                },
+                onReady: () => {},
+                onJson: (msg) => {
+                    if (msg.type === 'auth_result' && msg.success) {
+                        showToast("Accesso autorizzato!");
+                        launchViewer();
                     }
-                } else if (decodingFrame) {
-                    // Superseded frame: acknowledge it so the host keeps streaming
-                    if (pendingFrame) wsSend({ type: 'frame_ack' });
-                    pendingFrame = event.data;
-                } else {
-                    renderFrame(event.data);
-                }
-            };
+                },
+                onFrame: (jpeg) => {
+                    const frame = jpeg.slice().buffer;
+                    if (decodingFrame) {
+                        // Superseded frame: acknowledge it so the host keeps streaming
+                        if (pendingFrame) wsSend({ type: 'frame_ack' });
+                        pendingFrame = frame;
+                    } else {
+                        renderFrame(frame);
+                    }
+                },
+                onFailure: (message) => {
+                    alert(message);
+                    socket.close();
+                },
+            });
+
+            // The host starts the key exchange as soon as the socket opens
+            ws.onmessage = (event) => channel.receive(event.data);
 
             ws.onerror = () => {
                 alert("Errore di connessione a " + targetHost);
@@ -809,21 +819,21 @@
                 currentQualityMode = 'balanced';
                 if (btn) btn.textContent = '⚡ Bilanciato';
                 if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ type: 'set_quality', quality: 75, scale: 0.85 }));
+                    wsSend(({ type: 'set_quality', quality: 75, scale: 0.85 }));
                 }
                 showToast("Qualità: Bilanciata (85% scala, 75 qualità)");
             } else if (currentQualityMode === 'balanced') {
                 currentQualityMode = 'smooth';
                 if (btn) btn.textContent = '⚡ Fluido';
                 if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ type: 'set_quality', quality: 60, scale: 0.70 }));
+                    wsSend(({ type: 'set_quality', quality: 60, scale: 0.70 }));
                 }
                 showToast("Qualità: Fluida (70% scala, 60 qualità)");
             } else {
                 currentQualityMode = 'hd';
                 if (btn) btn.textContent = '⚡ HD 100%';
                 if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ type: 'set_quality', quality: 80, scale: 1.0 }));
+                    wsSend(({ type: 'set_quality', quality: 80, scale: 1.0 }));
                 }
                 showToast("Qualità: HD Nativo 100% (Massima risoluzione)");
             }
@@ -886,7 +896,7 @@
             currentQualityMode = 'balanced';
             const hudBtn = document.getElementById('hud-btn-quality');
             if (hudBtn) hudBtn.textContent = '⚡ Bilanciato';
-            ws.send(JSON.stringify({ type: 'set_quality', quality: 75, scale: 0.85 }));
+            wsSend(({ type: 'set_quality', quality: 75, scale: 0.85 }));
 
             checkOrientation();
         }
@@ -955,7 +965,7 @@
 
             canvas.onwheel = (e) => {
                 if (!ws || ws.readyState !== WebSocket.OPEN) return;
-                ws.send(JSON.stringify({ type: 'mouse_wheel', delta_y: e.deltaY < 0 ? 1 : -1 }));
+                wsSend(({ type: 'mouse_wheel', delta_y: e.deltaY < 0 ? 1 : -1 }));
             };
         }
 
@@ -1030,7 +1040,7 @@
                     const currentY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
                     const deltaY = currentY - twoFingerStartY;
                     if (Math.abs(deltaY) > 15) {
-                        ws.send(JSON.stringify({
+                        wsSend(({
                             type: 'mouse_wheel',
                             delta_y: deltaY > 0 ? 1 : -1
                         }));
@@ -1074,14 +1084,14 @@
         /* Mobile Controls */
         function mobileLeftClick() {
             if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'mouse_click', button: 0 }));
+                wsSend(({ type: 'mouse_click', button: 0 }));
                 if (navigator.vibrate) navigator.vibrate(25);
             }
         }
 
         function mobileRightClick() {
             if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'mouse_click', button: 2 }));
+                wsSend(({ type: 'mouse_click', button: 2 }));
                 if (navigator.vibrate) navigator.vibrate(40);
                 showToast("Click Destro");
             }
@@ -1104,24 +1114,24 @@
         document.getElementById('mobile-keyboard-input').addEventListener('input', (e) => {
             const val = e.target.value;
             if (val && ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'text_input', text: val }));
+                wsSend(({ type: 'text_input', text: val }));
                 e.target.value = '';
             }
         });
 
         document.getElementById('mobile-keyboard-input').addEventListener('keydown', (e) => {
             if (e.key === 'Backspace' && ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'key_down', code: 'Backspace', key: 'Backspace' }));
-                ws.send(JSON.stringify({ type: 'key_up', code: 'Backspace', key: 'Backspace' }));
+                wsSend(({ type: 'key_down', code: 'Backspace', key: 'Backspace' }));
+                wsSend(({ type: 'key_up', code: 'Backspace', key: 'Backspace' }));
             } else if (e.key === 'Enter' && ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'key_down', code: 'Enter', key: 'Enter' }));
-                ws.send(JSON.stringify({ type: 'key_up', code: 'Enter', key: 'Enter' }));
+                wsSend(({ type: 'key_down', code: 'Enter', key: 'Enter' }));
+                wsSend(({ type: 'key_up', code: 'Enter', key: 'Enter' }));
             }
         });
 
         function sendSpecialKey(type) {
             if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'special_key', key: type }));
+                wsSend(({ type: 'special_key', key: type }));
             }
         }
 
