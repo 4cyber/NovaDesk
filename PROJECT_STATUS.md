@@ -128,6 +128,12 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 - **Verificato**: vettori di test identici tra Rust e JS; test unitari (chiavi uguali, password o tipo sbagliati, punti non validi, replay); end-to-end con il server reale: password temporanea, password fissa, password errata, 0 JPEG in chiaro intercettati, bundle servito dall'host, client web in un browser vero senza contesto sicuro.
 - **Costo**: handshake ~0,4 s (Argon2 nel client se è impostata la password fissa); decifratura in JS ~1,6 ms per frame da 150 KB.
 
+### ✅ Fatto (21/10/2026, notte): rilevamento automatico dei PC in rete
+- `discovery.rs`: ogni host (anche `--server`) si annuncia via mDNS/DNS-SD come `_novadesk._tcp.local.` (istanza `NovaDesk <ID>`, TXT `id`, `name` = nome del computer, `os`, `proto`) e cerca gli altri; crate `mdns-sd` (puro Rust, convive con Avahi e con l'mDNS di Windows).
+- Dashboard: sezione "Nella tua rete" aggiornata ogni 3 s (comando `list_lan_devices`); "Connetti" usa la password scritta nel campo o la chiede. Impostazione "Visibile nella rete" (`lan_visible`, default attivo) che ritira subito l'annuncio.
+- Verificato: due daemon sulla stessa macchina si trovano e si perdono con `set_visible(false)`; Avahi di sistema risolve l'annuncio del server headless con indirizzo, porta e TXT.
+- Limiti: solo IPv4 nella lista; il client web dal browser non può usare mDNS; l'ID NovaDesk cambia a ogni avvio (la lista usa nome e indirizzo).
+
 ### ⚠️ Compatibilità nota
 - **AppImage/deb/rpm**: x86_64. Le build locali richiedono glibc ≥ 2.39 (quella della macchina di sviluppo); quelle della GitHub Action sono compilate su Ubuntu 22.04 e girano anche su Ubuntu 22.04 / Debian 12 / Mint 21.
 - **Modalità server**: serve comunque una sessione grafica attiva da condividere (GNOME Wayland, X11 o Windows) e il binario richiede le librerie di WebKitGTK installate, anche se la finestra non viene aperta. Su un server senza desktop non c'è nulla da catturare.

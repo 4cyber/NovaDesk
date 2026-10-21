@@ -13,6 +13,7 @@ pub mod screencast;
 #[cfg(target_os = "linux")]
 pub mod pwcapture;
 pub mod server;
+pub mod discovery;
 pub mod secure;
 pub mod settings;
 use server::{AppState, HostConfig, create_initial_state, start_server, generate_password};
@@ -36,6 +37,7 @@ struct SettingsView {
     start_minimized: bool,
     close_to_tray: bool,
     unattended_enabled: bool,
+    lan_visible: bool,
     /// False when no tray icon could be created: tray options are then unavailable.
     tray_available: bool,
 }
@@ -51,6 +53,7 @@ fn get_settings(app: AppHandle, state: State<Arc<AppState>>, tray: State<TrayAva
         start_minimized: s.start_minimized,
         close_to_tray: s.close_to_tray,
         unattended_enabled: s.unattended_enabled(),
+        lan_visible: s.lan_visible,
         tray_available: tray.0.load(Ordering::Relaxed),
     }
 }
@@ -67,8 +70,15 @@ fn update_settings(
     state: State<Arc<AppState>>,
     start_minimized: Option<bool>,
     close_to_tray: Option<bool>,
+    lan_visible: Option<bool>,
 ) -> Result<(), String> {
+    if let (Some(v), Some(d)) = (lan_visible, state.discovery.get()) {
+        d.set_visible(v);
+    }
     let mut s = state.settings.write().unwrap();
+    if let Some(v) = lan_visible {
+        s.lan_visible = v;
+    }
     if let Some(v) = start_minimized {
         s.start_minimized = v;
     }
@@ -76,6 +86,12 @@ fn update_settings(
         s.close_to_tray = v;
     }
     s.save()
+}
+
+/// NovaDesk hosts found on the local network (mDNS).
+#[tauri::command]
+fn list_lan_devices(state: State<Arc<AppState>>) -> Vec<discovery::LanDevice> {
+    state.discovery.get().map(|d| d.devices()).unwrap_or_default()
 }
 
 /// Sets the fixed password for unattended access; `None` disables it.
@@ -369,6 +385,7 @@ fn run_gui() {
             update_settings,
             set_unattended_password,
             check_update,
+            list_lan_devices,
             install_update
         ])
         .run(tauri::generate_context!())

@@ -25,6 +25,7 @@ Condividi lo schermo del tuo PC e controllalo da un altro computer o direttament
 - 🎚️ **Profili di qualità**: *Alta / Bilanciata / Veloce*, modificabili durante la sessione.
 - 🔐 **Accesso non presidiato**: password fissa (salvata solo come hash Argon2) per collegarsi a un PC senza nessuno davanti, con blocco dopo 5 tentativi errati.
 - 🚀 **Avvio con il sistema e tray**: parte all'accesso, può restare nella tray e continua ad accettare connessioni a finestra chiusa.
+- 📡 **Rilevamento automatico**: i PC con NovaDesk nella stessa rete compaiono da soli nella dashboard (mDNS), basta la password.
 - 🔄 **Aggiornamenti automatici**: l'app avvisa quando esce una nuova versione e si aggiorna con un clic (pacchetti firmati).
 - 🖥️ **Modalità server**: `novadesk --server` avvia solo l'host, senza finestra (ideale come servizio).
 - 🪶 **Leggero**: pacchetto da ~3,5 MB, nessun runtime da installare (niente Python, niente Electron).
@@ -102,6 +103,13 @@ sudo ufw allow 7860/tcp                                   # Ubuntu
 sudo firewall-cmd --permanent --add-port=7860/tcp && sudo firewall-cmd --reload   # Fedora
 ```
 
+Per il rilevamento automatico dei PC serve anche mDNS (UDP 5353), di solito già consentito:
+
+```bash
+sudo ufw allow 5353/udp                                   # Ubuntu
+sudo firewall-cmd --permanent --add-service=mdns && sudo firewall-cmd --reload     # Fedora
+```
+
 ### Compatibilità dello streaming
 
 | Ambiente | Cattura schermo | Input |
@@ -115,7 +123,7 @@ sudo firewall-cmd --permanent --add-port=7860/tcp && sudo firewall-cmd --reload 
 
 Esegui l'installer `.exe` (o il `.msi`). Note:
 - L'eseguibile non è firmato: SmartScreen mostra un avviso, clicca su *Ulteriori informazioni → Esegui comunque*.
-- Al primo avvio Windows chiede di consentire la porta 7860 nel firewall: accetta per le reti private.
+- Al primo avvio Windows chiede di consentire NovaDesk nel firewall (porta 7860 e rilevamento in rete): accetta per le reti private.
 - `Ctrl+Alt+Canc` inviato da remoto viene ignorato da Windows (è una sequenza protetta) e, senza privilegi di amministratore, non si possono controllare le finestre elevate (UAC).
 
 ---
@@ -135,6 +143,7 @@ Dall'icona a ingranaggio in alto a destra:
 - **Avvia con il sistema**: crea la voce di avvio automatico (`~/.config/autostart` su Linux, registro su Windows).
 - **All'avvio automatico resta nella tray**: all'accesso NovaDesk non apre la finestra.
 - **Chiudendo la finestra resta nella tray** (attivo di default): il PC resta raggiungibile; per uscire usa *Esci* dal menu dell'icona. Riaprire NovaDesk dal menu delle applicazioni mostra la finestra già in esecuzione.
+- **Visibile nella rete** (attivo di default): annuncia questo PC agli altri NovaDesk della rete via mDNS (`_novadesk._tcp`) con nome, ID, sistema operativo e porta, mai la password. Se lo disattivi, il PC non compare nelle liste ma resta raggiungibile con l'indirizzo.
 - **Accesso non presidiato**: una password fissa valida insieme a quella temporanea. È salvata come hash in `~/.config/novadesk/settings.json` (`%APPDATA%\novadesk\settings.json` su Windows) e vale anche per `novadesk --server`. Dopo 5 tentativi sbagliati un indirizzo è bloccato per un minuto.
 
 Su GNOME l'icona nella tray richiede l'estensione *AppIndicator* (già presente su Ubuntu e Zorin).

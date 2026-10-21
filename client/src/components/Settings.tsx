@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FC, FormEvent, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff } from 'lucide-react';
+import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi } from 'lucide-react';
 
 interface SettingsProps {
   onClose: () => void;
@@ -15,6 +15,7 @@ interface SettingsView {
   start_minimized: boolean;
   close_to_tray: boolean;
   unattended_enabled: boolean;
+  lan_visible: boolean;
   tray_available: boolean;
 }
 
@@ -82,6 +83,7 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
         await invoke('update_settings', {
           startMinimized: patch.start_minimized,
           closeToTray: patch.close_to_tray,
+          lanVisible: patch.lan_visible,
         });
       }
     } catch (e) {
@@ -179,6 +181,17 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                   disabled={!settings.tray_available}
                   onChange={v => update({ close_to_tray: v })}
                 />
+              </Row>
+            </section>
+
+            <section className="settings-section">
+              <h3 className="section-label">Rete</h3>
+              <Row
+                icon={<Wifi size={18} />}
+                title="Visibile nella rete"
+                description="Gli altri PC con NovaDesk nella stessa rete vedono questo computer (nome, ID e indirizzo, mai la password)."
+              >
+                <Switch label="Visibile nella rete" checked={settings.lan_visible} onChange={v => update({ lan_visible: v })} />
               </Row>
             </section>
 

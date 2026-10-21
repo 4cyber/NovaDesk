@@ -21,6 +21,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Argon2 hash (PHC string) of the fixed password for unattended access.
     pub unattended_password_hash: Option<String>,
+    /// Announce this computer on the local network (mDNS) so other NovaDesk apps list it.
+    pub lan_visible: bool,
 }
 
 impl Default for Settings {
@@ -29,6 +31,7 @@ impl Default for Settings {
             start_minimized: false,
             close_to_tray: true,
             unattended_password_hash: None,
+            lan_visible: true,
         }
     }
 }

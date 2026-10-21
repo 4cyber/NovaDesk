@@ -3,7 +3,7 @@ import type { FC, FormEvent, MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Copy, Check, RefreshCw, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole,
-  Download, LoaderCircle
+  Download, LoaderCircle, Wifi
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
 import { Header } from './Header';
@@ -11,6 +11,19 @@ import { Settings } from './Settings';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+
+const LAN_POLL_INTERVAL = 3000;
+
+/** A NovaDesk host announced on the local network (mDNS). */
+interface LanDevice {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  os: string;
+}
+
+const OS_LABEL: Record<string, string> = { linux: 'Linux', windows: 'Windows', macos: 'macOS' };
 
 interface UpdateInfo {
   version: string;
@@ -96,6 +109,16 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [unattended, setUnattended] = useState(false);
 
+  const [lanDevices, setLanDevices] = useState<LanDevice[]>([]);
+
+  useEffect(() => {
+    if (!IN_TAURI) return;
+    const poll = () => invoke<LanDevice[]>('list_lan_devices').then(setLanDevices).catch(() => {});
+    poll();
+    const timer = setInterval(poll, LAN_POLL_INTERVAL);
+    return () => clearInterval(timer);
+  }, []);
+
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [installing, setInstalling] = useState(false);
 
@@ -179,12 +202,12 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     return () => clearInterval(timer);
   }, []);
 
-  const saveDevice = (host: string, port: number) => {
+  const saveDevice = (host: string, port: number, name?: string) => {
     const id = `${host}:${port}`;
     const existing = recentDevices.find(d => d.id === id);
     const device: SavedDevice = existing
-      ? { ...existing, lastConnected: Date.now() }
-      : { id, name: `PC ${host}`, host, port, lastConnected: Date.now() };
+      ? { ...existing, name: name ?? existing.name, lastConnected: Date.now() }
+      : { id, name: name ?? `PC ${host}`, host, port, lastConnected: Date.now() };
     const updated = [device, ...recentDevices.filter(d => d.id !== id)];
     setRecentDevices(updated);
     storeDevices(updated);
@@ -199,7 +222,8 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   };
 
   const connectTo = (host: string, port: number) => {
-    saveDevice(host, port);
+    const lan = lanDevices.find(d => d.host === host && d.port === port);
+    saveDevice(host, port, lan?.name);
     onConnect(host, port, targetPassword);
   };
 
@@ -227,6 +251,20 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     }
 
     connectTo(host, port);
+  };
+
+  const addressOf = (d: { host: string; port: number }) => (d.port === 7860 ? d.host : `${d.host}:${d.port}`);
+
+  /** A LAN host has no saved password: connect if one is typed, otherwise ask for it. */
+  const connectLan = (device: LanDevice) => {
+    setTargetHost(addressOf(device));
+    if (targetPassword) {
+      saveDevice(device.host, device.port, device.name);
+      onConnect(device.host, device.port, targetPassword);
+    } else {
+      passwordRef.current?.focus();
+      onToast(`Inserisci la password di ${device.name}`, 'info');
+    }
   };
 
   const selectDevice = (device: SavedDevice) => {
@@ -348,6 +386,62 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                 <p className="connect-note">La porta predefinita è 7860: scrivi <span className="mono">indirizzo:porta</span> solo se è diversa.</p>
               </div>
             </section>
+
+            {IN_TAURI && (
+              <section>
+                <div className="section-head">
+                  <h2 className="section-title">
+                    Nella tua rete
+                    {lanDevices.length > 0 && <span className="section-count">{lanDevices.length}</span>}
+                  </h2>
+                </div>
+
+                {lanDevices.length === 0 ? (
+                  <div className="lan-empty">
+                    <Wifi size={15} />
+                    <span>Nessun altro PC con NovaDesk trovato in questa rete. Compaiono qui da soli quando li apri.</span>
+                  </div>
+                ) : (
+                  <div className="device-grid">
+                    {lanDevices.map(device => (
+                      <div
+                        key={device.id}
+                        className={`device-card${selectedId === `${device.host}:${device.port}` ? ' selected' : ''}`}
+                        onClick={() => {
+                          setTargetHost(addressOf(device));
+                          passwordRef.current?.focus();
+                        }}
+                      >
+                        <div className="device-top">
+                          <div className="device-thumb lan">
+                            <Monitor size={20} />
+                          </div>
+                          <div className="device-text">
+                            <div className="device-name">{device.name}</div>
+                            <div className="device-addr">{device.host}:{device.port}</div>
+                          </div>
+                        </div>
+                        <div className="device-bottom">
+                          <span className="device-meta">
+                            <span className="status-dot on" />
+                            {OS_LABEL[device.os] ?? 'Online'}
+                          </span>
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              connectLan(device);
+                            }}
+                          >
+                            Connetti
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
 
             <section>
               <div className="section-head">

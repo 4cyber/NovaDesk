@@ -1,0 +1,207 @@
+//! LAN discovery over mDNS/DNS-SD: every host announces `_novadesk._tcp.local.`
+//! (unless hidden in the settings) and browses for the others, so the
+//! dashboard can list the computers on the network. Announcements carry only
+//! what the dashboard shows (ID, computer name, OS, port), never credentials.
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use serde::Serialize;
+
+pub const SERVICE_TYPE: &str = "_novadesk._tcp.local.";
+
+#[derive(Clone, Serialize)]
+pub struct LanDevice {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub os: String,
+    /// Milliseconds since the epoch when the device was last resolved.
+    pub last_seen: u64,
+}
+
+pub struct Discovery {
+    daemon: ServiceDaemon,
+    own_id: String,
+    port: u16,
+    /// Full mDNS name of our announcement while visible.
+    registered: Mutex<Option<String>>,
+    /// Other hosts by full mDNS name.
+    devices: Arc<Mutex<HashMap<String, LanDevice>>>,
+}
+
+/// Computer name as shown to the other devices.
+pub fn computer_name() -> String {
+    let name = gethostname::gethostname().to_string_lossy().trim().to_string();
+    if name.is_empty() { "PC".into() } else { name }
+}
+
+/// mDNS host label: letters, digits and dashes only.
+fn host_label(name: &str) -> String {
+    let label: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if label.is_empty() { "novadesk".into() } else { label }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Picks the address to show: a private IPv4 if there is one.
+fn pick_address(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    let usable = || addrs.iter().copied().filter(|a| !a.is_loopback() && !a.is_link_local() && !a.is_unspecified());
+    usable().find(|a| a.is_private()).or_else(|| usable().next())
+}
+
+impl Discovery {
+    /// Starts browsing; the announcement follows `visible`.
+    pub fn start(own_id: &str, port: u16, visible: bool) -> Result<Self, String> {
+        let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
+        let receiver = daemon.browse(SERVICE_TYPE).map_err(|e| e.to_string())?;
+        let devices: Arc<Mutex<HashMap<String, LanDevice>>> = Arc::default();
+
+        let list = devices.clone();
+        let own = own_id.to_string();
+        std::thread::Builder::new()
+            .name("novadesk-mdns".into())
+            .spawn(move || {
+                // Ends when the daemon shuts down and drops the channel
+                while let Ok(event) = receiver.recv() {
+                    match event {
+                        ServiceEvent::ServiceResolved(info) => {
+                            let id = info.get_property_val_str("id").unwrap_or_default().to_string();
+                            if id.is_empty() || id == own {
+                                continue;
+                            }
+                            let addrs: Vec<Ipv4Addr> = info.get_addresses_v4().into_iter().collect();
+                            let Some(addr) = pick_address(&addrs) else { continue };
+                            let device = LanDevice {
+                                id,
+                                name: info.get_property_val_str("name").unwrap_or("PC").to_string(),
+                                host: addr.to_string(),
+                                port: info.get_port(),
+                                os: info.get_property_val_str("os").unwrap_or_default().to_string(),
+                                last_seen: now_ms(),
+                            };
+                            list.lock().unwrap().insert(info.get_fullname().to_string(), device);
+                        }
+                        ServiceEvent::ServiceRemoved(_, fullname) => {
+                            list.lock().unwrap().remove(&fullname);
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        let discovery = Self {
+            daemon,
+            own_id: own_id.to_string(),
+            port,
+            registered: Mutex::new(None),
+            devices,
+        };
+        discovery.set_visible(visible);
+        Ok(discovery)
+    }
+
+    /// Announces this host on the network, or withdraws the announcement.
+    pub fn set_visible(&self, visible: bool) {
+        let mut registered = self.registered.lock().unwrap();
+        if !visible {
+            if let Some(fullname) = registered.take() {
+                let _ = self.daemon.unregister(&fullname);
+            }
+            return;
+        }
+        if registered.is_some() {
+            return;
+        }
+        let name = computer_name();
+        let properties = [
+            ("id", self.own_id.as_str()),
+            ("name", name.as_str()),
+            ("os", std::env::consts::OS),
+            ("proto", "1"),
+        ];
+        let info = ServiceInfo::new(
+            SERVICE_TYPE,
+            // The ID keeps instance names unique even for computers with the same name
+            &format!("NovaDesk {}", self.own_id),
+            &format!("{}.local.", host_label(&name)),
+            "",
+            self.port,
+            &properties[..],
+        )
+        .map(|info| info.enable_addr_auto());
+        match info.and_then(|info| {
+            let fullname = info.get_fullname().to_string();
+            self.daemon.register(info).map(|_| fullname)
+        }) {
+            Ok(fullname) => *registered = Some(fullname),
+            Err(e) => eprintln!("⚠️ [NovaDesk] Annuncio in rete (mDNS) non riuscito: {}", e),
+        }
+    }
+
+    /// Other NovaDesk hosts currently on the network, by name.
+    pub fn devices(&self) -> Vec<LanDevice> {
+        let mut list: Vec<LanDevice> = self.devices.lock().unwrap().values().cloned().collect();
+        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.host.cmp(&b.host)));
+        list
+    }
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        self.set_visible(false);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_and_addresses() {
+        assert_eq!(host_label("PC di Andrea"), "PC-di-Andrea");
+        assert_eq!(host_label("..."), "novadesk");
+        let lan: Ipv4Addr = "192.168.1.20".parse().unwrap();
+        let link: Ipv4Addr = "169.254.3.4".parse().unwrap();
+        let public: Ipv4Addr = "8.8.8.8".parse().unwrap();
+        assert_eq!(pick_address(&[link, public, lan]), Some(lan));
+        assert_eq!(pick_address(&[link, Ipv4Addr::LOCALHOST]), None);
+    }
+
+    /// Two daemons on this machine see each other (needs a network with multicast):
+    /// `cargo test --lib discovery -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn finds_another_host() {
+        let a = Discovery::start("111-111-111", 7901, true).unwrap();
+        let b = Discovery::start("222-222-222", 7902, true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if a.devices().iter().any(|d| d.id == "222-222-222") && b.devices().iter().any(|d| d.id == "111-111-111") {
+                for d in a.devices() {
+                    println!("{} {} {}:{} {}", d.id, d.name, d.host, d.port, d.os);
+                }
+                // Hiding withdraws the announcement
+                b.set_visible(false);
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                println!("dopo set_visible(false): {}", a.devices().iter().any(|d| d.id == "222-222-222"));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        panic!("i due host non si sono visti");
+    }
+}

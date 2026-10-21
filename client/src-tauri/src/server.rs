@@ -47,6 +47,8 @@ pub struct UpdatePermissionsPayload {
 
 pub struct AppState {
     pub config: RwLock<HostConfig>,
+    /// LAN discovery, started with the server (it needs the port).
+    pub discovery: std::sync::OnceLock<crate::discovery::Discovery>,
     pub settings: RwLock<Settings>,
     pub input: InputController,
     /// Failed logins per address, to slow down password guessing.
@@ -178,6 +180,7 @@ pub fn create_initial_state() -> Arc<AppState> {
             allow_file_transfer: true,
         }),
         settings: RwLock::new(Settings::load()),
+        discovery: std::sync::OnceLock::new(),
         input: InputController::new(),
         auth_failures: Mutex::new(HashMap::new()),
     })
@@ -921,6 +924,16 @@ fn capture_and_encode(
 
 pub async fn start_server(state: Arc<AppState>) {
     let port = state.config.read().unwrap().port;
+    let (device_id, visible) = (
+        state.config.read().unwrap().device_id.clone(),
+        state.settings.read().unwrap().lan_visible,
+    );
+    match crate::discovery::Discovery::start(&device_id, port, visible) {
+        Ok(d) => {
+            let _ = state.discovery.set(d);
+        }
+        Err(e) => eprintln!("⚠️ [NovaDesk] Rilevamento in rete non disponibile: {}", e),
+    }
     let app = Router::new()
         .route("/", get(handle_index))
         .route("/novadesk-secure.js", get(handle_secure_js))
