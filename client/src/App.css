@@ -121,14 +121,10 @@ button {
   letter-spacing: -0.01em;
 }
 
-.brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: #fff;
-  display: grid;
-  place-items: center;
+.brand-logo {
+  width: 30px;
+  height: 30px;
+  display: block;
 }
 
 .status-pill {

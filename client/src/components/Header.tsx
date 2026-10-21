@@ -1,5 +1,5 @@
 import type { FC } from 'react';
-import { MonitorSmartphone, Settings as SettingsIcon } from 'lucide-react';
+import { Settings as SettingsIcon } from 'lucide-react';
 
 interface HeaderProps {
   hostActive: boolean;
@@ -10,9 +10,7 @@ interface HeaderProps {
 export const Header: FC<HeaderProps> = ({ hostActive, onOpenSettings }) => (
   <header className="topbar">
     <div className="brand">
-      <div className="brand-mark">
-        <MonitorSmartphone size={16} />
-      </div>
+      <img className="brand-logo" src="/logo.png" alt="" width={30} height={30} />
       <span>NovaDesk</span>
     </div>
 
