@@ -23,6 +23,8 @@ pub struct Settings {
     pub unattended_password_hash: Option<String>,
     /// Announce this computer on the local network (mDNS) so other NovaDesk apps list it.
     pub lan_visible: bool,
+    /// NovaDesk ID of this computer, generated on first start.
+    pub device_id: Option<String>,
 }
 
 impl Default for Settings {
@@ -32,6 +34,7 @@ impl Default for Settings {
             close_to_tray: true,
             unattended_password_hash: None,
             lan_visible: true,
+            device_id: None,
         }
     }
 }

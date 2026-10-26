@@ -18,9 +18,11 @@ use axum::{
     response::{Html, IntoResponse, Json, Response},
 };
 use futures_util::{StreamExt, SinkExt};
+use futures_util::stream::FuturesOrdered;
 use tokio::sync::{mpsc, watch, Notify};
 use xcap::Monitor;
 
+use crate::clipboard::{ClipboardSync, SystemClipboard, POLL_INTERVAL as CLIPBOARD_POLL_INTERVAL};
 use crate::input::InputController;
 use crate::secure::{self, CipherState, CredentialKind, HostExchange, UnattendedSecret};
 use crate::settings::Settings;
@@ -51,6 +53,7 @@ pub struct AppState {
     pub discovery: std::sync::OnceLock<crate::discovery::Discovery>,
     pub settings: RwLock<Settings>,
     pub input: InputController,
+    pub clipboard: SystemClipboard,
     /// Failed logins per address, to slow down password guessing.
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
@@ -132,14 +135,13 @@ fn is_local_request(addr: &SocketAddr, headers: &HeaderMap) -> bool {
 }
 
 pub fn get_local_ip() -> String {
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-        if socket.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = socket.local_addr() {
-                let ip = addr.ip().to_string();
-                if ip != "0.0.0.0" {
-                    return ip;
-                }
-            }
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
+        && socket.connect("8.8.8.8:80").is_ok()
+        && let Ok(addr) = socket.local_addr()
+    {
+        let ip = addr.ip().to_string();
+        if ip != "0.0.0.0" {
+            return ip;
         }
     }
     "127.0.0.1".to_string()
@@ -165,9 +167,21 @@ pub fn generate_password() -> String {
 }
 
 pub fn create_initial_state() -> Arc<AppState> {
+    // The ID identifies this computer to the others (recents, LAN list): keep it
+    let mut settings = Settings::load();
+    if settings.device_id.is_none() {
+        settings.device_id = Some(generate_device_id());
+        if let Err(e) = settings.save() {
+            eprintln!("⚠️ [NovaDesk] Impossibile salvare l'ID del dispositivo ({}): cambierà al prossimo avvio", e);
+        }
+    }
+    state_with_settings(settings)
+}
+
+fn state_with_settings(settings: Settings) -> Arc<AppState> {
     let ip = get_local_ip();
-    let device_id = generate_device_id();
     let password = generate_password();
+    let device_id = settings.device_id.clone().unwrap_or_else(generate_device_id);
 
     Arc::new(AppState {
         config: RwLock::new(HostConfig {
@@ -179,9 +193,10 @@ pub fn create_initial_state() -> Arc<AppState> {
             allow_clipboard: true,
             allow_file_transfer: true,
         }),
-        settings: RwLock::new(Settings::load()),
+        settings: RwLock::new(settings),
         discovery: std::sync::OnceLock::new(),
         input: InputController::new(),
+        clipboard: SystemClipboard::default(),
         auth_failures: Mutex::new(HashMap::new()),
     })
 }
@@ -193,10 +208,20 @@ async fn handle_index() -> impl IntoResponse {
 }
 
 /// The session password is only shown to this machine: anyone else must type it.
-/// Encrypted-channel code for the browser client (built from client/src/secure).
-async fn handle_secure_js() -> impl IntoResponse {
-    const JS: &str = include_str!("../../../static/novadesk-secure.js");
+/// Browser client (built from client/src/WebApp.tsx with `npm run build:web`).
+async fn handle_web_js() -> impl IntoResponse {
+    const JS: &str = include_str!("../../../static/novadesk-web.js");
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], JS)
+}
+
+async fn handle_web_css() -> impl IntoResponse {
+    const CSS: &str = include_str!("../../../static/novadesk-web.css");
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CSS)
+}
+
+async fn handle_logo() -> impl IntoResponse {
+    const PNG: &[u8] = include_bytes!("../../public/logo.png");
+    ([(header::CONTENT_TYPE, "image/png")], PNG)
 }
 
 async fn handle_get_config(
@@ -293,8 +318,11 @@ impl FlowControl {
         self.notify.notify_one();
     }
 
-    async fn wait_slot(&self) {
-        while self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
+    /// Waits until a frame can be sent, counting `reserved` frames that are
+    /// still being encoded as already in flight.
+    async fn wait_slot(&self, reserved: usize) {
+        let reserved = reserved.min(MAX_IN_FLIGHT - 1);
+        while self.in_flight.load(Ordering::Acquire) + reserved >= MAX_IN_FLIGHT {
             if tokio::time::timeout(ACK_TIMEOUT, self.notify.notified()).await.is_err() {
                 self.in_flight.store(0, Ordering::Release);
             }
@@ -413,6 +441,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     });
 
     let mut streamer_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut clipboard: Option<Arc<ClipboardSync>> = None;
 
     // Password-authenticated key exchange (see secure.rs): the password never travels
     let sid = secure::new_session_id();
@@ -471,7 +500,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
             if kind == secure::KIND_JSON
                 && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload)
             {
-                handle_viewer_command(&state, &val, &flow, &settings, geometry);
+                handle_viewer_command(&state, &val, &flow, &settings, geometry, clipboard.as_deref());
             }
             continue;
         }
@@ -564,6 +593,15 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                 });
                 let _ = out_tx.send(Outgoing::Json(res.to_string())).await;
 
+                let clip = {
+                    let state = state.clone();
+                    tokio::task::spawn_blocking(move || Arc::new(ClipboardSync::new(&state.clipboard))).await.ok()
+                };
+                if let Some(clip) = &clip {
+                    tokio::spawn(sync_host_clipboard(state.clone(), clip.clone(), out_tx.clone(), stop_rx.clone()));
+                }
+                clipboard = clip;
+
                 streamer_handle = Some(tokio::spawn(run_streamer(
                     state.clone(),
                     out_tx.clone(),
@@ -580,10 +618,10 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     // Let the streamer release the screen cast session cleanly before giving up on it
     authenticated.store(false, Ordering::Relaxed);
     let _ = stop_tx.send(true);
-    if let Some(mut h) = streamer_handle {
-        if tokio::time::timeout(Duration::from_secs(3), &mut h).await.is_err() {
-            h.abort();
-        }
+    if let Some(mut h) = streamer_handle
+        && tokio::time::timeout(Duration::from_secs(3), &mut h).await.is_err()
+    {
+        h.abort();
     }
     // Flush pending messages (e.g. a failed auth_result) before closing
     drop(out_tx);
@@ -599,10 +637,18 @@ fn handle_viewer_command(
     flow: &FlowControl,
     settings: &StreamSettings,
     geometry: ScreenGeometry,
+    clipboard: Option<&ClipboardSync>,
 ) {
     let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match msg_type {
         "ack" | "frame_ack" => flow.ack(),
+        "clipboard" => {
+            if let (Some(clip), Some(text)) = (clipboard, val.get("text").and_then(|v| v.as_str()))
+                && state.config.read().unwrap().allow_clipboard
+            {
+                clip.remote_change(&state.clipboard, text);
+            }
+        }
         "set_quality" => {
             let quality = val.get("quality").and_then(|v| v.as_u64()).map(|q| q.min(100) as u8);
             let scale = val.get("scale").and_then(|v| v.as_f64()).map(|s| s as f32);
@@ -648,6 +694,53 @@ fn handle_viewer_command(
     }
 }
 
+/// Sends the text copied on the host to the viewer, until the session stops.
+async fn sync_host_clipboard(
+    state: Arc<AppState>,
+    clip: Arc<ClipboardSync>,
+    out_tx: mpsc::Sender<Outgoing>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(CLIPBOARD_POLL_INTERVAL) => {}
+            _ = stopped(&mut stop_rx) => break,
+        }
+        if !state.config.read().unwrap().allow_clipboard {
+            continue;
+        }
+        let (state, clip) = (state.clone(), clip.clone());
+        let Ok(Some(text)) = tokio::task::spawn_blocking(move || clip.local_change(&state.clipboard)).await else {
+            continue;
+        };
+        let msg = serde_json::json!({ "type": "clipboard", "text": text });
+        if out_tx.send(Outgoing::Json(msg.to_string())).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Raises the Windows timer resolution to 1 ms while streaming. By default
+/// timers tick every 15.6 ms, so the short pacing sleeps between frames last
+/// 15.6 or 31 ms and cap the stream at ~30-40 fps.
+#[cfg(windows)]
+struct FineTimerResolution;
+
+#[cfg(windows)]
+impl FineTimerResolution {
+    fn new() -> Self {
+        unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FineTimerResolution {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
 /// Resolves when the session asks the streamer to stop.
 async fn stopped(stop_rx: &mut watch::Receiver<bool>) {
     let _ = stop_rx.wait_for(|stop| *stop).await;
@@ -688,53 +781,79 @@ async fn run_streamer(
         let _ = cmd.args(["set", "org.gnome.desktop.sound", "event-sounds", "false"]).output();
     }
 
-    let mut last_hash: u64 = 0;
+    #[cfg(windows)]
+    let _timer = FineTimerResolution::new();
+
+    let mut source = Some(FrameSource::default());
     let mut seen_version = settings.version();
     let mut last_capture = Instant::now() - MIN_CAPTURE_INTERVAL;
+    // Frames being encoded, in capture order. JPEG encoding is the slowest step
+    // (20-35 ms per 1080p frame on one core), so several frames encode in parallel.
+    let mut encoding = FuturesOrdered::new();
+    let max_encoders = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 3));
 
     loop {
+        let pending = encoding.len();
         tokio::select! {
-            _ = flow.wait_slot() => {}
+            biased;
             _ = stopped(&mut stop_rx) => break,
-        }
-
-        let wait = MIN_CAPTURE_INTERVAL.saturating_sub(last_capture.elapsed());
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-        last_capture = Instant::now();
-
-        let version = settings.version();
-        if version != seen_version {
-            // New quality: force a frame even if the screen did not change
-            seen_version = version;
-            last_hash = 0;
-        }
-        let (q, s) = settings.get();
-        let input_state = state.clone();
-
-        let frame_result = tokio::task::spawn_blocking(move || {
-            let cursor = input_state.input.cursor_position();
-            capture_and_encode(geometry, cursor, q, s, last_hash)
-        }).await;
-
-        match frame_result {
-            Ok(Ok(Some((bytes, hash)))) => {
-                last_hash = hash;
-                if out_tx.send(Outgoing::Frame(bytes)).await.is_err() {
+            Some(encoded) = encoding.next() => match encoded {
+                Ok(Ok(bytes)) => {
+                    // Counted before sending: the ack may come back before send() returns
+                    flow.sent();
+                    if out_tx.send(Outgoing::Frame(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Err(e)) => eprintln!("⚠️ [NovaDesk Stream] Errore codifica frame: {}", e),
+                Err(e) => {
+                    eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
                     break;
                 }
-                flow.sent();
-            }
-            // Screen unchanged since the last frame: nothing to send
-            Ok(Ok(None)) => {}
-            Ok(Err(e)) => {
-                eprintln!("⚠️ [NovaDesk Stream] Errore cattura/codifica frame: {}", e);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Err(e) => {
-                eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
-                break;
+            },
+            // Frames still encoding count against the viewer's in-flight budget
+            _ = flow.wait_slot(pending.saturating_sub(1)), if pending < max_encoders => {
+                let wait = MIN_CAPTURE_INTERVAL.saturating_sub(last_capture.elapsed());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                last_capture = Instant::now();
+
+                let mut src = source.take().unwrap_or_default();
+                let version = settings.version();
+                if version != seen_version {
+                    // New quality: force a frame even if the screen did not change
+                    seen_version = version;
+                    src.last_hash = 0;
+                }
+                let (q, s) = settings.get();
+                let input_state = state.clone();
+
+                // The capture state (DXGI duplication on Windows) travels with the task
+                let captured = tokio::task::spawn_blocking(move || {
+                    let cursor = input_state.input.cursor_position();
+                    let result = src.capture(geometry, cursor);
+                    (src, result)
+                }).await.map(|(src, result)| {
+                    source = Some(src);
+                    result
+                });
+
+                match captured {
+                    Ok(Ok(Some(frame))) => {
+                        encoding.push_back(tokio::task::spawn_blocking(move || frame.encode(q, s)));
+                    }
+                    // Screen unchanged since the last frame: nothing to send
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        eprintln!("⚠️ [NovaDesk Stream] Errore cattura frame: {}", e);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(e) => {
+                        eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -774,7 +893,7 @@ async fn run_wayland_stream(
     let mut seen_version = settings.version();
     loop {
         tokio::select! {
-            _ = flow.wait_slot() => {}
+            _ = flow.wait_slot(0) => {}
             _ = stopped(stop_rx) => break,
         }
 
@@ -794,10 +913,11 @@ async fn run_wayland_stream(
 
         match frame {
             Ok(frame) => {
+                // Counted before sending: the ack may come back before send() returns
+                flow.sent();
                 if out_tx.send(Outgoing::Frame(frame)).await.is_err() {
                     break;
                 }
-                flow.sent();
             }
             Err(e) => {
                 eprintln!("⚠️ [NovaDesk Wayland Stream] Frame error: {}", e);
@@ -834,9 +954,10 @@ const CURSOR_SPRITE: [&str; 19] = [
     "      BBB   ",
 ];
 
-/// Draws the pointer on a captured frame (screen grabs never include it).
-fn draw_cursor(img: &mut image::RgbaImage, x: i32, y: i32, factor: u32) {
-    let (w, h) = (img.width() as i32, img.height() as i32);
+/// Draws the pointer on a 4-byte-per-pixel frame (screen grabs never include it).
+/// The sprite is black and white, so RGBA and BGRA buffers look the same.
+fn draw_cursor(buf: &mut [u8], width: u32, height: u32, x: i32, y: i32, factor: u32) {
+    let (w, h) = (width as i32, height as i32);
     let f = factor.max(1) as i32;
     for (row, line) in CURSOR_SPRITE.iter().enumerate() {
         for (col, ch) in line.bytes().enumerate() {
@@ -850,7 +971,8 @@ fn draw_cursor(img: &mut image::RgbaImage, x: i32, y: i32, factor: u32) {
                     let px = x + col as i32 * f + dx;
                     let py = y + row as i32 * f + dy;
                     if px >= 0 && py >= 0 && px < w && py < h {
-                        img.put_pixel(px as u32, py as u32, image::Rgba(color));
+                        let i = (py as usize * width as usize + px as usize) * 4;
+                        buf[i..i + 4].copy_from_slice(&color);
                     }
                 }
             }
@@ -861,65 +983,211 @@ fn draw_cursor(img: &mut image::RgbaImage, x: i32, y: i32, factor: u32) {
 /// Fast non-cryptographic hash used to skip unchanged frames.
 fn frame_hash(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let v = u64::from_le_bytes(c.try_into().unwrap());
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for c in chunks {
+        let v = u64::from_le_bytes(*c);
         h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
     }
-    for &b in chunks.remainder() {
+    for &b in remainder {
         h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h | 1
 }
 
-fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+#[derive(Clone, Copy)]
+enum PixelOrder {
+    Rgba,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Bgra,
+}
+
+fn encode_jpeg(data: &[u8], width: u32, height: u32, quality: u8, order: PixelOrder) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let w = u16::try_from(width).map_err(|_| "Frame troppo largo per JPEG")?;
     let h = u16::try_from(height).map_err(|_| "Frame troppo alto per JPEG")?;
+    let color = match order {
+        PixelOrder::Rgba => jpeg_encoder::ColorType::Rgba,
+        PixelOrder::Bgra => jpeg_encoder::ColorType::Bgra,
+    };
     let mut buf = Vec::with_capacity((width * height / 4) as usize);
     let encoder = jpeg_encoder::Encoder::new(&mut buf, quality.clamp(10, 100));
-    encoder.encode(rgba, w, h, jpeg_encoder::ColorType::Rgba)?;
+    encoder.encode(data, w, h, color)?;
     Ok(buf)
 }
 
-/// Captures the monitor, draws the cursor, and encodes a JPEG.
-/// Returns `None` if the frame is identical to the one with `last_hash`.
-fn capture_and_encode(
-    geometry: ScreenGeometry,
-    cursor: Option<(i32, i32)>,
+/// Pointer position in captured pixels and the sprite magnification
+/// (handles DPI-scaled captures, where pixels outnumber desktop units).
+fn cursor_in_frame(cursor: Option<(i32, i32)>, geometry: ScreenGeometry, width: u32, height: u32) -> Option<(i32, i32, f32)> {
+    let (cx, cy) = cursor?;
+    let sx = width as f32 / geometry.width.max(1) as f32;
+    let sy = height as f32 / geometry.height.max(1) as f32;
+    let px = ((cx - geometry.x) as f32 * sx) as i32;
+    let py = ((cy - geometry.y) as f32 * sy) as i32;
+    Some((px, py, sx.max(1.0)))
+}
+
+/// Downscales a captured frame, draws the cursor and encodes a JPEG.
+fn compose_and_encode(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    order: PixelOrder,
+    cursor: Option<(i32, i32, f32)>,
     quality: u8,
     scale: f32,
-    last_hash: u64,
-) -> Result<Option<(Vec<u8>, u64)>, Box<dyn std::error::Error + Send + Sync>> {
-    let monitor = pick_monitor().ok_or("No monitor available")?;
-    let mut img = monitor.capture_image()?;
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    use fast_image_resize::{images::{Image, ImageRef}, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
     let scale = if scale > 0.05 && scale < 0.98 { scale } else { 1.0 };
-    if let Some((cx, cy)) = cursor {
-        // Map desktop coordinates to captured pixels (handles DPI-scaled captures)
-        let sx = img.width() as f32 / geometry.width.max(1) as f32;
-        let sy = img.height() as f32 / geometry.height.max(1) as f32;
-        let px = ((cx - geometry.x) as f32 * sx) as i32;
-        let py = ((cy - geometry.y) as f32 * sy) as i32;
-        // Enlarge the sprite so it keeps its size after downscaling
-        let factor = ((sx.max(1.0) / scale).round() as u32).max(1);
-        draw_cursor(&mut img, px, py, factor);
+    let (out_w, out_h, mut out) = if scale < 1.0 {
+        // SIMD and multithreaded: image::imageops::resize took tens of ms per frame
+        let target_w = ((width as f32 * scale).round() as u32).max(1);
+        let target_h = ((height as f32 * scale).round() as u32).max(1);
+        let src = ImageRef::new(width, height, data, PixelType::U8x4)?;
+        let mut dst = Image::new(target_w, target_h, PixelType::U8x4);
+        let options = ResizeOptions::new()
+            .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+            .use_alpha(false);
+        Resizer::new().resize(&src, &mut dst, &options)?;
+        (target_w, target_h, dst.into_vec())
+    } else {
+        (width, height, data.to_vec())
+    };
+
+    // Drawn after scaling so the pointer stays sharp and keeps its on-screen size
+    if let Some((px, py, dpi)) = cursor {
+        let x = (px as f32 * scale) as i32;
+        let y = (py as f32 * scale) as i32;
+        draw_cursor(&mut out, out_w, out_h, x, y, (dpi.round() as u32).max(1));
     }
 
-    let hash = frame_hash(img.as_raw());
+    encode_jpeg(&out, out_w, out_h, quality, order)
+}
+
+/// A captured screen image waiting to be encoded.
+struct RawFrame {
+    data: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+    order: PixelOrder,
+    cursor: Option<(i32, i32, f32)>,
+}
+
+impl RawFrame {
+    fn encode(&self, quality: u8, scale: f32) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        compose_and_encode(&self.data, self.width, self.height, self.order, self.cursor, quality, scale)
+    }
+}
+
+/// Captures the monitor with xcap (GDI on Windows).
+/// Returns `None` if neither the image nor the pointer changed since `last_hash`.
+fn capture_xcap(
+    geometry: ScreenGeometry,
+    cursor: Option<(i32, i32)>,
+    last_hash: u64,
+) -> Result<Option<(RawFrame, u64)>, Box<dyn std::error::Error + Send + Sync>> {
+    let monitor = pick_monitor().ok_or("No monitor available")?;
+    let img = monitor.capture_image()?;
+    let cursor = cursor_in_frame(cursor, geometry, img.width(), img.height());
+
+    let pointer = cursor.map_or(u64::MAX, |(x, y, _)| ((x as u32 as u64) << 32) | y as u32 as u64);
+    let hash = (frame_hash(img.as_raw()) ^ pointer).wrapping_mul(0x0000_0100_0000_01b3) | 1;
     if hash == last_hash {
         return Ok(None);
     }
 
-    let img = if scale < 1.0 {
-        let target_w = ((img.width() as f32 * scale).round() as u32).max(1);
-        let target_h = ((img.height() as f32 * scale).round() as u32).max(1);
-        image::imageops::resize(&img, target_w, target_h, image::imageops::FilterType::Triangle)
-    } else {
-        img
-    };
+    let (width, height) = img.dimensions();
+    let frame = RawFrame { data: Arc::new(img.into_raw()), width, height, order: PixelOrder::Rgba, cursor };
+    Ok(Some((frame, hash)))
+}
 
-    let bytes = encode_jpeg(img.as_raw(), img.width(), img.height(), quality)?;
-    Ok(Some((bytes, hash)))
+/// Capture state carried across the frames of the fallback streaming loop.
+#[derive(Default)]
+struct FrameSource {
+    /// Identifies the last frame captured; 0 forces the next one out.
+    last_hash: u64,
+    #[cfg(windows)]
+    dxgi: Option<crate::dxgi::DxgiCapture>,
+    #[cfg(windows)]
+    dxgi_retry_at: Option<Instant>,
+    #[cfg(windows)]
+    dxgi_error_logged: bool,
+    #[cfg(windows)]
+    last_pointer: Option<(i32, i32)>,
+}
+
+impl FrameSource {
+    /// Next frame to encode, or `None` if the screen did not change.
+    fn capture(
+        &mut self,
+        geometry: ScreenGeometry,
+        cursor: Option<(i32, i32)>,
+    ) -> Result<Option<RawFrame>, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(windows)]
+        if let Some(frame) = self.capture_dxgi(geometry, cursor) {
+            return Ok(frame);
+        }
+
+        Ok(capture_xcap(geometry, cursor, self.last_hash)?.map(|(frame, hash)| {
+            self.last_hash = hash;
+            frame
+        }))
+    }
+
+    /// Frame from Desktop Duplication; `None` means "use GDI this time"
+    /// (duplication unavailable, being recreated, or no image yet).
+    #[cfg(windows)]
+    fn capture_dxgi(&mut self, geometry: ScreenGeometry, cursor: Option<(i32, i32)>) -> Option<Option<RawFrame>> {
+        if self.dxgi.is_none() {
+            if self.dxgi_retry_at.is_some_and(|at| Instant::now() < at) {
+                return None;
+            }
+            match crate::dxgi::DxgiCapture::new(geometry.x, geometry.y) {
+                Ok(capture) => {
+                    println!("✨ [NovaDesk Stream] Cattura DXGI Desktop Duplication attiva");
+                    self.dxgi = Some(capture);
+                    self.dxgi_error_logged = false;
+                }
+                Err(e) => {
+                    self.dxgi_failed(e);
+                    return None;
+                }
+            }
+        }
+
+        let capture = self.dxgi.as_mut()?;
+        let changed = match capture.poll(0) {
+            Ok(changed) => changed,
+            Err(e) => {
+                // Mode change, UAC prompt, fullscreen app...: recreate it shortly
+                self.dxgi = None;
+                self.dxgi_failed(e);
+                return None;
+            }
+        };
+        let (data, width, height) = capture.frame();
+        if data.is_empty() {
+            return None;
+        }
+
+        let cursor = cursor_in_frame(cursor, geometry, width, height);
+        let pointer = cursor.map(|(x, y, _)| (x, y));
+        if !changed && self.last_hash != 0 && pointer == self.last_pointer {
+            return Some(None);
+        }
+        // Any non-zero value: the GDI path never matches it, so switching back sends a frame
+        self.last_hash = 1;
+        self.last_pointer = pointer;
+        Some(Some(RawFrame { data, width, height, order: PixelOrder::Bgra, cursor }))
+    }
+
+    #[cfg(windows)]
+    fn dxgi_failed(&mut self, e: Box<dyn std::error::Error + Send + Sync>) {
+        if !self.dxgi_error_logged {
+            eprintln!("ℹ️ [NovaDesk Stream] DXGI Desktop Duplication non disponibile ({}), uso GDI", e);
+            self.dxgi_error_logged = true;
+        }
+        self.dxgi_retry_at = Some(Instant::now() + Duration::from_secs(1));
+    }
 }
 
 pub async fn start_server(state: Arc<AppState>) {
@@ -936,7 +1204,9 @@ pub async fn start_server(state: Arc<AppState>) {
     }
     let app = Router::new()
         .route("/", get(handle_index))
-        .route("/novadesk-secure.js", get(handle_secure_js))
+        .route("/novadesk-web.js", get(handle_web_js))
+        .route("/novadesk-web.css", get(handle_web_css))
+        .route("/logo.png", get(handle_logo))
         .route("/api/config", get(handle_get_config))
         .route("/api/regenerate_password", post(handle_regen_password))
         .route("/api/update_permissions", post(handle_update_permissions))
@@ -965,12 +1235,15 @@ pub async fn start_server(state: Arc<AppState>) {
 mod tests {
     use super::*;
 
+    /// Captures the real screen (needs a desktop session): run by hand with `--ignored`.
     #[test]
+    #[ignore]
     fn test_screen_capture() {
         let monitors = Monitor::all().expect("Monitor::all() failed");
         if !monitors.is_empty() {
-            let encoded = capture_and_encode(monitor_geometry(), Some((100, 100)), 70, 0.75, 0);
-            assert!(encoded.is_ok(), "Encoding failed");
+            let frame = FrameSource::default().capture(monitor_geometry(), Some((100, 100)));
+            let frame = frame.expect("Capture failed").expect("First frame is never skipped");
+            assert!(frame.encode(70, 0.75).is_ok(), "Encoding failed");
         }
     }
 
@@ -1000,7 +1273,7 @@ mod tests {
 
     #[test]
     fn login_attempts_are_limited_per_address() {
-        let state = create_initial_state();
+        let state = state_with_settings(Settings::default());
         let a: IpAddr = "192.168.1.20".parse().unwrap();
         let b: IpAddr = "192.168.1.21".parse().unwrap();
         // Attempts are counted when they start, so parallel ones are limited too

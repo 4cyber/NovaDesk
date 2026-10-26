@@ -5,8 +5,7 @@
  *
  * Pure JavaScript (noble libraries) on purpose: the browser client is served
  * over plain http://, where WebCrypto (`crypto.subtle`) is not available.
- * Used by the desktop app and, bundled as `static/novadesk-secure.js`, by the
- * browser client.
+ * Used by the app and by the browser client (`static/novadesk-web.js`).
  */
 import { ristretto255, ristretto255_hasher } from '@noble/curves/ed25519.js';
 import { bytesToNumberLE } from '@noble/curves/utils.js';
@@ -24,6 +23,16 @@ const KIND_FRAME = 1;
 type Point = InstanceType<typeof ristretto255.Point>;
 type Kind = 'session' | 'unattended';
 
+/**
+ * A host's fixed (unattended) password, remembered to reconnect without typing
+ * it. Stored derived: the Argon2id output for the host's salt, never the
+ * password itself. It still opens that host, so it must stay on this device.
+ */
+export interface SavedCredential {
+  salt: string;
+  key: string;
+}
+
 export interface ChannelHandlers {
   /** Sends a raw WebSocket message. */
   send(data: string | Uint8Array): void;
@@ -33,6 +42,9 @@ export interface ChannelHandlers {
   onFrame(jpeg: Uint8Array): void;
   /** Wrong password, locked out, outdated host, tampering... The socket should be closed. */
   onFailure(message: string): void;
+  /** Authenticated with the fixed password (to remember), or `null`: the
+   *  remembered one no longer matches the host and should be forgotten. */
+  onCredential?(credential: SavedCredential | null): void;
 }
 
 const enc = (s: string) => utf8ToBytes(s);
@@ -142,8 +154,10 @@ export class SecureChannel {
   private exchanges: Partial<Record<Kind, Exchange>> = {};
   private tx: CipherState | null = null;
   private rx: CipherState | null = null;
+  private credential: SavedCredential | null = null;
 
-  constructor(private password: string, private handlers: ChannelHandlers) {}
+  /** `saved` is used only when no password is typed. */
+  constructor(private password: string, private handlers: ChannelHandlers, private saved?: SavedCredential) {}
 
   get ready(): boolean {
     return this.state === 'ready';
@@ -212,11 +226,19 @@ export class SecureChannel {
       this.sid = fromB64(hello.sid);
       this.exchanges.session = new Exchange(sessionPrs(this.password), this.sid, 'session');
       const u = hello.unattended;
+      const useSaved = !this.password && !!this.saved;
+      if (useSaved && this.saved!.salt !== u?.salt) {
+        // The fixed password was changed or removed on the host
+        this.handlers.onCredential?.(null);
+      }
       if (u) {
         // Same Argon2id computation that produced the hash stored on the host
-        const prs = await argon2idAsync(enc(this.password), fromB64(u.salt), {
-          t: u.t, m: u.m, p: u.p, dkLen: u.len, asyncTick: 10,
-        });
+        const prs = useSaved && this.saved!.salt === u.salt
+          ? fromB64(this.saved!.key)
+          : await argon2idAsync(enc(this.password), fromB64(u.salt), {
+            t: u.t, m: u.m, p: u.p, dkLen: u.len, asyncTick: 10,
+          });
+        this.credential = { salt: u.salt, key: toB64(prs) };
         this.exchanges.unattended = new Exchange(prs, this.sid, 'unattended');
       }
     } catch {
@@ -259,13 +281,14 @@ export class SecureChannel {
       return;
     }
     // The host proves it knows the password too: this rules out an impostor in between
-    const keys = Object.values(this.exchanges)
-      .map(ex => ex?.keys)
-      .find(k => k && sameBytes(k.serverTag, tag));
+    const kind = (['session', 'unattended'] as Kind[])
+      .find(k => { const keys = this.exchanges[k]?.keys; return keys && sameBytes(keys.serverTag, tag); });
+    const keys = kind && this.exchanges[kind]!.keys;
     if (!keys) {
       this.fail('Il PC remoto non ha dimostrato di conoscere la password: connessione interrotta');
       return;
     }
+    if (kind === 'unattended' && this.credential) this.handlers.onCredential?.(this.credential);
     this.tx = new CipherState(keys.c2s);
     this.rx = new CipherState(keys.s2c);
     this.exchanges = {};

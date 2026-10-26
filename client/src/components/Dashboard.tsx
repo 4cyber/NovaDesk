@@ -6,6 +6,8 @@ import {
   Download, LoaderCircle, Wifi
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
+import type { SavedCredential } from '../secure/channel';
+import { loadDevices, storeDevices } from '../devices';
 import { Header } from './Header';
 import { Settings } from './Settings';
 
@@ -35,27 +37,8 @@ interface UpdateInfo {
 }
 
 interface DashboardProps {
-  onConnect: (host: string, port: number, password?: string) => void;
+  onConnect: (host: string, port: number, password: string, credential?: SavedCredential) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
-}
-
-const DEVICES_KEY = 'novadesk_devices';
-
-function loadDevices(): SavedDevice[] {
-  try {
-    const saved = localStorage.getItem(DEVICES_KEY);
-    return saved ? JSON.parse(saved) : [];
-  } catch {
-    return [];
-  }
-}
-
-function storeDevices(devices: SavedDevice[]) {
-  try {
-    localStorage.setItem(DEVICES_KEY, JSON.stringify(devices.slice(0, 12)));
-  } catch {
-    // Storage unavailable: the list only lives for this session
-  }
 }
 
 function formatId(id: string): string {
@@ -225,10 +208,18 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     onToast('Dispositivo rimosso', 'info');
   };
 
+  /** Uses the typed password, or the fixed one remembered for this device. */
   const connectTo = (host: string, port: number) => {
     const lan = lanDevices.find(d => d.host === host && d.port === port);
+    const credential = recentDevices.find(d => d.id === `${host}:${port}`)?.credential;
+    if (!targetPassword && !credential) {
+      setTargetHost(port === 7860 ? host : `${host}:${port}`);
+      passwordRef.current?.focus();
+      onToast(`Inserisci la password di ${lan?.name ?? host}`, 'info');
+      return;
+    }
     saveDevice(host, port, lan?.name);
-    onConnect(host, port, targetPassword);
+    onConnect(host, port, targetPassword, credential);
   };
 
   const handleSubmitConnect = (e: FormEvent) => {
@@ -258,18 +249,6 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   };
 
   const addressOf = (d: { host: string; port: number }) => (d.port === 7860 ? d.host : `${d.host}:${d.port}`);
-
-  /** A LAN host has no saved password: connect if one is typed, otherwise ask for it. */
-  const connectLan = (device: LanDevice) => {
-    setTargetHost(addressOf(device));
-    if (targetPassword) {
-      saveDevice(device.host, device.port, device.name);
-      onConnect(device.host, device.port, targetPassword);
-    } else {
-      passwordRef.current?.focus();
-      onToast(`Inserisci la password di ${device.name}`, 'info');
-    }
-  };
 
   const selectDevice = (device: SavedDevice) => {
     setTargetHost(device.port === 7860 ? device.host : `${device.host}:${device.port}`);
@@ -437,7 +416,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                             className="btn btn-secondary btn-sm"
                             onClick={(e) => {
                               e.stopPropagation();
-                              connectLan(device);
+                              connectTo(device.host, device.port);
                             }}
                           >
                             Connetti
@@ -494,6 +473,11 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                         <span className="device-meta">
                           <Clock size={13} />
                           {timeAgo(device.lastConnected)}
+                          {device.credential && (
+                            <span className="device-saved" title="Password fissa salvata: ti colleghi senza scriverla">
+                              <LockKeyhole size={13} />
+                            </span>
+                          )}
                         </span>
                         <button
                           className="btn btn-secondary btn-sm"

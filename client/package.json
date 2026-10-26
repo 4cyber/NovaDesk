@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && vite build -c vite.secure.config.ts",
+    "build": "tsc && vite build && vite build -c vite.web.config.ts",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:secure": "vite build -c vite.secure.config.ts"
+    "build:web": "vite build -c vite.web.config.ts"
   },
   "dependencies": {
     "@noble/ciphers": "^2.4.0",

@@ -1,17 +1,23 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import type { FC, FormEvent, MouseEvent, WheelEvent, TouchEvent } from 'react';
+import type { FC, FormEvent, MouseEvent, WheelEvent, TouchEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Maximize2, Minimize2, X, MousePointer2, Hand, ShieldAlert, Command,
   Pin, PinOff, LoaderCircle, Keyboard
 } from 'lucide-react';
 import { TouchMode } from '../types';
 import { createDecoders } from '../frameDecoder';
+import { kbDiff, KB_SENTINEL } from '../softKeyboard';
+import { invoke } from '@tauri-apps/api/core';
 import { SecureChannel } from '../secure/channel';
+import type { SavedCredential } from '../secure/channel';
 
 interface RemoteViewerProps {
   host: string;
   port: number;
   password?: string;
+  /** Remembered fixed password, used when `password` is empty. */
+  credential?: SavedCredential;
+  onCredential?: (credential: SavedCredential | null) => void;
   onDisconnect: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
 }
@@ -25,12 +31,22 @@ const QUALITY: Record<Quality, { label: string; scale: number; quality: number }
   fast: { label: 'Veloce', scale: 0.5, quality: 45 },
 };
 
+/** Desktop app: has the clipboard commands of the Rust side. */
+const DESKTOP_APP = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+  && !/Android|iPhone|iPad/i.test(navigator.userAgent);
+const CLIPBOARD_POLL_MS = 500;
+
 const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+
+/** Keys of the on-screen keyboard sent as key presses (text and Backspace go through the field). */
+const SOFT_KEYS = ['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete', 'Home', 'End'];
 
 export const RemoteViewer: FC<RemoteViewerProps> = ({
   host,
   port,
   password = '',
+  credential,
+  onCredential,
   onDisconnect,
   onToast
 }) => {
@@ -41,6 +57,11 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   // Hidden field that opens the on-screen keyboard on touch devices
   const softKeyboardRef = useRef<HTMLInputElement | null>(null);
+  const kbPrevRef = useRef(KB_SENTINEL);
+  const composingRef = useRef(false);
+  // The keyboard should stay up: taps on the remote screen must not dismiss it
+  const wantKeyboardRef = useRef(false);
+  const [keyboardOn, setKeyboardOn] = useState(false);
 
   const [phase, setPhase] = useState<Phase>('connecting');
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -56,8 +77,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   // effect does not restart when they change identity.
   const onToastRef = useRef(onToast);
   const onDisconnectRef = useRef(onDisconnect);
+  const onCredentialRef = useRef(onCredential);
   onToastRef.current = onToast;
   onDisconnectRef.current = onDisconnect;
+  onCredentialRef.current = onCredential;
 
   const frameCountRef = useRef(0);
   const lastFpsUpdateRef = useRef(performance.now());
@@ -221,21 +244,51 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     let pendingFrame: ArrayBuffer | null = null;
     let nextSeq = 0;
     let drawnSeq = -1;
+
+    // Shared clipboard: text copied here goes to the host and vice versa.
+    // The local clipboard is polled; `clipLast` keeps received text from echoing back.
+    let clipLast: string | null = null;
+    let clipTimer: ReturnType<typeof setInterval> | null = null;
+    const stopClipboard = () => {
+      if (clipTimer) clearInterval(clipTimer);
+      clipTimer = null;
+    };
+    const pollClipboard = () => {
+      invoke<string | null>('clipboard_get').then(text => {
+        if (text && text !== clipLast && channel.ready) {
+          clipLast = text;
+          channel.sendJson({ type: 'clipboard', text });
+        }
+      }, stopClipboard);
+    };
+
     const channel = new SecureChannel(password, {
       send: data => {
         if (ws.readyState === WebSocket.OPEN) ws.send(data as string | Uint8Array<ArrayBuffer>);
       },
-      onReady: () => setPhase(p => (p === 'live' ? p : 'waiting')),
-      onJson: () => {
-        // auth_result / screen_info: the canvas follows the size of the frames
+      onReady: () => {
+        setPhase(p => (p === 'live' ? p : 'waiting'));
+        if (DESKTOP_APP) {
+          // What was copied before connecting can be pasted on the host right away
+          pollClipboard();
+          clipTimer = setInterval(pollClipboard, CLIPBOARD_POLL_MS);
+        }
       },
+      onJson: msg => {
+        // auth_result / screen_info: the canvas follows the size of the frames
+        if (msg?.type === 'clipboard' && typeof msg.text === 'string' && DESKTOP_APP) {
+          clipLast = msg.text;
+          invoke('clipboard_set', { text: msg.text }).catch(() => {});
+        }
+      },
+      onCredential: c => onCredentialRef.current?.(c),
       onFrame: jpeg => onFrame(jpeg.slice().buffer),
       onFailure: message => {
         authFailed = true;
         onToastRef.current(message, 'warning');
         ws.close();
       },
-    });
+    }, credential);
     channelRef.current = channel;
     const ack = () => {
       if (ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'ack' });
@@ -312,6 +365,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     };
 
     ws.onclose = () => {
+      stopClipboard();
       if (closedByUs) return;
       if (!firstFrame && !authFailed) {
         onToastRef.current('Sessione remota terminata', 'info');
@@ -321,11 +375,13 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
     return () => {
       closedByUs = true;
+      stopClipboard();
       decoders.forEach(d => d.dispose());
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close();
       }
     };
+    // `credential` is read once per connection, like the password
   }, [host, port, password]);
 
   useEffect(() => {
@@ -453,6 +509,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         e.changedTouches[0].clientY - ts.startY
       );
 
+      if (wantKeyboardRef.current) softKeyboardRef.current?.focus();
+
       if (duration < 350 && dist < 10) {
         // Tap -> left click
         if (touchMode === 'direct') {
@@ -470,27 +528,86 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     sendWs({ type: 'key_up', code: key, key });
   };
 
-  const handleSoftKeyboard = (e: FormEvent<HTMLInputElement>) => {
-    const ev = e.nativeEvent as InputEvent;
-    e.preventDefault();
-    switch (ev.inputType) {
-      case 'insertText':
-      case 'insertCompositionText':
-      case 'insertReplacementText':
-        if (ev.data) sendWs({ type: 'text_input', text: ev.data });
-        break;
-      case 'insertLineBreak':
-      case 'insertParagraph':
-        tapKey('Enter');
-        break;
-      case 'deleteContentBackward':
-        tapKey('Backspace');
-        break;
-      case 'deleteContentForward':
-        tapKey('Delete');
-        break;
+  const resetSoftKeyboard = () => {
+    const el = softKeyboardRef.current;
+    if (!el) return;
+    el.value = KB_SENTINEL;
+    el.setSelectionRange(KB_SENTINEL.length, KB_SENTINEL.length);
+    kbPrevRef.current = KB_SENTINEL;
+  };
+
+  const handleSoftInput = (e: FormEvent<HTMLInputElement>) => {
+    const { deleted, text } = kbDiff(kbPrevRef.current, e.currentTarget.value);
+    kbPrevRef.current = e.currentTarget.value;
+    for (let i = 0; i < deleted; i++) tapKey('Backspace');
+    if (text) sendWs({ type: 'text_input', text });
+    // Rewriting the field in the middle of a word would confuse the keyboard
+    if (!composingRef.current) resetSoftKeyboard();
+  };
+
+  const handleSoftKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    // Composing keyboards report "Unidentified"; Enter, arrows and hardware keys are real
+    if (SOFT_KEYS.includes(e.key)) {
+      e.preventDefault();
+      tapKey(e.key);
     }
   };
+
+  const setWantKeyboard = (on: boolean) => {
+    wantKeyboardRef.current = on;
+    setKeyboardOn(on);
+  };
+
+  const toggleKeyboard = () => {
+    const el = softKeyboardRef.current;
+    if (!el) return;
+    if (wantKeyboardRef.current) {
+      setWantKeyboard(false);
+      el.blur();
+    } else {
+      setWantKeyboard(true);
+      resetSoftKeyboard();
+      // An already focused field (keyboard closed with Back) would not bring it up again
+      el.blur();
+      el.focus();
+    }
+  };
+
+  // Keyboard closed by the system (Back button): the visible area grows back
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!IS_TOUCH || !vv) return;
+    let full = vv.height;
+    let shown = false;
+    const update = () => {
+      full = Math.max(full, vv.height);
+      const visible = vv.height < full - 120;
+      if (shown && !visible) setWantKeyboard(false);
+      shown = visible;
+    };
+    const rotated = () => {
+      full = 0;
+      setTimeout(update, 400);
+    };
+    vv.addEventListener('resize', update);
+    window.addEventListener('orientationchange', rotated);
+    return () => {
+      vv.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', rotated);
+    };
+  }, []);
+
+  // A tap would move the focus off the hidden field and close the keyboard.
+  // React touch listeners are passive, so this one is added by hand.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!IS_TOUCH || !canvas) return;
+    const keepFocus = (e: globalThis.TouchEvent) => {
+      if (wantKeyboardRef.current) e.preventDefault();
+    };
+    canvas.addEventListener('touchstart', keepFocus, { passive: false });
+    return () => canvas.removeEventListener('touchstart', keepFocus);
+  }, []);
 
   const phaseText: Record<Exclude<Phase, 'live'>, string> = {
     connecting: 'Connessione in corso…',
@@ -502,6 +619,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     <div
       className="viewer"
       ref={containerRef}
+      onContextMenu={(e) => e.preventDefault()}
       style={frameSize ? { ['--ar' as string]: `${frameSize.w / frameSize.h}` } : undefined}
     >
       <div className="viewer-stage">
@@ -531,10 +649,28 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         autoCorrect="off"
         spellCheck={false}
         aria-hidden="true"
-        value=""
-        onChange={() => {}}
-        onBeforeInput={handleSoftKeyboard}
+        defaultValue={KB_SENTINEL}
+        onInput={handleSoftInput}
+        onKeyDown={handleSoftKeyDown}
+        onCompositionStart={() => { composingRef.current = true; }}
+        onCompositionEnd={() => {
+          composingRef.current = false;
+          setTimeout(resetSoftKeyboard, 0);
+        }}
       />
+
+      {IS_TOUCH && phase === 'live' && (
+        <button
+          className={`kb-fab${keyboardOn ? ' active' : ''}`}
+          aria-label={keyboardOn ? 'Chiudi la tastiera' : 'Apri la tastiera'}
+          title={keyboardOn ? 'Chiudi la tastiera' : 'Apri la tastiera'}
+          // Keeps the focus on the hidden field
+          onPointerDown={(e) => e.preventDefault()}
+          onClick={toggleKeyboard}
+        >
+          <Keyboard size={22} />
+        </button>
+      )}
 
       {!hudVisible && (
         <>
@@ -576,16 +712,6 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         <div className="hud-sep" />
 
         <div className="hud-group">
-          {IS_TOUCH && (
-            <button
-              className="hud-btn"
-              title="Tastiera"
-              aria-label="Tastiera"
-              onClick={() => softKeyboardRef.current?.focus()}
-            >
-              <Keyboard size={16} />
-            </button>
-          )}
           {IS_TOUCH && (
             <button
               className="hud-btn"

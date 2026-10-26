@@ -17,6 +17,20 @@ fn get_host_config(state: State<Arc<AppState>>) -> HostConfig {
     state.config.read().unwrap().clone()
 }
 
+/// Local clipboard text, for the viewer's shared clipboard.
+#[tauri::command]
+async fn clipboard_get(state: State<'_, Arc<AppState>>) -> Result<Option<String>, ()> {
+    let state = state.inner().clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || state.clipboard.get_text()).await.unwrap_or(None))
+}
+
+#[tauri::command]
+async fn clipboard_set(state: State<'_, Arc<AppState>>, text: String) -> Result<(), ()> {
+    let state = state.inner().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || state.clipboard.set_text(&text)).await;
+    Ok(())
+}
+
 #[tauri::command]
 fn regenerate_password(state: State<Arc<AppState>>) -> String {
     let new_pass = generate_password();
@@ -379,7 +393,9 @@ fn run_gui() {
             set_unattended_password,
             check_update,
             list_lan_devices,
-            install_update
+            install_update,
+            clipboard_get,
+            clipboard_set
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

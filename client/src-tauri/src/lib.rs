@@ -3,12 +3,16 @@
 //! tray, autostart, updates, mDNS) is not built there.
 
 #[cfg(desktop)]
+pub mod clipboard;
+#[cfg(desktop)]
 mod desktop;
 #[cfg(mobile)]
 mod mobile;
 
 #[cfg(desktop)]
 pub mod discovery;
+#[cfg(windows)]
+pub mod dxgi;
 #[cfg(desktop)]
 pub mod input;
 #[cfg(target_os = "linux")]

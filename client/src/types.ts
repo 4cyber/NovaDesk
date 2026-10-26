@@ -1,3 +1,5 @@
+import type { SavedCredential } from './secure/channel';
+
 export interface SavedDevice {
   id: string;
   name: string;
@@ -5,6 +7,8 @@ export interface SavedDevice {
   port: number;
   lastConnected?: number;
   favorite?: boolean;
+  /** Fixed password of the host, stored derived (see SavedCredential). */
+  credential?: SavedCredential;
 }
 
 export type TouchMode = 'direct' | 'trackpad';

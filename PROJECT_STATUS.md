@@ -123,7 +123,7 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 - **Scelta**: niente TLS (certificati autofirmati rifiutati dai webview, avvisi nel browser del telefono). Si usa un PAKE: **CPace su ristretto255** + **ChaCha20-Poly1305**. Specifica del formato in testa a `src-tauri/src/secure.rs`; lato client `client/src/secure/channel.ts` (librerie `@noble`, JavaScript puro perché su `http://IP` non esiste `crypto.subtle`).
 - **Password**: quella temporanea entra come SHA-512; quella fissa come l'output Argon2id già salvato (il client lo ricalcola con sale e parametri ricevuti nel `hello`), quindi non va reimpostata. Il client non sa quale password è stata digitata: esegue due scambi in parallelo e l'host tiene quello il cui tag di conferma è valido.
 - **Garanzie**: password mai trasmessa; nessun attacco offline per chi intercetta; un tentativo per connessione per chi attacca attivamente (limitato dal blocco per IP); autenticazione reciproca (il client verifica il tag dell'host); chiavi nuove a ogni sessione; replay e manomissioni chiudono la sessione.
-- **Client web**: `static/novadesk-secure.js` è il bundle di `channel.ts` (`npm run build:secure`, incluso in `npm run build`; il file è nel repo perché il server lo incorpora con `include_str!`). L'host lo serve su `/novadesk-secure.js`.
+- **Client web**: dal 26/10 è generato dallo stesso codice React dell'app (`client/src/WebApp.tsx` + `RemoteViewer`), con `npm run build:web` (incluso in `npm run build`). Il risultato è `static/novadesk-web.js` + `.css`, che sta nel repo perché il server lo incorpora con `include_str!`. L'host serve `/`, `/novadesk-web.js`, `/novadesk-web.css` e `/logo.png`.
 - **Incompatibile con la v1.0.0**: i client vecchi ricevono "Versione di NovaDesk non compatibile".
 - **Verificato**: vettori di test identici tra Rust e JS; test unitari (chiavi uguali, password o tipo sbagliati, punti non validi, replay); end-to-end con il server reale: password temporanea, password fissa, password errata, 0 JPEG in chiaro intercettati, bundle servito dall'host, client web in un browser vero senza contesto sicuro.
 - **Costo**: handshake ~0,4 s (Argon2 nel client se è impostata la password fissa); decifratura in JS ~1,6 ms per frame da 150 KB.
@@ -132,7 +132,7 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 - `discovery.rs`: ogni host (anche `--server`) si annuncia via mDNS/DNS-SD come `_novadesk._tcp.local.` (istanza `NovaDesk <ID>`, TXT `id`, `name` = nome del computer, `os`, `proto`) e cerca gli altri; crate `mdns-sd` (puro Rust, convive con Avahi e con l'mDNS di Windows).
 - Dashboard: sezione "Nella tua rete" aggiornata ogni 3 s (comando `list_lan_devices`); "Connetti" usa la password scritta nel campo o la chiede. Impostazione "Visibile nella rete" (`lan_visible`, default attivo) che ritira subito l'annuncio.
 - Verificato: due daemon sulla stessa macchina si trovano e si perdono con `set_visible(false)`; Avahi di sistema risolve l'annuncio del server headless con indirizzo, porta e TXT.
-- Limiti: solo IPv4 nella lista; il client web dal browser non può usare mDNS; l'ID NovaDesk cambia a ogni avvio (la lista usa nome e indirizzo).
+- Limiti: solo IPv4 nella lista; il client web dal browser non può usare mDNS; l'ID NovaDesk è salvato nelle impostazioni dal 26/10 (prima cambiava a ogni avvio e un PC riavviato compariva due volte).
 
 ### ✅ Fatto (21/10/2026, notte): app Android (solo viewer)
 - Il crate è diviso: `src/desktop.rs` (host + viewer) e `src/mobile.rs` (solo viewer); i moduli host e le loro dipendenze (server, cattura, input, tray, autostart, updater, mDNS, crittografia lato host) sono compilati solo su desktop (`cfg(desktop)` e dipendenze sotto `cfg(not(any(target_os = "android", target_os = "ios")))`). Il viewer e la cifratura lato client sono in JS, quindi identici su Android.
@@ -143,6 +143,11 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 - **Verificato**: APK release firmato (11 MB) costruito in locale; interfaccia mobile e viewer in formato telefono provati nel browser con emulazione touch contro un host reale. **Non provato su un telefono vero.** L'emulatore Android su questo PC va in OOM (7,6 GB di RAM) e il sistema lo chiude.
 - **Da fare**: rilevamento mDNS anche su Android (serve un `MulticastLock` lato Kotlin), controllare il telefono da PC (MediaProjection + servizio di accessibilità, progetto a parte).
 
+### ✅ Risolto (23/10/2026): FPS bassi con host Windows
+- **Causa** (misurata su i5-8400, 1920x1080, profilo Bilanciato): la vecchia pipeline faceva ~5 fps. Per ogni frame: cattura GDI `BitBlt` di xcap (~40 ms), `image::imageops::resize` Triangle su un solo thread (~150 ms), JPEG su un solo thread (~20 ms), tutto in sequenza. In più il timer di Windows a 15,6 ms allungava le pause di pacing a 15,6/31 ms (tetto ~38 fps) e `flow.sent()` veniva contato dopo l'invio, per cui un ack rapido arrivava prima e gonfiava il contatore dei frame in volo.
+- **Soluzione**: nuovo modulo `dxgi.rs` con DXGI Desktop Duplication (frame già composti da DWM sulla GPU, solo quando lo schermo cambia, adattatore giusto anche sui portatili con due GPU, texture di staging riusata); se non disponibile (schermo ruotato, HDR, secondo viewer contemporaneo, `ACCESS_LOST` per UAC/cambio risoluzione) si usa GDI e si riprova dopo 1 s. Resize con `fast_image_resize` (SIMD + rayon, ~7 ms). Codifica JPEG di più frame in parallelo (fino a 3, `FuturesOrdered`, inviati in ordine; i frame in codifica contano nel budget di `FlowControl`). Cursore disegnato dopo lo scaling (più nitido). `timeBeginPeriod(1)` durante lo streaming. `flow.sent()` prima dell'invio (anche nel ramo Wayland).
+- **Misurato** (stessa macchina, `run_streamer` reale con viewer simulato che conferma subito ogni frame, schermo che cambia sempre): Alta ~50 fps (~270 KB/frame), Bilanciata ~55 fps (~100 KB), Veloce ~57 fps (~34 KB). Prima: ~5. Il limite residuo è il pacing a 16 ms + la codifica JPEG. Non ancora provato con un viewer vero in rete.
+
 ### ⚠️ Compatibilità nota
 - **AppImage/deb/rpm**: x86_64. Le build locali richiedono glibc ≥ 2.39 (quella della macchina di sviluppo); quelle della GitHub Action sono compilate su Ubuntu 22.04 e girano anche su Ubuntu 22.04 / Debian 12 / Mint 21.
 - **Modalità server**: serve comunque una sessione grafica attiva da condividere (GNOME Wayland, X11 o Windows) e il binario richiede le librerie di WebKitGTK installate, anche se la finestra non viene aperta. Su un server senza desktop non c'è nulla da catturare.
@@ -151,7 +156,15 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 
 ## 🎯 4. Il da farsi (Roadmap & Prossimi Passi)
 
-> Aggiornato il 21/10/2026, notte. Ultima release: v1.0.3 (desktop + Android).
+> Aggiornato il 22/10/2026. Ultima release: v1.0.3 (desktop + Android).
+
+### 🐞 Segnalazioni dai primi test (22/10/2026)
+1. **Tasto destro**: corretto il 26/10, da riprovare. Il menu del webview locale (Ricarica, Ispeziona...) ora è disattivato in tutta l'app, tranne nei campi di testo. Verificato su Linux→Linux: il clic destro arriva all'host e apre il menu remoto. Da provare con host Windows.
+2. **Copia e incolla**: risolto il 26/10 con gli appunti condivisi (solo testo, in tutte e due le direzioni, `clipboard.rs`). Le scorciatoie arrivavano già, mancava la sincronizzazione degli appunti. Verificato con l'host Linux; da provare su Windows e nell'app vera.
+3. **Connessioni recenti**: risolto il 26/10. La password fissa viene ricordata in forma derivata (l'output Argon2 per il sale dell'host, mai la password) e i recenti si collegano senza riscriverla (icona lucchetto). Se sull'host la password fissa cambia, la credenziale viene scartata. Senza password salvata, "Connetti" chiede di inserirla invece di fallire.
+4. **Host Windows: qualità e FPS bassi**: risolto il 23/10 (DXGI + codifica parallela, ~55 fps). Da riprovare con un viewer vero.
+5. **App Android, tastiera**: corretto il 26/10, da provare su un telefono vero. C'è un pulsante tastiera fisso in basso a destra (prima era nella barra che si nasconde). La tastiera resta aperta toccando lo schermo remoto. Il testo si ricava dal confronto del campo nascosto (`softKeyboard.ts`), quindi parole composte e correzione automatica di Gboard non duplicano più le lettere. Verificato in Brave headless con touch e IME emulati. L'apertura automatica quando si tocca un campo di testo remoto non c'è: richiederebbe di sapere dall'host dove si trova il cursore di testo.
+6. **Mouse lento su Windows**: probabilmente era un effetto dei ~5 fps (il cursore è disegnato nei fotogrammi). Da riprovare con DXGI.
 
 ### 🔴 Prima di rendere pubblico il repo (bloccanti)
 Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. Fino ad allora l'aggiornamento automatico non funziona (vedi sezione 3).
@@ -165,15 +178,17 @@ Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. F
 5. **Controllo della storia git** prima di pubblicarla (nessun dato privato nei commit).
 
 ### 🟠 Miglioramenti importanti
-1. **Host Windows più veloce**: oggi cattura con xcap ed encoder JPEG in Rust su un solo thread, quindi probabilmente sotto i 60 fps. Opzioni: DXGI Desktop Duplication, codifica in pipeline su più thread, libjpeg-turbo.
-2. **ID NovaDesk persistente**: oggi cambia a ogni avvio. Va salvato nelle impostazioni (serve a rubrica, rilevamento e futura connessione via Internet).
-3. **Rilevamento mDNS anche su Android**: richiede un `MulticastLock` (piccolo plugin Kotlin); poi la sezione "Nella tua rete" anche nell'app.
-4. **Client web (`static/index.html`)**: ridisegnarlo con la nuova grafica, oggi è ancora nello stile vecchio. Valutare di generarlo dallo stesso codice React dell'app.
-5. **Decifratura nel worker** (o WebCrypto AES/ChaCha dove c'è un contesto sicuro) per alleggerire il main thread sui telefoni lenti.
-6. **Pulizia**: suggerimenti clippy preesistenti in `server.rs`; i test di cattura schermo/input girano sul desktop reale (andrebbero isolati).
+1. **Host Windows**: con DXGI e codifica parallela arriva a ~50-57 fps a 1080p (vedi sopra). Per i 60 fps pieni ad Alta o con schermi 1440p/4K serve un encoder più veloce (libjpeg-turbo) o un codec video (H.264 via Media Foundation).
+2. **Rilevamento mDNS anche su Android**: richiede un `MulticastLock` (piccolo plugin Kotlin); poi la sezione "Nella tua rete" anche nell'app.
+3. **Decifratura nel worker** (o WebCrypto AES/ChaCha dove c'è un contesto sicuro) per alleggerire il main thread sui telefoni lenti.
+
+### ✅ Fatto il 26/10/2026 (oltre ai bug delle prime prove)
+- **ID NovaDesk persistente**: generato al primo avvio e salvato in `settings.json`.
+- **Client web nuovo**: stessa grafica e stesso viewer dell'app (tastiera, password fissa ricordata, pulsante tastiera). Verificato in Brave headless con telefono emulato contro l'host reale. Restano fuori, per i limiti di http:// in LAN, gli appunti condivisi e il rilevamento dei PC in rete.
+- **Pulizia**: zero avvisi clippy; i test che catturano lo schermo o muovono il puntatore sono manuali (`--ignored`) e i test non scrivono più nelle impostazioni reali.
 
 ### 🟡 Funzioni nuove
-1. **Appunti condivisi** e **trasferimento file** (i toggle esistono già nel client web, il backend no).
+1. **Trasferimento file** (il toggle esiste, il backend no). Appunti condivisi: fatti per il testo sull'app desktop; mancano Android, client web e immagini.
 2. **Scelta del monitor** con più schermi (oggi si cattura il principale).
 3. **Audio** dal PC remoto.
 4. **Codifica H.264** (hardware dove possibile) per ridurre la banda rispetto al JPEG.

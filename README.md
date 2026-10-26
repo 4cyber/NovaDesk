@@ -117,7 +117,7 @@ sudo firewall-cmd --permanent --add-service=mdns && sudo firewall-cmd --reload  
 | GNOME Wayland | ✅ Nativa Mutter + PipeWire (veloce) | ✅ Mutter RemoteDesktop |
 | X11 (qualsiasi DE) | 🟡 xcap (più lenta) | ✅ uinput / XTest |
 | KDE / Sway Wayland | 🟡 xcap tramite portale (lenta) | ✅ uinput |
-| Windows 10 / 11 | 🟡 xcap / DXGI | ✅ SendInput |
+| Windows 10 / 11 | ✅ DXGI Desktop Duplication (fallback GDI) | ✅ SendInput |
 
 ## 🪟 Installazione su Windows
 
@@ -308,7 +308,8 @@ NovaDesk/
 │       ├── server.rs          Server HTTP + WebSocket (Axum), streaming e controllo di flusso
 │       ├── screencast.rs      Cattura nativa GNOME Wayland (Mutter + PipeWire + GStreamer)
 │       └── input.rs           Iniezione input (Mutter RemoteDesktop, uinput, enigo)
-├── static/index.html          Client web per browser/smartphone (servito dall'host)
+├── static/                   Client web per browser/smartphone (servito dall'host,
+│                              generato da client/src/WebApp.tsx con npm run build:web)
 ├── .github/workflows/         Build e release automatiche
 └── PROJECT_STATUS.md          Stato del progetto, decisioni e roadmap
 ```

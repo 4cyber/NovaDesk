@@ -3,11 +3,14 @@ import './App.css';
 import { Dashboard } from './components/Dashboard';
 import { RemoteViewer } from './components/RemoteViewer';
 import { Toast, ToastProps } from './components/Toast';
+import type { SavedCredential } from './secure/channel';
+import { rememberCredential } from './devices';
 
 interface ActiveSession {
   host: string;
   port: number;
   password?: string;
+  credential?: SavedCredential;
 }
 
 export function App() {
@@ -21,8 +24,8 @@ export function App() {
     }, 3500);
   }, []);
 
-  const handleStartConnect = (host: string, port: number, password?: string) => {
-    setActiveSession({ host, port, password });
+  const handleStartConnect = (host: string, port: number, password: string, credential?: SavedCredential) => {
+    setActiveSession({ host, port, password, credential });
   };
 
   const handleDisconnect = useCallback(() => {
@@ -41,6 +44,8 @@ export function App() {
           host={activeSession.host}
           port={activeSession.port}
           password={activeSession.password}
+          credential={activeSession.credential}
+          onCredential={c => rememberCredential(activeSession.host, activeSession.port, c)}
           onDisconnect={handleDisconnect}
           onToast={showToast}
         />

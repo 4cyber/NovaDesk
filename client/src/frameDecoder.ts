@@ -9,13 +9,30 @@ export interface FrameDecoder {
   dispose(): void;
 }
 
+/** Worker body: decodes JPEG frames off the main thread and transfers the bitmap back.
+ *  Kept as source text so the browser client, a single bundled script, can start it too. */
+const WORKER_SOURCE = `
+self.onmessage = async (e) => {
+  const { id, data } = e.data;
+  try {
+    const bitmap = await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
+    self.postMessage({ id, bitmap }, [bitmap]);
+  } catch {
+    self.postMessage({ id, bitmap: null });
+  }
+};
+`;
+
+let workerUrl: string | null = null;
+
 class WorkerDecoder implements FrameDecoder {
   private worker: Worker;
   private nextId = 0;
   private waiting = new Map<number, (b: ImageBitmap | null) => void>();
 
   constructor() {
-    this.worker = new Worker(new URL('./decodeWorker.ts', import.meta.url), { type: 'module' });
+    workerUrl ??= URL.createObjectURL(new Blob([WORKER_SOURCE], { type: 'text/javascript' }));
+    this.worker = new Worker(workerUrl);
     this.worker.onmessage = (e: MessageEvent<{ id: number; bitmap: ImageBitmap | null }>) => {
       const resolve = this.waiting.get(e.data.id);
       this.waiting.delete(e.data.id);

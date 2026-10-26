@@ -411,10 +411,10 @@ impl InputController {
 
     fn key_event(&self, code: &str, key: &str, pressed: bool) {
         #[cfg(target_os = "linux")]
-        if let Some(sym) = Self::map_keysym(code, key) {
-            if self.with_mutter(|m| m.keysym(sym, pressed)).is_some() {
-                return;
-            }
+        if let Some(sym) = Self::map_keysym(code, key)
+            && self.with_mutter(|m| m.keysym(sym, pressed)).is_some()
+        {
+            return;
         }
 
         if let Some(k) = Self::map_key(code, key) {
@@ -511,10 +511,10 @@ impl InputController {
             "ContextMenu" => 0xff67,
             "PrintScreen" => 0xff61,
             _ => {
-                if let Some(n) = key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
-                    if (1..=12).contains(&n) {
-                        return Some(0xffbe + n - 1);
-                    }
+                if let Some(n) = key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok())
+                    && (1..=12).contains(&n)
+                {
+                    return Some(0xffbe + n - 1);
                 }
                 let mut chars = key.chars();
                 match (chars.next(), chars.next()) {
@@ -573,5 +573,11 @@ impl InputController {
                 }
             }
         }
+    }
+}
+
+impl Default for InputController {
+    fn default() -> Self {
+        Self::new()
     }
 }
