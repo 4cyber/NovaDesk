@@ -175,12 +175,19 @@ Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. F
 2. **Test dell'APK su un telefono vero**: connessione, trackpad/tocco diretto, tastiera, rotazione.
 3. **Avvio automatico e tray su Linux** dopo un riavvio vero della sessione (GNOME con AppIndicator).
 4. **Aggiornamento automatico**: verificarlo end-to-end (si può fare prima con un repo pubblico di prova).
-5. **Controllo della storia git** prima di pubblicarla (nessun dato privato nei commit).
+5. ~~**Controllo della storia git**~~: fatto il 26/10. `main` non contiene chiavi, token, password, keystore né file di terzi (AnyDesk era solo nei primi commit, rimasti in un ramo locale ora cancellato). Nei commit c'è l'email personale dell'autore: lasciata per scelta.
 
 ### 🟠 Miglioramenti importanti
 1. **Host Windows**: con DXGI e codifica parallela arriva a ~50-57 fps a 1080p (vedi sopra). Per i 60 fps pieni ad Alta o con schermi 1440p/4K serve un encoder più veloce (libjpeg-turbo) o un codec video (H.264 via Media Foundation).
 2. **Rilevamento mDNS anche su Android**: richiede un `MulticastLock` (piccolo plugin Kotlin); poi la sezione "Nella tua rete" anche nell'app.
 3. **Decifratura nel worker** (o WebCrypto AES/ChaCha dove c'è un contesto sicuro) per alleggerire il main thread sui telefoni lenti.
+
+### ✅ Trasferimento file (26/10/2026)
+- **Protocollo** (`transfer.rs`, lato viewer `transfers.ts`): elenco cartelle, nuova cartella, invio e ricezione di file e cartelle a pezzi da 192 KB nel canale cifrato (`KIND_FILE` = 2). I file in arrivo hanno un nome temporaneo `.novadesk-part` fino alla fine; i nomi già presenti diventano `nome (1).ext`; i percorsi relativi con `..` o assoluti vengono rifiutati. Tutto è legato al permesso "trasferimento file" dell'host. Limite dei messaggi dal viewer portato a 2 MB (prima 64 KB: anche un testo lungo negli appunti faceva cadere la connessione).
+- **Schermata File** (pulsante cartella nella barra): "Questo PC" e "PC remoto" con Invia/Ricevi, selezione multipla (Ctrl/Maiusc), doppio clic per entrare, percorso modificabile, file nascosti a scomparsa, avanzamento con velocità e annulla. Nel client web c'è solo il PC remoto con Carica/Scarica e trascinamento.
+- **Trascinamento** di file sulla finestra del viewer: vanno nella cartella aperta nella schermata File, altrimenti sulla Scrivania del PC remoto.
+- **Copia-incolla di file** (app desktop): Ctrl+V nel viewer con file copiati qui li invia in una cartella temporanea del PC remoto, li mette nei suoi appunti e poi inoltra Ctrl+V. File copiati sul PC remoto: fino a 20 MB arrivano da soli negli appunti di qui, oltre compare l'avviso "Copia anche qui". Le cartelle temporanee (`novadesk-appunti`) si cancellano dopo un giorno.
+- **Verificato**: 17 prove di protocollo contro l'host vero (Node), 8 prove della schermata nel client web (Brave headless), schermata File nell'app vera (invio di cartella + file, ricezione), copia-incolla nei due sensi con l'host dentro Xephyr (appunti separati). **Non provato**: il pulsante "Copia anche qui" cliccato (stesso codice del recupero automatico, che funziona), il trascinamento dal file manager nell'app, l'incolla in Nautilus/Esplora risorse, Windows.
 
 ### ✅ Fatto il 26/10/2026 (oltre ai bug delle prime prove)
 - **ID NovaDesk persistente**: generato al primo avvio e salvato in `settings.json`.
@@ -188,7 +195,7 @@ Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. F
 - **Pulizia**: zero avvisi clippy; i test che catturano lo schermo o muovono il puntatore sono manuali (`--ignored`) e i test non scrivono più nelle impostazioni reali.
 
 ### 🟡 Funzioni nuove
-1. **Trasferimento file** (il toggle esiste, il backend no). Appunti condivisi: fatti per il testo sull'app desktop; mancano Android, client web e immagini.
+1. ~~**Trasferimento file**~~: fatto il 26/10 (vedi sotto). Appunti condivisi: testo e file sull'app desktop; mancano Android, client web e immagini.
 2. **Scelta del monitor** con più schermi (oggi si cattura il principale).
 3. **Audio** dal PC remoto.
 4. **Codifica H.264** (hardware dove possibile) per ridurre la banda rispetto al JPEG.

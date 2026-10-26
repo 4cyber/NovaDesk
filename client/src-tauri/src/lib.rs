@@ -6,6 +6,8 @@
 pub mod clipboard;
 #[cfg(desktop)]
 mod desktop;
+#[cfg(desktop)]
+mod localfs;
 #[cfg(mobile)]
 mod mobile;
 
@@ -25,6 +27,8 @@ pub mod secure;
 pub mod server;
 #[cfg(desktop)]
 pub mod settings;
+#[cfg(desktop)]
+pub mod transfer;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

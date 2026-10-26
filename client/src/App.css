@@ -1204,3 +1204,313 @@ button {
 .web-card .connect-note {
   margin-top: 0;
 }
+
+/* Files copied on the remote PC, too big to fetch without asking */
+.copy-banner {
+  position: absolute;
+  left: 50%;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 1002;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 32px);
+  padding: 8px 8px 8px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  background: rgba(22, 25, 32, 0.95);
+  color: #dbe2f0;
+  font-size: 13px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+/* File manager (FileManager.tsx), over the remote screen */
+.fm {
+  position: absolute;
+  inset: 0;
+  z-index: 1003;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.fm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.fm-head h2 {
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.fm-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.fm-body.single {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.fm-actions {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+}
+
+.fm-actions.row {
+  flex-direction: row;
+  justify-content: flex-start;
+}
+
+.fm-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.fm-pane-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.fm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 8px 4px;
+}
+
+.fm-places {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.fm-path {
+  direction: rtl;
+  text-align: left;
+  padding: 2px 12px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fm-path {
+  cursor: text;
+}
+
+.fm-path-input {
+  margin: 0 8px 6px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.icon-btn.active {
+  color: var(--accent-text);
+}
+
+.fm-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.fm-list.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+
+.fm-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 72px 112px;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.fm-row:hover {
+  background: var(--surface-hover);
+}
+
+.fm-row.selected {
+  background: var(--accent-soft);
+}
+
+.fm-row.editing {
+  grid-template-columns: 18px minmax(0, 1fr);
+}
+
+.fm-icon {
+  color: var(--text-subtle);
+}
+
+.fm-icon.dir {
+  color: var(--accent-text);
+}
+
+.fm-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-size,
+.fm-date {
+  font-size: 12px;
+  color: var(--text-subtle);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.fm-rename {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg);
+  outline: none;
+  user-select: text;
+}
+
+.fm-empty {
+  padding: 24px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-subtle);
+}
+
+.fm-transfers {
+  max-height: 32%;
+  overflow: auto;
+  padding: 8px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border);
+}
+
+.fm-transfers-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.fm-transfer {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1.2fr) minmax(60px, 1fr) auto 84px 28px;
+  gap: 10px;
+  align-items: center;
+  padding: 3px 0;
+  font-size: 12.5px;
+}
+
+.fm-transfer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.fm-progress > div {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s;
+}
+
+.fm-transfer.done .fm-progress > div {
+  background: var(--success);
+}
+
+.fm-transfer.error .fm-progress > div,
+.fm-transfer.cancelled .fm-progress > div {
+  background: var(--danger);
+}
+
+.fm-transfer-size,
+.fm-transfer-status {
+  color: var(--text-subtle);
+  white-space: nowrap;
+}
+
+.fm-transfer.error .fm-transfer-status {
+  color: var(--danger);
+}
+
+.fm-transfer-spacer {
+  width: 28px;
+}
+
+@media (max-width: 760px) {
+  .fm-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+  .fm-body.single {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .fm-actions {
+    flex-direction: row;
+    justify-content: center;
+  }
+  .fm-row {
+    grid-template-columns: 18px minmax(0, 1fr) 64px;
+  }
+  .fm-date,
+  .fm-transfer-size {
+    display: none;
+  }
+  .fm-transfer {
+    grid-template-columns: 16px minmax(0, 1fr) 60px 70px 28px;
+  }
+}

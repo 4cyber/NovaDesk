@@ -10,6 +10,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::discovery;
+use crate::localfs;
 use crate::server::{AppState, HostConfig, create_initial_state, start_server, generate_password};
 
 #[tauri::command]
@@ -29,6 +30,29 @@ async fn clipboard_set(state: State<'_, Arc<AppState>>, text: String) -> Result<
     let state = state.inner().clone();
     let _ = tauri::async_runtime::spawn_blocking(move || state.clipboard.set_text(&text)).await;
     Ok(())
+}
+
+/// Files copied on this computer (empty if the clipboard holds something else).
+#[tauri::command]
+async fn clipboard_files(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, ()> {
+    let state = state.inner().clone();
+    let files = tauri::async_runtime::spawn_blocking(move || state.clipboard.get_files()).await.ok().flatten();
+    Ok(files.unwrap_or_default().iter().map(|p| p.to_string_lossy().into_owned()).collect())
+}
+
+/// Puts received files on this computer's clipboard, ready to be pasted.
+#[tauri::command]
+async fn clipboard_set_files(state: State<'_, Arc<AppState>>, paths: Vec<String>) -> Result<(), String> {
+    let state = state.inner().clone();
+    let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+    let ok = tauri::async_runtime::spawn_blocking(move || state.clipboard.set_files(&paths)).await.unwrap_or(false);
+    if ok { Ok(()) } else { Err("Impossibile mettere i file negli appunti".into()) }
+}
+
+/// Fresh folder where files copied on the remote PC are received.
+#[tauri::command]
+async fn clipboard_paste_dir() -> Result<String, String> {
+    crate::clipboard::paste_dir().map(|d| d.to_string_lossy().into_owned()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -355,6 +379,7 @@ fn run_gui() {
         .manage(app_state)
         .manage(PendingUpdate::default())
         .manage(TrayAvailable(AtomicBool::new(false)))
+        .manage(localfs::LocalWrites::default())
         .setup(|app| {
             let tray_ok = match build_tray(app) {
                 Ok(()) => true,
@@ -395,7 +420,18 @@ fn run_gui() {
             list_lan_devices,
             install_update,
             clipboard_get,
-            clipboard_set
+            clipboard_set,
+            clipboard_files,
+            clipboard_set_files,
+            clipboard_paste_dir,
+            localfs::local_list,
+            localfs::local_mkdir,
+            localfs::local_collect,
+            localfs::local_read,
+            localfs::local_mkdirs,
+            localfs::local_write_begin,
+            localfs::local_write,
+            localfs::local_write_end
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import type { FC, FormEvent, MouseEvent, WheelEvent, TouchEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { DragEvent, FC, FormEvent, MouseEvent, WheelEvent, TouchEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Maximize2, Minimize2, X, MousePointer2, Hand, ShieldAlert, Command,
-  Pin, PinOff, LoaderCircle, Keyboard
+  Pin, PinOff, LoaderCircle, Keyboard, FolderOpen, ClipboardCopy
 } from 'lucide-react';
 import { TouchMode } from '../types';
 import { createDecoders } from '../frameDecoder';
 import { kbDiff, KB_SENTINEL } from '../softKeyboard';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { SecureChannel } from '../secure/channel';
 import type { SavedCredential } from '../secure/channel';
+import { TransferClient, baseName, droppedFiles, filesSource, formatSize, joinPath } from '../transfers';
+import type { UploadSource } from '../transfers';
+import { localSink, localSource } from '../localFiles';
+import { FileManager } from './FileManager';
 
 interface RemoteViewerProps {
   host: string;
@@ -35,6 +40,17 @@ const QUALITY: Record<Quality, { label: string; scale: number; quality: number }
 const DESKTOP_APP = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
   && !/Android|iPhone|iPad/i.test(navigator.userAgent);
 const CLIPBOARD_POLL_MS = 500;
+/** Files copied on the remote PC up to this size are fetched right away, ready to paste here. */
+const AUTO_FETCH_BYTES = 20 * 1024 * 1024;
+
+/** Files copied on the remote PC (`clipboard_files` message). */
+interface RemoteCopy {
+  files: { path: string; name: string; dir: boolean }[];
+  count: number;
+  total: number;
+}
+
+const copyLabel = (c: RemoteCopy) => (c.files.length === 1 ? c.files[0].name : `${c.files.length} elementi`);
 
 const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 
@@ -64,6 +80,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const [keyboardOn, setKeyboardOn] = useState(false);
 
   const [phase, setPhase] = useState<Phase>('connecting');
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
   const [quality, setQuality] = useState<Quality>('balanced');
@@ -72,6 +90,26 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const [hudVisible, setHudVisible] = useState(true);
   const [hudPinned, setHudPinned] = useState(false);
   const hudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // File transfer: one client per connection; the file manager shows over the screen
+  const [transferClient, setTransferClient] = useState<TransferClient | null>(null);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const filesOpenRef = useRef(false);
+  filesOpenRef.current = filesOpen;
+  // Folder open on the remote side of the file manager: dropped files go there
+  const remoteDirRef = useRef<string | null>(null);
+  const setRemoteDir = useCallback((dir: string | null) => { remoteDirRef.current = dir; }, []);
+
+  // Copy and paste of files (desktop app)
+  const [remoteCopy, setRemoteCopy] = useState<RemoteCopy | null>(null);
+  const [fetchingCopy, setFetchingCopy] = useState(false);
+  /** Files fetched from the remote PC and put on this clipboard: pasting them back needs no upload. */
+  const fetchedLocalRef = useRef<string[]>([]);
+  /** Last files uploaded for pasting: pasting them again reuses the remote copies. */
+  const uploadedRef = useRef<{ key: string; remote: string[] } | null>(null);
+  /** Ctrl+V waiting for its files to reach the remote PC. */
+  const pasteRef = useRef<Promise<void> | null>(null);
+  const ctrlHeldRef = useRef(false);
 
   // Callbacks from the parent are read through refs so that the connection
   // effect does not restart when they change identity.
@@ -262,6 +300,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       }, stopClipboard);
     };
 
+    let transfers: TransferClient | null = null;
     const channel = new SecureChannel(password, {
       send: data => {
         if (ws.readyState === WebSocket.OPEN) ws.send(data as string | Uint8Array<ArrayBuffer>);
@@ -275,6 +314,13 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         }
       },
       onJson: msg => {
+        if (transfers?.handleJson(msg)) return;
+        if (msg?.type === 'clipboard_files' && DESKTOP_APP) {
+          const copy = msg as RemoteCopy;
+          if (copy.total <= AUTO_FETCH_BYTES) void fetchCopyRef.current(copy, false);
+          else setRemoteCopy(copy);
+          return;
+        }
         // auth_result / screen_info: the canvas follows the size of the frames
         if (msg?.type === 'clipboard' && typeof msg.text === 'string' && DESKTOP_APP) {
           clipLast = msg.text;
@@ -283,6 +329,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       },
       onCredential: c => onCredentialRef.current?.(c),
       onFrame: jpeg => onFrame(jpeg.slice().buffer),
+      onFile: (id, data) => transfers?.handleFile(id, data),
       onFailure: message => {
         authFailed = true;
         onToastRef.current(message, 'warning');
@@ -290,6 +337,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       },
     }, credential);
     channelRef.current = channel;
+    transfers = new TransferClient(channel, () => ws.bufferedAmount);
+    setTransferClient(transfers);
     const ack = () => {
       if (ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'ack' });
     };
@@ -376,6 +425,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     return () => {
       closedByUs = true;
       stopClipboard();
+      transfers?.dispose();
       decoders.forEach(d => d.dispose());
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close();
@@ -411,12 +461,135 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     sendWs({ type: 'mouse_wheel', delta_y: e.deltaY > 0 ? -1 : 1 });
   };
 
+  /** Brings files copied on the remote PC here and puts them on this clipboard. */
+  const fetchCopy = async (copy: RemoteCopy, asked: boolean) => {
+    if (!transferClient) return;
+    setFetchingCopy(true);
+    try {
+      const dir = await invoke<string>('clipboard_paste_dir');
+      const t = await transferClient.download(copyLabel(copy), copy.files.map(f => f.path), localSink(dir));
+      if (t.status !== 'done') {
+        if (asked) onToastRef.current(t.error ?? 'Copia non riuscita', 'warning');
+        return;
+      }
+      const local = copy.files.map(f => joinPath(dir, f.name));
+      await invoke('clipboard_set_files', { paths: local });
+      fetchedLocalRef.current = local;
+      setRemoteCopy(null);
+      onToastRef.current(`${copyLabel(copy)} dal PC remoto: incolla con Ctrl+V`, 'success');
+    } catch (e) {
+      onToastRef.current(String(e), 'warning');
+    } finally {
+      setFetchingCopy(false);
+    }
+  };
+  // The connection effect reads it through a ref (it needs the current transfer client)
+  const fetchCopyRef = useRef(fetchCopy);
+  fetchCopyRef.current = fetchCopy;
+
+  /** Ctrl+V: files copied here are sent first and put on the remote clipboard. */
+  const pasteFiles = async (): Promise<boolean> => {
+    if (!transferClient) return false;
+    const files = await invoke<string[]>('clipboard_files').catch(() => [] as string[]);
+    const fetched = fetchedLocalRef.current;
+    // Nothing to send, or files that came from there in the first place
+    if (files.length === 0 || (files.length === fetched.length && files.every((f, i) => f === fetched[i]))) return true;
+    const label = files.length === 1 ? baseName(files[0]) : `${files.length} elementi`;
+    const key = JSON.stringify(files);
+    let remote = uploadedRef.current?.key === key ? uploadedRef.current.remote : null;
+    try {
+      if (!remote) {
+        onToastRef.current(`Copia di ${label} sul PC remoto…`, 'info');
+        const dir = await transferClient.pasteDir();
+        const t = await transferClient.upload(label, await localSource(files), dir);
+        if (t.status !== 'done') {
+          onToastRef.current(t.error ?? 'Copia non riuscita', 'warning');
+          return false;
+        }
+        remote = files.map(f => joinPath(dir, baseName(f)));
+        uploadedRef.current = { key, remote };
+      }
+      await transferClient.pasteSet(remote);
+      return true;
+    } catch (e) {
+      onToastRef.current(e instanceof Error ? e.message : String(e), 'warning');
+      return false;
+    }
+  };
+  const pasteFilesRef = useRef(pasteFiles);
+  pasteFilesRef.current = pasteFiles;
+
+  // Files dropped on the window go to the folder open in the file manager,
+  // or to the remote desktop when it is closed
+  const uploadDropped = useCallback(async (source: UploadSource) => {
+    if (!transferClient || phaseRef.current !== 'live') return;
+    const count = source.files.length;
+    if (count === 0 && source.dirs.length === 0) return;
+    const label = count === 1 && source.dirs.length === 0 ? source.files[0].rel : `${count} file`;
+    const dir = remoteDirRef.current;
+    if (!dir) onToastRef.current(`Invio di ${label} sulla Scrivania del PC remoto…`, 'info');
+    const t = await transferClient.upload(label, source, dir ?? '@desktop');
+    if (t.status === 'done') {
+      onToastRef.current(dir ? `${label}: inviato` : `${label}: inviato sulla Scrivania del PC remoto`, 'success');
+    } else if (t.status === 'error') {
+      onToastRef.current(t.error ?? 'Invio non riuscito', 'warning');
+    }
+  }, [transferClient]);
+
+  // The desktop app receives dropped files as paths (the webview gets no File objects)
+  useEffect(() => {
+    if (!DESKTOP_APP) return;
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    getCurrentWebview()
+      .onDragDropEvent(e => {
+        if (e.payload.type === 'drop' && e.payload.paths.length > 0) {
+          localSource(e.payload.paths).then(uploadDropped, err => onToastRef.current(String(err), 'warning'));
+        }
+      })
+      .then(u => {
+        if (disposed) u();
+        else unlisten = u;
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [uploadDropped]);
+
+  const dropOnViewer = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    // The file manager handles drops on its own panes
+    if (DESKTOP_APP || filesOpenRef.current) return;
+    droppedFiles(e.dataTransfer.items).then(r => uploadDropped(filesSource(r.files, r.dirs)));
+  };
+
   // Keyboard
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       // Typing on the on-screen keyboard is sent by its own handler
       if (e.target === softKeyboardRef.current) return;
+      // The file manager is local: its keys stay here
+      if (filesOpenRef.current) return;
+      if (e.key === 'Control') ctrlHeldRef.current = true;
+      if (DESKTOP_APP && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        if (e.repeat || pasteRef.current) return;
+        const v = { code: e.code, key: e.key };
+        pasteRef.current = pasteFilesRef.current().then(ok => {
+          if (!ok) return;
+          // Ctrl may have been released while the files were travelling
+          const pressCtrl = !ctrlHeldRef.current;
+          if (pressCtrl) sendWs({ type: 'key_down', code: 'ControlLeft', key: 'Control' });
+          sendWs({ type: 'key_down', ...v });
+          sendWs({ type: 'key_up', ...v });
+          if (pressCtrl) sendWs({ type: 'key_up', code: 'ControlLeft', key: 'Control' });
+        }).finally(() => {
+          pasteRef.current = null;
+        });
+        return;
+      }
       // Keep keys that the browser/webview would otherwise act on
       if (['Tab', 'Alt', 'Meta', 'F5', 'F11', 'Backspace'].includes(e.key) || e.ctrlKey || e.altKey) {
         e.preventDefault();
@@ -427,6 +600,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     const handleKeyUp = (e: KeyboardEvent) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       if (e.target === softKeyboardRef.current) return;
+      if (filesOpenRef.current) return;
+      if (e.key === 'Control') ctrlHeldRef.current = false;
+      // Ctrl+V is sent as a whole once its files are on the remote PC
+      if (DESKTOP_APP && e.key.toLowerCase() === 'v' && (e.ctrlKey || e.metaKey || pasteRef.current)) return;
       sendWs({ type: 'key_up', code: e.code, key: e.key });
     };
 
@@ -620,6 +797,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       className="viewer"
       ref={containerRef}
       onContextMenu={(e) => e.preventDefault()}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={dropOnViewer}
       style={frameSize ? { ['--ar' as string]: `${frameSize.w / frameSize.h}` } : undefined}
     >
       <div className="viewer-stage">
@@ -721,6 +900,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
               {touchMode === 'trackpad' ? <MousePointer2 size={16} /> : <Hand size={16} />}
             </button>
           )}
+          <button className="hud-btn" title="Trasferimento file" aria-label="Trasferimento file" onClick={() => setFilesOpen(true)}>
+            <FolderOpen size={16} />
+          </button>
           <button className="hud-btn" title="Tasto Windows / Super" onClick={() => sendSpecialKey('windows', 'tasto Super')}>
             <Command size={16} />
           </button>
@@ -746,6 +928,30 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           <span>Disconnetti</span>
         </button>
       </div>
+
+      {remoteCopy && (
+        <div className="copy-banner" role="status">
+          <ClipboardCopy size={16} />
+          <span>
+            {copyLabel(remoteCopy)} copiat{remoteCopy.files.length === 1 ? 'o' : 'i'} sul PC remoto ({formatSize(remoteCopy.total)})
+          </span>
+          <button className="btn btn-primary btn-sm" disabled={fetchingCopy} onClick={() => void fetchCopy(remoteCopy, true)}>
+            {fetchingCopy ? <LoaderCircle size={14} className="spin" /> : null}
+            <span>{fetchingCopy ? 'Copia in corso…' : 'Copia anche qui'}</span>
+          </button>
+          <button className="icon-btn" title="Ignora" aria-label="Ignora" onClick={() => setRemoteCopy(null)}><X size={15} /></button>
+        </div>
+      )}
+
+      {filesOpen && transferClient && (
+        <FileManager
+          client={transferClient}
+          hasLocal={DESKTOP_APP}
+          onClose={() => setFilesOpen(false)}
+          onToast={onToast}
+          onRemoteDir={setRemoteDir}
+        />
+      )}
 
       {phase !== 'live' && (
         <div className="viewer-overlay">

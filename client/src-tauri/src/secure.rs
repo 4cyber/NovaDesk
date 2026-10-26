@@ -20,6 +20,7 @@
 //!   viewer -> {"type":"pake_confirm","session":B64(tag),"unattended":B64(tag)|null}
 //!   host   -> {"type":"pake_ok","tag":B64} or {"type":"auth_result","success":false,...}
 //!   then each message is ChaCha20-Poly1305(kind byte + payload), kind 0 = JSON, 1 = JPEG frame,
+//!   2 = file content (see transfer.rs),
 //!   nonce = 64-bit little-endian message counter + 4 zero bytes.
 //!
 //! The JavaScript side is `client/src/secure/channel.ts`; keep them in sync.
@@ -41,6 +42,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Message kinds inside the encrypted channel.
 pub const KIND_JSON: u8 = 0;
 pub const KIND_FRAME: u8 = 1;
+pub const KIND_FILE: u8 = 2;
 
 /// Which password a credential is: they derive different generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

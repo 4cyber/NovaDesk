@@ -22,8 +22,9 @@ use futures_util::stream::FuturesOrdered;
 use tokio::sync::{mpsc, watch, Notify};
 use xcap::Monitor;
 
-use crate::clipboard::{ClipboardSync, SystemClipboard, POLL_INTERVAL as CLIPBOARD_POLL_INTERVAL};
+use crate::clipboard::{ClipboardSync, Content, SystemClipboard, POLL_INTERVAL as CLIPBOARD_POLL_INTERVAL};
 use crate::input::InputController;
+use crate::transfer::Transfers;
 use crate::secure::{self, CipherState, CredentialKind, HostExchange, UnattendedSecret};
 use crate::settings::Settings;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -68,6 +69,8 @@ pub enum Outgoing {
     Json(String),
     /// JPEG frame (dropped if the channel is not encrypted yet).
     Frame(Vec<u8>),
+    /// File content: transfer id + bytes (see transfer.rs).
+    File(Vec<u8>),
 }
 
 /// Failed attempts after which an address is locked out for `AUTH_LOCKOUT`.
@@ -101,8 +104,8 @@ impl AppState {
 
 /// Unauthenticated connections are closed after this long.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Viewer messages are small JSON commands; anything bigger is rejected.
-const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
+/// Largest viewer message: commands, clipboard text (up to 1 MiB) and file chunks.
+const MAX_CLIENT_MESSAGE: usize = 2 * 1024 * 1024;
 
 /// A request from a program on this machine, not from a web page of another
 /// site: loopback peer, loopback Host (blocks DNS rebinding, where an attacker's
@@ -433,6 +436,10 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                     Some(c) => Message::Binary(c.seal(secure::KIND_FRAME, &frame).into()),
                     None => continue,
                 },
+                Outgoing::File(payload) => match cipher.as_mut() {
+                    Some(c) => Message::Binary(c.seal(secure::KIND_FILE, &payload).into()),
+                    None => continue,
+                },
             };
             if ws_sender.send(msg).await.is_err() {
                 break;
@@ -442,6 +449,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
 
     let mut streamer_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut clipboard: Option<Arc<ClipboardSync>> = None;
+    let mut transfers: Option<Transfers> = None;
 
     // Password-authenticated key exchange (see secure.rs): the password never travels
     let sid = secure::new_session_id();
@@ -497,10 +505,22 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                 // Forged, altered or replayed message: end the session
                 break;
             };
-            if kind == secure::KIND_JSON
+            if kind == secure::KIND_FILE
+                && let Some(t) = transfers.as_mut()
+            {
+                t.chunk(&payload).await;
+            } else if kind == secure::KIND_JSON
                 && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload)
             {
-                handle_viewer_command(&state, &val, &flow, &settings, geometry, clipboard.as_deref());
+                let msg_type = val["type"].as_str().unwrap_or("");
+                if Transfers::handles(msg_type)
+                    && let Some(t) = transfers.as_mut()
+                {
+                    let allowed = state.config.read().unwrap().allow_file_transfer;
+                    t.command(&val, allowed).await;
+                } else {
+                    handle_viewer_command(&state, &val, &flow, &settings, geometry, clipboard.as_deref());
+                }
             }
             continue;
         }
@@ -601,6 +621,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                     tokio::spawn(sync_host_clipboard(state.clone(), clip.clone(), out_tx.clone(), stop_rx.clone()));
                 }
                 clipboard = clip;
+                transfers = Some(Transfers::new(out_tx.clone(), state.clone(), clipboard.clone()));
 
                 streamer_handle = Some(tokio::spawn(run_streamer(
                     state.clone(),
@@ -623,6 +644,8 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     {
         h.abort();
     }
+    // Stops downloads, which also hold a sender
+    drop(transfers);
     // Flush pending messages (e.g. a failed auth_result) before closing
     drop(out_tx);
     if tokio::time::timeout(Duration::from_secs(1), &mut forwarder_handle).await.is_err() {
@@ -710,10 +733,14 @@ async fn sync_host_clipboard(
             continue;
         }
         let (state, clip) = (state.clone(), clip.clone());
-        let Ok(Some(text)) = tokio::task::spawn_blocking(move || clip.local_change(&state.clipboard)).await else {
-            continue;
-        };
-        let msg = serde_json::json!({ "type": "clipboard", "text": text });
+        let change = tokio::task::spawn_blocking(move || {
+            Some(match clip.local_change(&state.clipboard)? {
+                Content::Text(text) => serde_json::json!({ "type": "clipboard", "text": text }),
+                // Announced only: the viewer fetches them if they are to be pasted there
+                Content::Files(paths) => crate::transfer::describe_files(&paths),
+            })
+        });
+        let Ok(Some(msg)) = change.await else { continue };
         if out_tx.send(Outgoing::Json(msg.to_string())).await.is_err() {
             break;
         }

@@ -19,6 +19,7 @@ import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
 export const PROTOCOL_VERSION = 1;
 const KIND_JSON = 0;
 const KIND_FRAME = 1;
+const KIND_FILE = 2;
 
 type Point = InstanceType<typeof ristretto255.Point>;
 type Kind = 'session' | 'unattended';
@@ -40,6 +41,8 @@ export interface ChannelHandlers {
   onReady(): void;
   onJson(msg: any): void;
   onFrame(jpeg: Uint8Array): void;
+  /** File content of a transfer (see src-tauri/src/transfer.rs). */
+  onFile?(id: number, data: Uint8Array): void;
   /** Wrong password, locked out, outdated host, tampering... The socket should be closed. */
   onFailure(message: string): void;
   /** Authenticated with the fixed password (to remember), or `null`: the
@@ -176,6 +179,9 @@ export class SecureChannel {
       const [kind, payload] = opened;
       if (kind === KIND_FRAME) {
         this.handlers.onFrame(payload);
+      } else if (kind === KIND_FILE && payload.length >= 4) {
+        const id = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
+        this.handlers.onFile?.(id, payload.subarray(4));
       } else if (kind === KIND_JSON) {
         try {
           this.handlers.onJson(JSON.parse(new TextDecoder().decode(payload)));
@@ -208,6 +214,15 @@ export class SecureChannel {
   sendJson(msg: object): void {
     if (this.state !== 'ready' || !this.tx) return;
     this.handlers.send(this.tx.seal(KIND_JSON, enc(JSON.stringify(msg))));
+  }
+
+  /** Sends a chunk of a file being uploaded. */
+  sendFile(id: number, data: Uint8Array): void {
+    if (this.state !== 'ready' || !this.tx) return;
+    const payload = new Uint8Array(4 + data.length);
+    new DataView(payload.buffer).setUint32(0, id, true);
+    payload.set(data, 4);
+    this.handlers.send(this.tx.seal(KIND_FILE, payload));
   }
 
   private fail(message: string) {
