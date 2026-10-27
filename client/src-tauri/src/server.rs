@@ -24,6 +24,7 @@ use xcap::Monitor;
 
 use crate::clipboard::{ClipboardSync, Content, SystemClipboard, POLL_INTERVAL as CLIPBOARD_POLL_INTERVAL};
 use crate::input::InputController;
+use crate::inputblock::InputBlock;
 use crate::transfer::Transfers;
 use crate::secure::{self, CipherState, CredentialKind, HostExchange, UnattendedSecret};
 use crate::settings::Settings;
@@ -294,6 +295,17 @@ const MAX_IN_FLIGHT: usize = 2;
 const ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Minimum interval between two screen grabs in the fallback capture loop (~60 FPS cap).
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
+/// With nothing sent for this long the fallback loop resends the screen and,
+/// on Windows, restarts Desktop Duplication in case it stopped delivering.
+const IDLE_REFRESH: Duration = Duration::from_secs(3);
+/// Interval of the `host_status` messages: they tell the viewer the host is
+/// alive even when the screen does not change.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// A viewer that sends pings and then goes silent this long is gone.
+const VIEWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Shorter while the host's mouse and keyboard are blocked: whoever sits
+/// there must not stay locked out by a viewer that vanished.
+const BLOCKED_VIEWER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Ack-based flow control between the streaming task and the viewer.
 struct FlowControl {
@@ -480,12 +492,28 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     // Exchanges answered with `pake_reply`, waiting for the viewer's confirmation
     let mut exchanges: Option<Vec<(CredentialKind, HostExchange)>> = None;
     let mut rx_cipher: Option<CipherState> = None;
+    // Viewers that send pings can be timed out; older ones may stay quiet for long
+    let mut viewer_pings = false;
+    // Physical mouse and keyboard of the host blocked by this viewer
+    let mut input_block: Option<InputBlock> = None;
+    let input_blocked = Arc::new(AtomicBool::new(false));
 
     // Main receive loop for incoming WebSocket messages
     let auth_deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
     loop {
         let next = if rx_cipher.is_some() {
-            ws_receiver.next().await
+            if viewer_pings {
+                let limit = if input_blocked.load(Ordering::Acquire) { BLOCKED_VIEWER_TIMEOUT } else { VIEWER_TIMEOUT };
+                match tokio::time::timeout(limit, ws_receiver.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        println!("🔌 [NovaDesk] Il viewer non risponde da {} s, chiudo la sessione", limit.as_secs());
+                        break;
+                    }
+                }
+            } else {
+                ws_receiver.next().await
+            }
         } else {
             match tokio::time::timeout_at(auth_deadline, ws_receiver.next()).await {
                 Ok(next) => next,
@@ -513,7 +541,37 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                 && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload)
             {
                 let msg_type = val["type"].as_str().unwrap_or("");
-                if Transfers::handles(msg_type)
+                if msg_type == "ping" {
+                    viewer_pings = true;
+                } else if msg_type == "block_input" {
+                    let enabled = val["enabled"].as_bool().unwrap_or(false);
+                    let error = if !enabled {
+                        input_block = None;
+                        None
+                    } else if !state.config.read().unwrap().allow_mouse_keyboard {
+                        Some("Il PC remoto non permette il controllo di mouse e tastiera".to_string())
+                    } else if input_blocked.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        // Drops a block that Ctrl+Alt+Del already ended
+                        input_block = None;
+                        let flag = input_blocked.clone();
+                        match tokio::task::spawn_blocking(move || InputBlock::start(flag)).await {
+                            Ok(Ok(block)) => {
+                                input_block = Some(block);
+                                None
+                            }
+                            Ok(Err(e)) => Some(e),
+                            Err(e) => Some(e.to_string()),
+                        }
+                    };
+                    let reply = serde_json::json!({
+                        "type": "input_block",
+                        "enabled": input_blocked.load(Ordering::Acquire),
+                        "error": error,
+                    });
+                    let _ = out_tx.send(Outgoing::Json(reply.to_string())).await;
+                } else if Transfers::handles(msg_type)
                     && let Some(t) = transfers.as_mut()
                 {
                     let allowed = state.config.read().unwrap().allow_file_transfer;
@@ -622,6 +680,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                 }
                 clipboard = clip;
                 transfers = Some(Transfers::new(out_tx.clone(), state.clone(), clipboard.clone()));
+                tokio::spawn(send_heartbeats(out_tx.clone(), stop_rx.clone(), input_blocked.clone()));
 
                 streamer_handle = Some(tokio::spawn(run_streamer(
                     state.clone(),
@@ -636,6 +695,8 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
         }
     }
 
+    // Mouse and keyboard back to whoever sits at the host
+    let _ = input_block.take();
     // Let the streamer release the screen cast session cleanly before giving up on it
     authenticated.store(false, Ordering::Relaxed);
     let _ = stop_tx.send(true);
@@ -773,6 +834,39 @@ async fn stopped(stop_rx: &mut watch::Receiver<bool>) {
     let _ = stop_rx.wait_for(|stop| *stop).await;
 }
 
+/// True while Windows shows a desktop NovaDesk can neither see nor control
+/// (UAC prompt, lock screen): the viewer explains why the image is frozen.
+fn protected_desktop_active() -> bool {
+    #[cfg(windows)]
+    {
+        crate::securedesk::protected_desktop_active()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Sends `host_status` every `HEARTBEAT_INTERVAL` until the session stops.
+async fn send_heartbeats(out_tx: mpsc::Sender<Outgoing>, mut stop_rx: watch::Receiver<bool>, input_blocked: Arc<AtomicBool>) {
+    let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+    loop {
+        tokio::select! {
+            _ = stopped(&mut stop_rx) => break,
+            _ = tick.tick() => {
+                let status = serde_json::json!({
+                    "type": "host_status",
+                    "protected_desktop": protected_desktop_active(),
+                    "input_blocked": input_blocked.load(Ordering::Acquire),
+                });
+                if out_tx.send(Outgoing::Json(status.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn run_streamer(
     state: Arc<AppState>,
     out_tx: mpsc::Sender<Outgoing>,
@@ -814,6 +908,7 @@ async fn run_streamer(
     let mut source = Some(FrameSource::default());
     let mut seen_version = settings.version();
     let mut last_capture = Instant::now() - MIN_CAPTURE_INTERVAL;
+    let mut last_sent = Instant::now();
     // Frames being encoded, in capture order. JPEG encoding is the slowest step
     // (20-35 ms per 1080p frame on one core), so several frames encode in parallel.
     let mut encoding = FuturesOrdered::new();
@@ -831,6 +926,7 @@ async fn run_streamer(
                     if out_tx.send(Outgoing::Frame(bytes)).await.is_err() {
                         break;
                     }
+                    last_sent = Instant::now();
                 }
                 Ok(Err(e)) => eprintln!("⚠️ [NovaDesk Stream] Errore codifica frame: {}", e),
                 Err(e) => {
@@ -852,6 +948,11 @@ async fn run_streamer(
                     // New quality: force a frame even if the screen did not change
                     seen_version = version;
                     src.last_hash = 0;
+                }
+                if last_sent.elapsed() >= IDLE_REFRESH {
+                    src.refresh();
+                    // Once per period, also while capture keeps failing
+                    last_sent = Instant::now();
                 }
                 let (q, s) = settings.get();
                 let input_state = state.clone();
@@ -1139,16 +1240,34 @@ struct FrameSource {
     #[cfg(windows)]
     dxgi_error_logged: bool,
     #[cfg(windows)]
+    dxgi_started: bool,
+    #[cfg(windows)]
     last_pointer: Option<(i32, i32)>,
 }
 
 impl FrameSource {
+    /// Makes the next capture send the screen even if it did not change.
+    fn refresh(&mut self) {
+        self.last_hash = 0;
+        // A new duplication starts with a full image: also recovers one that stopped delivering
+        #[cfg(windows)]
+        {
+            self.dxgi = None;
+        }
+    }
+
     /// Next frame to encode, or `None` if the screen did not change.
     fn capture(
         &mut self,
         geometry: ScreenGeometry,
         cursor: Option<(i32, i32)>,
     ) -> Result<Option<RawFrame>, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(windows)]
+        if protected_desktop_active() {
+            // UAC prompt or lock screen: neither DXGI nor GDI can grab it
+            self.refresh();
+            return Ok(None);
+        }
         #[cfg(windows)]
         if let Some(frame) = self.capture_dxgi(geometry, cursor) {
             return Ok(frame);
@@ -1170,7 +1289,10 @@ impl FrameSource {
             }
             match crate::dxgi::DxgiCapture::new(geometry.x, geometry.y) {
                 Ok(capture) => {
-                    println!("✨ [NovaDesk Stream] Cattura DXGI Desktop Duplication attiva");
+                    if !self.dxgi_started || self.dxgi_error_logged {
+                        println!("✨ [NovaDesk Stream] Cattura DXGI Desktop Duplication attiva");
+                    }
+                    self.dxgi_started = true;
                     self.dxgi = Some(capture);
                     self.dxgi_error_logged = false;
                 }

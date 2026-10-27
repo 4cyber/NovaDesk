@@ -17,12 +17,16 @@ pub mod discovery;
 pub mod dxgi;
 #[cfg(desktop)]
 pub mod input;
+#[cfg(desktop)]
+pub mod inputblock;
 #[cfg(target_os = "linux")]
 pub mod pwcapture;
 #[cfg(target_os = "linux")]
 pub mod screencast;
 #[cfg(desktop)]
 pub mod secure;
+#[cfg(windows)]
+pub mod securedesk;
 #[cfg(desktop)]
 pub mod server;
 #[cfg(desktop)]

@@ -6,7 +6,10 @@ export interface SavedDevice {
   host: string;
   port: number;
   lastConnected?: number;
+  /** In the address book: kept with its name, never dropped from the list. */
   favorite?: boolean;
+  /** Name chosen by the user: not replaced by the one announced on the network. */
+  named?: boolean;
   /** Fixed password of the host, stored derived (see SavedCredential). */
   credential?: SavedCredential;
 }

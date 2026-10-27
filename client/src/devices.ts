@@ -2,6 +2,8 @@ import type { SavedDevice } from './types';
 import type { SavedCredential } from './secure/channel';
 
 const DEVICES_KEY = 'novadesk_devices';
+/** Recent devices kept besides the address book. */
+const MAX_RECENT = 12;
 
 export function loadDevices(): SavedDevice[] {
   try {
@@ -14,7 +16,9 @@ export function loadDevices(): SavedDevice[] {
 
 export function storeDevices(devices: SavedDevice[]) {
   try {
-    localStorage.setItem(DEVICES_KEY, JSON.stringify(devices.slice(0, 12)));
+    let recent = 0;
+    const kept = devices.filter(d => d.favorite || recent++ < MAX_RECENT);
+    localStorage.setItem(DEVICES_KEY, JSON.stringify(kept));
   } catch {
     // Storage unavailable: the list only lives for this session
   }

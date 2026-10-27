@@ -166,6 +166,18 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 5. **App Android, tastiera**: corretto il 26/10, da provare su un telefono vero. C'è un pulsante tastiera fisso in basso a destra (prima era nella barra che si nasconde). La tastiera resta aperta toccando lo schermo remoto. Il testo si ricava dal confronto del campo nascosto (`softKeyboard.ts`), quindi parole composte e correzione automatica di Gboard non duplicano più le lettere. Verificato in Brave headless con touch e IME emulati. L'apertura automatica quando si tocca un campo di testo remoto non c'è: richiederebbe di sapere dall'host dove si trova il cursore di testo.
 6. **Mouse lento su Windows**: probabilmente era un effetto dei ~5 fps (il cursore è disegnato nei fotogrammi). Da riprovare con DXGI.
 
+### 🐞 Segnalazioni del 27/10/2026
+1. **Windows → Windows: stream fermo a 0 fps** dopo un po' di sessione, senza riprendersi (si è dovuto usare AnyDesk). Era comparsa una richiesta admin poco prima, non subito prima del blocco; sugli altri PC andava. Causa più probabile: Windows è passato a un **desktop protetto** (richiesta UAC o schermata di blocco), che un processo normale non vede né controlla: immagine ferma e input che non arriva finché qualcuno non risponde davanti al PC. Un *panic* è escluso: in release c'è `panic = "abort"`, l'host si sarebbe chiuso.
+   Fatto il 27/10 (da provare su Windows):
+   - l'host riconosce il desktop protetto (`securedesk.rs`, `OpenInputDesktop`) e il viewer mostra un avviso in alto; nel frattempo la cattura è sospesa e riparte da sola, con un fotogramma nuovo, quando torna il desktop normale;
+   - a schermo fermo l'host rimanda l'immagine ogni 3 s e su Windows ricrea Desktop Duplication: se la cattura si incastra, si riprende da sola;
+   - battito `host_status` ogni 2 s: il viewer chiude con un avviso dopo 10 s di silenzio (prima restava appeso per sempre); il viewer manda `ping` ogni 2 s e l'host chiude la sessione dopo 60 s di silenzio. Entrambi solo se l'altro lato è aggiornato, quindi compatibile con le versioni precedenti;
+   - il contatore FPS scende davvero a 0 quando non arrivano fotogrammi (prima restava fermo sull'ultimo valore).
+   Verificato su Linux (host in Xephyr, client web in Brave headless): un fotogramma ogni ~3,6 s a schermo fermo, viewer chiuso dopo ~10 s con l'host congelato, host che chiude dopo 60 s con il viewer congelato. Il modulo Windows compila (controllato a parte, il crate completo non si compila per Windows da Linux); il riconoscimento del desktop protetto va provato su un PC Windows vero.
+2. **Finestra UAC (richiesta admin) invisibile**: il riquadro compare sul "desktop sicuro" di Windows, che un processo utente non può catturare né controllare. Ora il viewer almeno lo dice (vedi punto 1). La soluzione vera è il **servizio di sistema**, in "Miglioramenti importanti".
+3. **Copia-incolla di file dal remoto (Windows ↔ Windows, app 1.0.5)**: da questo PC al remoto funziona, dal remoto a questo PC no (prova con un PDF). Passa dalla stessa ricezione dei file del punto 4, probabile causa comune.
+4. **PDF ricevuto corrotto (dal remoto a questo PC, Windows ↔ Windows)**: il file arriva ma non si apre. Il codice non mostra errori evidenti (ordine dei pezzi e lettura del corpo in WebView2 controllati). Dal 27/10 la ricezione controlla la dimensione e scarta i file incompleti con un errore preciso: alla prossima prova si capisce se mancano o avanzano byte. Da verificare anche che il PDF originale si apra sul PC remoto.
+
 ### 🔴 Prima di rendere pubblico il repo (bloccanti)
 Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. Fino ad allora l'aggiornamento automatico non funziona (vedi sezione 3).
 1. **Test reale su Windows** (mai fatto):
@@ -178,9 +190,17 @@ Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. F
 5. ~~**Controllo della storia git**~~: fatto il 26/10. `main` non contiene chiavi, token, password, keystore né file di terzi (AnyDesk era solo nei primi commit, rimasti in un ramo locale ora cancellato). Nei commit c'è l'email personale dell'autore: lasciata per scelta.
 
 ### 🟠 Miglioramenti importanti
-1. **Host Windows**: con DXGI e codifica parallela arriva a ~50-57 fps a 1080p (vedi sopra). Per i 60 fps pieni ad Alta o con schermi 1440p/4K serve un encoder più veloce (libjpeg-turbo) o un codec video (H.264 via Media Foundation).
-2. **Rilevamento mDNS anche su Android**: richiede un `MulticastLock` (piccolo plugin Kotlin); poi la sezione "Nella tua rete" anche nell'app.
-3. **Decifratura nel worker** (o WebCrypto AES/ChaCha dove c'è un contesto sicuro) per alleggerire il main thread sui telefoni lenti.
+1. **Servizio Windows con privilegi di sistema (opzione nelle impostazioni)**, priorità alta (27/10): senza, NovaDesk non dà il controllo completo del PC. Un servizio che gira come SYSTEM avvia l'host nella sessione dell'utente e lo sposta sul desktop attivo (`OpenInputDesktop` + `SetThreadDesktop`, anche `Winlogon`), come fa AnyDesk. Così si vedono e si cliccano la richiesta UAC, la schermata di blocco e il login, si controllano le finestre aperte come amministratore e Ctrl+Alt+Canc funziona (`SendSAS`). Da studiare: installazione e rimozione del servizio dall'installer, comunicazione servizio↔app, sicurezza (un processo SYSTEM raggiungibile dalla rete alza molto la posta: cifratura e password diventano ancora più critiche), cambio di utente e sessioni RDP.
+   **Controlli di sicurezza prima di attivarlo** (decisi il 27/10; 1, 2 e 6 servono anche senza servizio, quindi vanno fatti per primi):
+   1. Revisione di tutto ciò che si raggiunge senza password (handshake PAKE, pagine HTTP dell'host, limiti sui tentativi) e fuzzing dei messaggi pre-autenticazione.
+   2. Password più rigida con il servizio attivo: lunghezza minima vera, niente accesso non presidiato con la sola password temporanea.
+   3. Ruoli separati: il servizio SYSTEM è piccolo e non tocca la rete, avvia soltanto il processo di cattura e input nel desktop giusto.
+   4. Installazione protetta: eseguibile del servizio in Program Files con permessi corretti (non sostituibile da un utente), poi firma del codice.
+   5. Registro degli accessi visibile (chi, quando, da quale IP).
+   6. `cargo audit` delle dipendenze.
+2. **Host Windows**: con DXGI e codifica parallela arriva a ~50-57 fps a 1080p (vedi sopra). Per i 60 fps pieni ad Alta o con schermi 1440p/4K serve un encoder più veloce (libjpeg-turbo) o un codec video (H.264 via Media Foundation).
+3. **Rilevamento mDNS anche su Android**: richiede un `MulticastLock` (piccolo plugin Kotlin); poi la sezione "Nella tua rete" anche nell'app.
+4. **Decifratura nel worker** (o WebCrypto AES/ChaCha dove c'è un contesto sicuro) per alleggerire il main thread sui telefoni lenti.
 
 ### ✅ Trasferimento file (26/10/2026)
 - **Protocollo** (`transfer.rs`, lato viewer `transfers.ts`): elenco cartelle, nuova cartella, invio e ricezione di file e cartelle a pezzi da 192 KB nel canale cifrato (`KIND_FILE` = 2). I file in arrivo hanno un nome temporaneo `.novadesk-part` fino alla fine; i nomi già presenti diventano `nome (1).ext`; i percorsi relativi con `..` o assoluti vengono rifiutati. Tutto è legato al permesso "trasferimento file" dell'host. Limite dei messaggi dal viewer portato a 2 MB (prima 64 KB: anche un testo lungo negli appunti faceva cadere la connessione).
@@ -196,10 +216,18 @@ Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. F
 
 ### 🟡 Funzioni nuove
 1. ~~**Trasferimento file**~~: fatto il 26/10 (vedi sotto). Appunti condivisi: testo e file sull'app desktop; mancano Android, client web e immagini.
-2. **Scelta del monitor** con più schermi (oggi si cattura il principale).
-3. **Audio** dal PC remoto.
-4. **Codifica H.264** (hardware dove possibile) per ridurre la banda rispetto al JPEG.
-5. **Wayland non GNOME** (KDE, Sway): cattura e input via `xdg-desktop-portal` (ScreenCast + RemoteDesktop) invece del fallback lento.
-6. **Connessione via Internet**: rendezvous/relay (o WebRTC) per collegarsi fuori dalla LAN senza aprire porte; la cifratura PAKE c'è già.
-7. **Controllare il telefono da PC** (Android come host): MediaProjection per lo schermo + servizio di accessibilità per l'input. Progetto a parte.
-8. **Firma del codice** su Windows (niente avviso SmartScreen) e pubblicazione su store (Play Store, Flathub).
+2. ~~**Blocca mouse e tastiera del PC remoto**~~ (Windows fatto il 27/10 con hook di basso livello, vedi `pre-commit.md`; Linux da fare) (richiesta del 26/10): interruttore nella barra del viewer che impedisce a chi sta davanti al PC remoto di muovere il mouse o scrivere mentre lo controlli (capita di contendersi il mouse con chi non sa che sei collegato). Va accompagnato da un avviso visibile sul PC remoto ("controllato da remoto, input bloccato") e si sblocca da solo quando la sessione finisce o cade. Fattibilità:
+   - **Windows**: `BlockInput` (lo usa anche AnyDesk); serve che NovaDesk giri con privilegi adeguati, e Ctrl+Alt+Canc lo annulla sempre (è voluto da Windows, è la via d'uscita).
+   - **Linux**: non c'è un'API standard. Con uinput/evdev si possono "prendere in esclusiva" tastiera e mouse fisici (`EVIOCGRAB`), ma serve il gruppo `input`; su GNOME Wayland da valutare se Mutter offre qualcosa.
+3. **Modalità privacy** (richiesta del 26/10): interruttore nella barra del viewer che oscura lo schermo del PC remoto per chi gli sta davanti, mentre tu continui a vederlo normalmente. Si abbina al blocco di mouse e tastiera (punto 2) e si disattiva da solo a fine sessione. Fattibilità:
+   - **Windows**: finestra nera a tutto schermo sempre in primo piano, esclusa dalla cattura con `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (Windows 10 2004 e successivi): il monitor mostra il nero, DXGI cattura il desktop sotto. È il metodo usato anche da altri programmi di controllo remoto.
+   - **Linux (GNOME Wayland)**: da studiare. Una finestra sopra a tutto verrebbe catturata anche lei; spegnere il monitor (risparmio energetico) rischia di fermare anche la cattura. Possibile che su Linux arrivi più tardi o con limiti.
+4. ~~**Rubrica connessioni**~~: fatta il 27/10 (vedi `pre-commit.md` finché non è committata), da provare nell'app vera e su Android. Richiesta originale (richiesta del 27/10): salvare un PC con un nome a scelta ("PC ufficio", "Mamma") e tenerlo fisso, separato dai recenti. Oggi i recenti (`devices.ts`) hanno solo indirizzo e credenziale e si fermano a 12, quindi i vecchi spariscono. Servono: rinomina, preferiti in cima, eliminazione, e la stessa cosa nell'app Android.
+5. **Scorciatoie di sistema** (menu nella barra fatto il 27/10, vedi `pre-commit.md`; resta la cattura diretta dei tasti nell'app desktop) (richiesta del 27/10): Win+D, Win+E, Alt+Tab, Win da solo... vengono intercettate dal PC locale e non arrivano al remoto. Due strade: un menu "Scorciatoie" nella barra del viewer (funziona ovunque, anche su Android e web) e, nell'app desktop, la cattura della tastiera a livello basso quando il viewer ha il fuoco (hook `WH_KEYBOARD_LL` su Windows; su Linux GNOME l'inibizione delle scorciatoie per finestra).
+6. **Scelta del monitor** con più schermi (oggi si cattura il principale).
+7. **Audio** dal PC remoto.
+8. **Codifica H.264** (hardware dove possibile) per ridurre la banda rispetto al JPEG.
+9. **Wayland non GNOME** (KDE, Sway): cattura e input via `xdg-desktop-portal` (ScreenCast + RemoteDesktop) invece del fallback lento.
+10. **Connessione via Internet**: rendezvous/relay (o WebRTC) per collegarsi fuori dalla LAN senza aprire porte; la cifratura PAKE c'è già.
+11. **Controllare il telefono da PC** (Android come host): MediaProjection per lo schermo + servizio di accessibilità per l'input. Progetto a parte.
+12. **Firma del codice** su Windows (niente avviso SmartScreen) e pubblicazione su store (Play Store, Flathub).

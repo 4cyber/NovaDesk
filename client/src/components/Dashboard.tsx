@@ -3,7 +3,7 @@ import type { FC, FormEvent, MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Copy, Check, RefreshCw, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole,
-  Download, LoaderCircle, Wifi
+  Download, LoaderCircle, Wifi, Star, Pencil, Plus, BookUser
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
 import type { SavedCredential } from '../secure/channel';
@@ -45,8 +45,17 @@ function formatId(id: string): string {
   return /\d/.test(id) ? id.replace(/-/g, ' ') : '··· ··· ···';
 }
 
+/** "host", "host:port" or a pasted URL; the port defaults to 7860. */
+function parseAddress(raw: string): { host: string; port: number } | null {
+  const cleaned = raw.trim().replace(/^(http|https|ws|wss):\/\//i, '').replace(/\/.*$/, '');
+  if (!cleaned) return null;
+  const [host, p] = cleaned.split(':');
+  if (!host) return null;
+  return { host, port: p ? parseInt(p, 10) || 7860 : 7860 };
+}
+
 function timeAgo(ts?: number): string {
-  if (!ts) return 'mai';
+  if (!ts) return 'mai collegato';
   const s = Math.round((Date.now() - ts) / 1000);
   if (s < 60) return 'adesso';
   const m = Math.round(s / 60);
@@ -189,23 +198,62 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     return () => clearInterval(timer);
   }, []);
 
-  const saveDevice = (host: string, port: number, name?: string) => {
-    const id = `${host}:${port}`;
-    const existing = recentDevices.find(d => d.id === id);
-    const device: SavedDevice = existing
-      ? { ...existing, name: name ?? existing.name, lastConnected: Date.now() }
-      : { id, name: name ?? `PC ${host}`, host, port, lastConnected: Date.now() };
-    const updated = [device, ...recentDevices.filter(d => d.id !== id)];
+  const updateDevices = (updated: SavedDevice[]) => {
     setRecentDevices(updated);
     storeDevices(updated);
   };
 
-  const removeDevice = (id: string, e: MouseEvent) => {
+  const saveDevice = (host: string, port: number, name?: string) => {
+    const id = `${host}:${port}`;
+    const existing = recentDevices.find(d => d.id === id);
+    const device: SavedDevice = existing
+      ? { ...existing, name: existing.named ? existing.name : name ?? existing.name, lastConnected: Date.now() }
+      : { id, name: name ?? `PC ${host}`, host, port, lastConnected: Date.now() };
+    updateDevices([device, ...recentDevices.filter(d => d.id !== id)]);
+  };
+
+  const removeDevice = (device: SavedDevice, e: MouseEvent) => {
     e.stopPropagation();
-    const updated = recentDevices.filter(d => d.id !== id);
-    setRecentDevices(updated);
-    storeDevices(updated);
-    onToast('Dispositivo rimosso', 'info');
+    updateDevices(recentDevices.filter(d => d.id !== device.id));
+    onToast(`${device.name} rimosso`, 'info');
+  };
+
+  const toggleFavorite = (device: SavedDevice, e: MouseEvent) => {
+    e.stopPropagation();
+    const favorite = !device.favorite;
+    updateDevices(recentDevices.map(d => (d.id === device.id ? { ...d, favorite } : d)));
+    onToast(favorite ? `${device.name} salvato in rubrica` : `${device.name} tolto dalla rubrica`, 'info');
+  };
+
+  // Address book: renaming in place, adding by hand
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newAddress, setNewAddress] = useState('');
+
+  const renameDevice = (id: string, name: string) => {
+    setEditingId(null);
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    updateDevices(recentDevices.map(d => (d.id === id ? { ...d, name: trimmed, named: true } : d)));
+  };
+
+  const addDevice = (e: FormEvent) => {
+    e.preventDefault();
+    const addr = parseAddress(newAddress);
+    if (!addr) {
+      onToast('Scrivi l\'indirizzo IP del PC (es. 192.168.1.50)', 'warning');
+      return;
+    }
+    const id = `${addr.host}:${addr.port}`;
+    const name = newName.trim() || `PC ${addr.host}`;
+    const existing = recentDevices.find(d => d.id === id);
+    const device: SavedDevice = { ...(existing ?? { id, ...addr }), name, named: !!newName.trim(), favorite: true };
+    updateDevices([device, ...recentDevices.filter(d => d.id !== id)]);
+    setAdding(false);
+    setNewName('');
+    setNewAddress('');
+    onToast(`${name} salvato in rubrica`, 'success');
   };
 
   /** Uses the typed password, or the fixed one remembered for this device. */
@@ -235,17 +283,8 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
       return;
     }
 
-    // Accept "host", "host:port" and pasted URLs
-    const cleaned = raw.replace(/^(http|https|ws|wss):\/\//i, '').replace(/\/.*$/, '');
-    let host = cleaned;
-    let port = 7860;
-    if (cleaned.includes(':')) {
-      const [h, p] = cleaned.split(':');
-      host = h;
-      port = parseInt(p, 10) || 7860;
-    }
-
-    connectTo(host, port);
+    const addr = parseAddress(raw);
+    if (addr) connectTo(addr.host, addr.port);
   };
 
   const addressOf = (d: { host: string; port: number }) => (d.port === 7860 ? d.host : `${d.host}:${d.port}`);
@@ -260,6 +299,80 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     const t = targetHost.trim();
     return t.includes(':') ? t : `${t}:7860`;
   })();
+
+  const savedDevices = recentDevices.filter(d => d.favorite).sort((a, b) => a.name.localeCompare(b.name));
+  const otherDevices = recentDevices.filter(d => !d.favorite);
+
+  const deviceCard = (device: SavedDevice) => (
+    <div
+      key={device.id}
+      className={`device-card${selectedId === device.id ? ' selected' : ''}`}
+      onClick={() => selectDevice(device)}
+    >
+      <div className="device-actions" onClick={(e) => e.stopPropagation()}>
+        <button
+          className={`icon-btn${device.favorite ? ' starred' : ''}`}
+          title={device.favorite ? 'Togli dalla rubrica' : 'Salva in rubrica'}
+          aria-label={device.favorite ? 'Togli dalla rubrica' : 'Salva in rubrica'}
+          onClick={(e) => toggleFavorite(device, e)}
+        >
+          <Star size={15} />
+        </button>
+        <button className="icon-btn" title="Rinomina" aria-label="Rinomina" onClick={() => setEditingId(device.id)}>
+          <Pencil size={15} />
+        </button>
+        <button className="icon-btn danger" title="Rimuovi" aria-label="Rimuovi" onClick={(e) => removeDevice(device, e)}>
+          <Trash2 size={15} />
+        </button>
+      </div>
+
+      <div className="device-top">
+        <div className="device-thumb">
+          <Monitor size={20} />
+        </div>
+        <div className="device-text">
+          {editingId === device.id ? (
+            <input
+              className="input device-rename"
+              defaultValue={device.name}
+              autoFocus
+              onFocus={(e) => e.target.select()}
+              onClick={(e) => e.stopPropagation()}
+              onBlur={(e) => renameDevice(device.id, e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') e.currentTarget.blur();
+                if (e.key === 'Escape') setEditingId(null);
+              }}
+            />
+          ) : (
+            <div className="device-name">{device.name}</div>
+          )}
+          <div className="device-addr">{addressOf(device)}</div>
+        </div>
+      </div>
+
+      <div className="device-bottom">
+        <span className="device-meta">
+          <Clock size={13} />
+          {timeAgo(device.lastConnected)}
+          {device.credential && (
+            <span className="device-saved" title="Password fissa salvata: ti colleghi senza scriverla">
+              <LockKeyhole size={13} />
+            </span>
+          )}
+        </span>
+        <button
+          className="btn btn-secondary btn-sm"
+          onClick={(e) => {
+            e.stopPropagation();
+            connectTo(device.host, device.port);
+          }}
+        >
+          Connetti
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="app-shell">
@@ -432,66 +545,67 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
             <section>
               <div className="section-head">
                 <h2 className="section-title">
-                  Dispositivi recenti
-                  {recentDevices.length > 0 && <span className="section-count">{recentDevices.length}</span>}
+                  Rubrica
+                  {savedDevices.length > 0 && <span className="section-count">{savedDevices.length}</span>}
+                </h2>
+                {!adding && (
+                  <button className="btn btn-secondary btn-sm" onClick={() => setAdding(true)}>
+                    <Plus size={14} />
+                    <span>Aggiungi</span>
+                  </button>
+                )}
+              </div>
+
+              {adding && (
+                <form className="device-add" onSubmit={addDevice}>
+                  <input
+                    className="input"
+                    placeholder="Nome (es. PC ufficio)"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    autoFocus
+                  />
+                  <input
+                    className="input mono"
+                    placeholder="Indirizzo (es. 192.168.1.50)"
+                    value={newAddress}
+                    onChange={(e) => setNewAddress(e.target.value)}
+                  />
+                  <div className="device-add-actions">
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAdding(false)}>Annulla</button>
+                    <button type="submit" className="btn btn-primary btn-sm">Salva</button>
+                  </div>
+                </form>
+              )}
+
+              {savedDevices.length === 0 ? (
+                !adding && (
+                  <div className="lan-empty">
+                    <BookUser size={15} />
+                    <span>Tocca la stella su un PC recente, o "Aggiungi", per tenerlo qui con un nome a tua scelta.</span>
+                  </div>
+                )
+              ) : (
+                <div className="device-grid">{savedDevices.map(deviceCard)}</div>
+              )}
+            </section>
+
+            <section>
+              <div className="section-head">
+                <h2 className="section-title">
+                  Recenti
+                  {otherDevices.length > 0 && <span className="section-count">{otherDevices.length}</span>}
                 </h2>
               </div>
 
-              {recentDevices.length === 0 ? (
+              {otherDevices.length === 0 ? (
                 <div className="empty-state">
                   <Plug size={22} />
                   <strong>Nessun dispositivo recente</strong>
                   <span>I computer a cui ti colleghi compariranno qui.</span>
                 </div>
               ) : (
-                <div className="device-grid">
-                  {recentDevices.map(device => (
-                    <div
-                      key={device.id}
-                      className={`device-card${selectedId === device.id ? ' selected' : ''}`}
-                      onClick={() => selectDevice(device)}
-                    >
-                      <button
-                        className="icon-btn danger device-remove"
-                        title="Rimuovi dai recenti"
-                        onClick={(e) => removeDevice(device.id, e)}
-                      >
-                        <Trash2 size={15} />
-                      </button>
-
-                      <div className="device-top">
-                        <div className="device-thumb">
-                          <Monitor size={20} />
-                        </div>
-                        <div className="device-text">
-                          <div className="device-name">{device.name}</div>
-                          <div className="device-addr">{device.host}:{device.port}</div>
-                        </div>
-                      </div>
-
-                      <div className="device-bottom">
-                        <span className="device-meta">
-                          <Clock size={13} />
-                          {timeAgo(device.lastConnected)}
-                          {device.credential && (
-                            <span className="device-saved" title="Password fissa salvata: ti colleghi senza scriverla">
-                              <LockKeyhole size={13} />
-                            </span>
-                          )}
-                        </span>
-                        <button
-                          className="btn btn-secondary btn-sm"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            connectTo(device.host, device.port);
-                          }}
-                        >
-                          Connetti
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <div className="device-grid">{otherDevices.map(deviceCard)}</div>
               )}
             </section>
           </div>

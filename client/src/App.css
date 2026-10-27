@@ -528,16 +528,87 @@ button {
   color: var(--accent-text);
 }
 
-.device-remove {
+.device-actions {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 2px;
+}
+
+/* Shown on hover; the star stays visible on saved devices */
+.device-actions .icon-btn {
+  width: 28px;
+  height: 28px;
   opacity: 0;
 }
 
-.device-card:hover .device-remove,
-.device-remove:focus-visible {
+.device-card:hover .device-actions .icon-btn,
+.device-actions .icon-btn:focus-visible,
+.device-actions .icon-btn.starred {
   opacity: 1;
+}
+
+.icon-btn.starred {
+  color: #f5b43c;
+}
+
+.icon-btn.starred svg {
+  fill: currentColor;
+}
+
+.device-card:hover .device-actions {
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.device-card .device-text {
+  padding-right: 28px;
+}
+
+/* Touch screens have no hover: actions always visible */
+@media (hover: none) {
+  .device-actions .icon-btn {
+    opacity: 1;
+  }
+
+  .device-card .device-text {
+    padding-right: 88px;
+  }
+}
+
+.device-rename {
+  height: 30px;
+  width: 100%;
+  padding: 0 8px;
+  font-weight: 600;
+}
+
+.device-add {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.device-add-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 640px) {
+  .device-add {
+    grid-template-columns: 1fr;
+  }
+
+  .device-add-actions {
+    justify-content: flex-end;
+  }
 }
 
 .empty-state {
@@ -1094,6 +1165,50 @@ button {
   color: #ff8a94;
 }
 
+/* Shortcuts menu, opening under its toolbar button */
+.hud-menu-wrap {
+  position: relative;
+}
+
+.hud-menu {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 250px;
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+  border-radius: 12px;
+  background: rgba(22, 25, 32, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.hud-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #dbe2f0;
+  font-size: 13px;
+  text-align: left;
+}
+
+.hud-menu-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.hud-menu-item kbd {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #8f98aa;
+}
+
 .hud-btn.danger:hover {
   background: rgba(240, 82, 95, 0.2);
   color: #fff;
@@ -1223,6 +1338,21 @@ button {
   color: #dbe2f0;
   font-size: 13px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.desk-banner {
+  top: calc(64px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-color: rgba(245, 180, 60, 0.35);
+  line-height: 1.4;
+}
+
+.desk-banner svg {
+  flex-shrink: 0;
+  color: #f5b43c;
 }
 
 /* File manager (FileManager.tsx), over the remote screen */

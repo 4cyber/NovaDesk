@@ -17,6 +17,9 @@ struct Incoming {
     file: std::fs::File,
     part: PathBuf,
     dest: PathBuf,
+    /// Size announced by the host: anything else is a broken transfer.
+    size: u64,
+    written: u64,
 }
 
 /// Files being received, by token.
@@ -78,9 +81,9 @@ pub async fn local_mkdirs(dir: String, rels: Vec<String>) -> Result<(), String> 
     Ok(())
 }
 
-/// Starts receiving `rel` into `dir`; the file keeps a temporary name until complete.
+/// Starts receiving `rel` (`size` bytes) into `dir`; the file keeps a temporary name until complete.
 #[tauri::command]
-pub async fn local_write_begin(writes: State<'_, LocalWrites>, dir: String, rel: String) -> Result<u32, String> {
+pub async fn local_write_begin(writes: State<'_, LocalWrites>, dir: String, rel: String, size: u64) -> Result<u32, String> {
     let rel = safe_relative(&rel).ok_or("Nome di file non valido")?;
     let dest = target_dir(&dir)?.join(rel);
     if let Some(parent) = dest.parent() {
@@ -94,7 +97,7 @@ pub async fn local_write_begin(writes: State<'_, LocalWrites>, dir: String, rel:
         *next += 1;
         *next
     };
-    writes.open.lock().unwrap().insert(token, Incoming { file, part, dest });
+    writes.open.lock().unwrap().insert(token, Incoming { file, part, dest, size, written: 0 });
     Ok(token)
 }
 
@@ -110,19 +113,28 @@ pub async fn local_write(writes: State<'_, LocalWrites>, request: Request<'_>) -
     let InvokeBody::Raw(data) = request.body() else { return Err("Dati non validi".into()) };
     let mut open = writes.open.lock().unwrap();
     let incoming = open.get_mut(&token).ok_or("Trasferimento sconosciuto")?;
-    incoming.file.write_all(data).map_err(|e| format!("Errore di scrittura: {}", e))
+    if incoming.written + data.len() as u64 > incoming.size {
+        return Err(format!("File più grande del previsto ({} byte)", incoming.size));
+    }
+    incoming.file.write_all(data).map_err(|e| format!("Errore di scrittura: {}", e))?;
+    incoming.written += data.len() as u64;
+    Ok(())
 }
 
 /// Completes (`ok`) or discards the file; returns where it was saved.
 #[tauri::command]
 pub async fn local_write_end(writes: State<'_, LocalWrites>, token: u32, ok: bool) -> Result<String, String> {
     let incoming = writes.open.lock().unwrap().remove(&token).ok_or("Trasferimento sconosciuto")?;
-    let Incoming { file, part, dest } = incoming;
+    let Incoming { file, part, dest, size, written } = incoming;
     let flushed = file.sync_all();
     drop(file);
-    if !ok || flushed.is_err() {
+    if !ok || flushed.is_err() || written != size {
         let _ = std::fs::remove_file(&part);
-        return flushed.map(|_| String::new()).map_err(|e| e.to_string());
+        flushed.map_err(|e| e.to_string())?;
+        if ok {
+            return Err(format!("File incompleto ({} di {} byte)", written, size));
+        }
+        return Ok(String::new());
     }
     let dest = if dest.exists() { unique_path(&dest) } else { dest };
     std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;

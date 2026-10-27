@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import type { DragEvent, FC, FormEvent, MouseEvent, WheelEvent, TouchEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Maximize2, Minimize2, X, MousePointer2, Hand, ShieldAlert, Command,
-  Pin, PinOff, LoaderCircle, Keyboard, FolderOpen, ClipboardCopy
+  Pin, PinOff, LoaderCircle, Keyboard, FolderOpen, ClipboardCopy, Lock
 } from 'lucide-react';
 import { TouchMode } from '../types';
 import { createDecoders } from '../frameDecoder';
@@ -42,6 +42,10 @@ const DESKTOP_APP = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in wi
 const CLIPBOARD_POLL_MS = 500;
 /** Files copied on the remote PC up to this size are fetched right away, ready to paste here. */
 const AUTO_FETCH_BYTES = 20 * 1024 * 1024;
+/** Pings tell the host the viewer is alive; the same timer checks the host. */
+const WATCH_INTERVAL_MS = 2000;
+/** Hosts send `host_status` every 2 s: this long without any message, the link is dead. */
+const HOST_SILENCE_MS = 10000;
 
 /** Files copied on the remote PC (`clipboard_files` message). */
 interface RemoteCopy {
@@ -55,6 +59,27 @@ const copyLabel = (c: RemoteCopy) => (c.files.length === 1 ? c.files[0].name : `
 const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 
 /** Keys of the on-screen keyboard sent as key presses (text and Backspace go through the field). */
+/** A key as the host expects it: DOM `code` and `key`. */
+type ComboKey = [code: string, key: string];
+const WIN: ComboKey = ['MetaLeft', 'Meta'];
+const ALT: ComboKey = ['AltLeft', 'Alt'];
+const CTRL: ComboKey = ['ControlLeft', 'Control'];
+const SHIFT: ComboKey = ['ShiftLeft', 'Shift'];
+const letter = (c: string): ComboKey => [`Key${c.toUpperCase()}`, c];
+
+/** Combinations this computer would catch for itself: sent from the toolbar menu. */
+const SHORTCUTS: { label: string; keys: string; combo: ComboKey[] }[] = [
+  { label: 'Menu Start', keys: 'Win', combo: [WIN] },
+  { label: 'Mostra desktop', keys: 'Win+D', combo: [WIN, letter('d')] },
+  { label: 'Esplora file', keys: 'Win+E', combo: [WIN, letter('e')] },
+  { label: 'Esegui', keys: 'Win+R', combo: [WIN, letter('r')] },
+  { label: 'Impostazioni', keys: 'Win+I', combo: [WIN, letter('i')] },
+  { label: 'Cambia finestra', keys: 'Alt+Tab', combo: [ALT, ['Tab', 'Tab']] },
+  { label: 'Chiudi finestra', keys: 'Alt+F4', combo: [ALT, ['F4', 'F4']] },
+  { label: 'Gestione attività', keys: 'Ctrl+Maiusc+Esc', combo: [CTRL, SHIFT, ['Escape', 'Escape']] },
+  { label: 'Cattura schermata', keys: 'Win+Maiusc+S', combo: [WIN, SHIFT, letter('s')] },
+];
+
 const SOFT_KEYS = ['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete', 'Home', 'End'];
 
 export const RemoteViewer: FC<RemoteViewerProps> = ({
@@ -86,6 +111,11 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
   const [quality, setQuality] = useState<Quality>('balanced');
   const [fps, setFps] = useState(0);
+  /** UAC prompt or lock screen on the remote PC: the image is frozen until someone answers there. */
+  const [protectedDesktop, setProtectedDesktop] = useState(false);
+  /** Physical mouse and keyboard of the remote PC blocked (`block_input`). */
+  const [inputBlocked, setInputBlocked] = useState(false);
+  const inputBlockedRef = useRef(false);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number } | null>(null);
   const [hudVisible, setHudVisible] = useState(true);
   const [hudPinned, setHudPinned] = useState(false);
@@ -232,6 +262,16 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     onToast(`Inviato ${label}`, 'info');
   };
 
+  // Shortcuts menu. Combos travel as plain key presses: hosts of any version understand them
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const shortcutsRef = useRef<HTMLDivElement | null>(null);
+  const sendShortcut = (s: (typeof SHORTCUTS)[number]) => {
+    setShortcutsOpen(false);
+    for (const [code, key] of s.combo) sendWs({ type: 'key_down', code, key });
+    for (const [code, key] of [...s.combo].reverse()) sendWs({ type: 'key_up', code, key });
+    onToast(`Inviato ${s.keys}`, 'info');
+  };
+
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
       containerRef.current?.requestFullscreen().catch(() => {});
@@ -251,6 +291,17 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     setHudVisible(true);
     if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
   }, []);
+
+  useEffect(() => {
+    if (!shortcutsOpen) return;
+    // The toolbar holding the menu stays up while it is open
+    keepHud();
+    const close = (e: PointerEvent) => {
+      if (!shortcutsRef.current?.contains(e.target as Node)) setShortcutsOpen(false);
+    };
+    document.addEventListener('pointerdown', close);
+    return () => document.removeEventListener('pointerdown', close);
+  }, [shortcutsOpen, keepHud]);
 
   // Revealed from the top edge: hides again unless the pointer moves onto it
   const revealHud = useCallback(() => {
@@ -273,6 +324,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     let closedByUs = false;
     let authFailed = false;
     let firstFrame = true;
+    // Hosts that send `host_status` can be timed out; older ones stay quiet on a still screen
+    let hostBeats = false;
+    let lastMessageAt = performance.now();
 
     // Up to two frames decode at once (the host keeps at most two in flight);
     // a frame arriving while all decoders are busy waits, replacing any older
@@ -314,6 +368,27 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         }
       },
       onJson: msg => {
+        if (msg?.type === 'host_status') {
+          hostBeats = true;
+          setProtectedDesktop(!!msg.protected_desktop);
+          const blocked = !!msg.input_blocked;
+          // Ended over there: Ctrl+Alt+Canc, lock screen or UAC prompt
+          if (inputBlockedRef.current && !blocked) {
+            onToastRef.current('Mouse e tastiera del PC remoto sono di nuovo sbloccati', 'info');
+          }
+          inputBlockedRef.current = blocked;
+          setInputBlocked(blocked);
+          return;
+        }
+        if (msg?.type === 'input_block') {
+          inputBlockedRef.current = !!msg.enabled;
+          setInputBlocked(!!msg.enabled);
+          if (msg.error) onToastRef.current(msg.error, 'warning');
+          else onToastRef.current(msg.enabled
+            ? 'Mouse e tastiera del PC remoto bloccati: chi è lì può sbloccarli con Ctrl+Alt+Canc'
+            : 'Mouse e tastiera del PC remoto sbloccati', 'info');
+          return;
+        }
         if (transfers?.handleJson(msg)) return;
         if (msg?.type === 'clipboard_files' && DESKTOP_APP) {
           const copy = msg as RemoteCopy;
@@ -385,7 +460,34 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
     // The host starts the key exchange (hello) as soon as the socket opens
     ws.onopen = () => setPhase('authenticating');
-    ws.onmessage = (event) => channel.receive(event.data);
+    ws.onmessage = (event) => {
+      lastMessageAt = performance.now();
+      channel.receive(event.data);
+    };
+
+    let lastTick = performance.now();
+    const watchTimer = setInterval(() => {
+      const now = performance.now();
+      // Timers were suspended (app in background): the silence is ours, not the host's
+      if (now - lastTick > WATCH_INTERVAL_MS * 2) lastMessageAt = now;
+      lastTick = now;
+      // No frames: the counter drops to 0 instead of keeping the last value
+      if (now - lastFpsUpdateRef.current >= WATCH_INTERVAL_MS) {
+        setFps(0);
+        frameCountRef.current = 0;
+        lastFpsUpdateRef.current = now;
+      }
+      if (channel.ready && ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'ping' });
+      if (hostBeats && now - lastMessageAt > HOST_SILENCE_MS) {
+        // On a dead link the socket can stay "closing" for minutes: leave now
+        closedByUs = true;
+        clearInterval(watchTimer);
+        stopClipboard();
+        ws.close();
+        onToastRef.current(`Il PC remoto non risponde da ${HOST_SILENCE_MS / 1000} secondi: connessione chiusa`, 'warning');
+        onDisconnectRef.current();
+      }
+    }, WATCH_INTERVAL_MS);
 
     function onFrame(data: ArrayBuffer) {
       {
@@ -415,6 +517,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
     ws.onclose = () => {
       stopClipboard();
+      clearInterval(watchTimer);
       if (closedByUs) return;
       if (!firstFrame && !authFailed) {
         onToastRef.current('Sessione remota terminata', 'info');
@@ -425,6 +528,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     return () => {
       closedByUs = true;
       stopClipboard();
+      clearInterval(watchTimer);
       transfers?.dispose();
       decoders.forEach(d => d.dispose());
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -903,11 +1007,39 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           <button className="hud-btn" title="Trasferimento file" aria-label="Trasferimento file" onClick={() => setFilesOpen(true)}>
             <FolderOpen size={16} />
           </button>
-          <button className="hud-btn" title="Tasto Windows / Super" onClick={() => sendSpecialKey('windows', 'tasto Super')}>
-            <Command size={16} />
-          </button>
+          <div className="hud-menu-wrap" ref={shortcutsRef}>
+            <button
+              className={`hud-btn${shortcutsOpen ? ' active' : ''}`}
+              title="Scorciatoie (Win+D, Alt+Tab…)"
+              aria-label="Scorciatoie"
+              aria-haspopup="menu"
+              aria-expanded={shortcutsOpen}
+              onClick={() => setShortcutsOpen(o => !o)}
+            >
+              <Command size={16} />
+            </button>
+            {shortcutsOpen && (
+              <div className="hud-menu" role="menu">
+                {SHORTCUTS.map(s => (
+                  <button key={s.keys} role="menuitem" className="hud-menu-item" onClick={() => sendShortcut(s)}>
+                    <span>{s.label}</span>
+                    <kbd>{s.keys}</kbd>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <button className="hud-btn" title="Invia Ctrl+Alt+Canc" onClick={() => sendSpecialKey('ctrl_alt_del', 'Ctrl+Alt+Canc')}>
             <ShieldAlert size={16} />
+          </button>
+          <button
+            className={`hud-btn${inputBlocked ? ' active' : ''}`}
+            title={inputBlocked ? 'Sblocca mouse e tastiera del PC remoto' : 'Blocca mouse e tastiera del PC remoto'}
+            aria-label={inputBlocked ? 'Sblocca mouse e tastiera del PC remoto' : 'Blocca mouse e tastiera del PC remoto'}
+            aria-pressed={inputBlocked}
+            onClick={() => sendWs({ type: 'block_input', enabled: !inputBlocked })}
+          >
+            <Lock size={16} />
           </button>
           <button className="hud-btn" title={isFullscreen ? 'Esci da schermo intero' : 'Schermo intero'} onClick={toggleFullscreen}>
             {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
@@ -940,6 +1072,16 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             <span>{fetchingCopy ? 'Copia in corso…' : 'Copia anche qui'}</span>
           </button>
           <button className="icon-btn" title="Ignora" aria-label="Ignora" onClick={() => setRemoteCopy(null)}><X size={15} /></button>
+        </div>
+      )}
+
+      {protectedDesktop && phase === 'live' && (
+        <div className="copy-banner desk-banner" role="status">
+          <ShieldAlert size={16} />
+          <span>
+            Sul PC remoto c'è una richiesta di amministratore o la schermata di blocco: Windows non permette
+            a NovaDesk di vederla né di controllarla. Deve rispondere qualcuno davanti al PC.
+          </span>
         </div>
       )}
 

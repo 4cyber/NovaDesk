@@ -24,8 +24,8 @@ export function localSink(dir: string): DownloadSink {
   let token = 0;
   return {
     mkdirs: dirs => invoke('local_mkdirs', { dir, rels: dirs }),
-    begin: async rel => {
-      token = await invoke<number>('local_write_begin', { dir, rel });
+    begin: async (rel, size) => {
+      token = await invoke<number>('local_write_begin', { dir, rel, size });
     },
     write: data => invoke('local_write', data, { headers: { 'x-token': String(token) } }),
     end: async ok => {
