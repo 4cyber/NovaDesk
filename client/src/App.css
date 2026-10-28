@@ -1644,3 +1644,57 @@ button {
     grid-template-columns: 16px minmax(0, 1fr) 60px 70px 28px;
   }
 }
+
+/* Someone is controlling this PC: warning colours instead of the accent */
+.session-banner {
+  border-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: var(--warning);
+}
+
+.access-log {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+}
+
+.access-entry {
+  display: grid;
+  grid-template-columns: 14px auto auto 1fr;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: var(--text-muted);
+}
+
+.access-entry .access-what {
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.access-entry.wrong_password .access-what,
+.access-entry.locked_out .access-what {
+  color: var(--danger);
+}
+
+.access-entry.active {
+  background: var(--accent-soft);
+}
+
+@media (max-width: 520px) {
+  .access-entry {
+    grid-template-columns: 14px 1fr;
+  }
+  .access-entry .access-ip,
+  .access-entry .access-what {
+    grid-column: 2;
+  }
+}

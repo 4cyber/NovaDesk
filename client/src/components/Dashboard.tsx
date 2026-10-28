@@ -10,6 +10,7 @@ import type { SavedCredential } from '../secure/channel';
 import { loadDevices, storeDevices } from '../devices';
 import { Header } from './Header';
 import { Settings } from './Settings';
+import { ActiveSessions } from './ActiveSessions';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 /** The mobile app is a viewer only: no host server, settings, updates or mDNS there. */
@@ -101,6 +102,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   });
   const [isServerRunning, setIsServerRunning] = useState(false);
   const [recentDevices, setRecentDevices] = useState<SavedDevice[]>(loadDevices);
+  const [controlledBy, setControlledBy] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [unattended, setUnattended] = useState(false);
 
@@ -378,6 +380,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     <div className="app-shell">
       <Header
         hostActive={MOBILE_APP ? undefined : isServerRunning}
+        controlledBy={controlledBy}
         onOpenSettings={DESKTOP_APP ? () => setSettingsOpen(true) : undefined}
       />
 
@@ -432,6 +435,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
 
         <main className="main">
           <div className="main-inner">
+            {DESKTOP_APP && <ActiveSessions onToast={onToast} onCount={setControlledBy} />}
             {update && (
               <div className="update-banner" role="status">
                 <Download size={18} />

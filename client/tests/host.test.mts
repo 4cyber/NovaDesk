@@ -1,0 +1,254 @@
+/**
+ * Protocol tests against the real host: starts `novadesk --server` (debug
+ * build, no display needed) on a free port with its own config folder, and
+ * talks to it with the same code the viewer uses (secure/channel.ts, transfers.ts).
+ *
+ *   npm run test:host        (builds the host first; Linux)
+ *
+ * NOVADESK_BIN overrides the host executable.
+ */
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { SecureChannel, _testVector } from '../src/secure/channel.ts';
+import { TransferClient, type DownloadSink } from '../src/transfers.ts';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const BIN = process.env.NOVADESK_BIN ?? join(here, '../src-tauri/target/debug/client');
+const PASSWORD = 'prova-host-1234';
+
+let host: ChildProcess;
+let port = 0;
+let root = '';
+let hostLog = '';
+
+const freePort = () =>
+  new Promise<number>(resolve => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const p = (srv.address() as { port: number }).port;
+      srv.close(() => resolve(p));
+    });
+  });
+
+before(async () => {
+  root = mkdtempSync(join(tmpdir(), 'novadesk-host-test-'));
+  port = await freePort();
+  const env = { ...process.env, XDG_CONFIG_HOME: join(root, 'config'), XDG_SESSION_TYPE: 'tty' };
+  delete env.DISPLAY;
+  delete env.WAYLAND_DISPLAY;
+  host = spawn(BIN, ['--server', '--port', String(port), '--password', PASSWORD], { env });
+  host.stdout?.on('data', d => (hostLog += d));
+  host.stderr?.on('data', d => (hostLog += d));
+  for (let i = 0; i < 100; i++) {
+    if (hostLog.includes('In ascolto')) return;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw new Error(`L'host non è partito:\n${hostLog}`);
+});
+
+after(() => {
+  host?.kill();
+  if (root) rmSync(root, { recursive: true, force: true });
+});
+
+interface Session {
+  ws: WebSocket;
+  channel: SecureChannel;
+  transfers: TransferClient;
+  messages: any[];
+  /** Resolves with the first JSON message matching `pred` (also one already received). */
+  next(pred: (m: any) => boolean, timeoutMs?: number): Promise<any>;
+  closed: Promise<void>;
+}
+
+/** Connects and authenticates; rejects with the host's message if refused. */
+function connect(password: string): Promise<Session> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    ws.binaryType = 'arraybuffer';
+    const messages: any[] = [];
+    const waiters: { pred: (m: any) => boolean; resolve: (m: any) => void }[] = [];
+    let transfers: TransferClient;
+    const closed = new Promise<void>(r => ws.addEventListener('close', () => r()));
+    const channel = new SecureChannel(password, {
+      send: d => ws.send(d),
+      onReady() {},
+      onFrame() {
+        channel.sendJson({ type: 'ack' });
+      },
+      onFile: (id, data) => transfers.handleFile(id, data),
+      onJson(m) {
+        messages.push(m);
+        transfers.handleJson(m);
+        for (const w of [...waiters]) {
+          if (w.pred(m)) {
+            waiters.splice(waiters.indexOf(w), 1);
+            w.resolve(m);
+          }
+        }
+        if (m.type === 'auth_result' && m.success) resolve(session);
+      },
+      onFailure: message => reject(new Error(message)),
+    });
+    transfers = new TransferClient(channel, () => ws.bufferedAmount);
+    const session: Session = {
+      ws,
+      channel,
+      transfers,
+      messages,
+      closed,
+      next(pred, timeoutMs = 5000) {
+        const found = messages.find(pred);
+        if (found) return Promise.resolve(found);
+        return new Promise((res, rej) => {
+          waiters.push({ pred, resolve: res });
+          setTimeout(() => rej(new Error('Nessuna risposta dall\'host')), timeoutMs);
+        });
+      },
+    };
+    ws.onmessage = e => channel.receive(e.data);
+    ws.onclose = () => reject(new Error('connessione chiusa'));
+  });
+}
+
+/** Opens a raw socket and waits for the host's `hello`. */
+async function rawSocket(): Promise<{ ws: WebSocket; closed: Promise<void>; next: () => Promise<any> }> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  const queue: any[] = [];
+  let wake: (() => void) | null = null;
+  ws.onmessage = e => {
+    queue.push(JSON.parse(e.data));
+    wake?.();
+  };
+  const closed = new Promise<void>(r => ws.addEventListener('close', () => r()));
+  await new Promise(r => ws.addEventListener('open', r));
+  const next = async () => {
+    while (!queue.length) await new Promise<void>(r => (wake = r));
+    return queue.shift();
+  };
+  assert.equal((await next()).type, 'hello');
+  return { ws, closed, next };
+}
+
+const sha256 = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
+
+test('il generatore CPace coincide con quello di Rust', () => {
+  // GENERATOR_VECTOR in src-tauri/src/secure.rs
+  assert.equal(_testVector(), 'uovhn9Fc5hprmCeZZsbfD2EsmLfdlk4OZbV7MbO1dF4=');
+});
+
+test('password errata rifiutata', async () => {
+  await assert.rejects(connect('sbagliata'), /Password non valida/);
+});
+
+test('i viewer con il vecchio protocollo in chiaro vengono respinti', async () => {
+  const { ws, next } = await rawSocket();
+  ws.send(JSON.stringify({ type: 'auth', password: PASSWORD }));
+  const reply = await next();
+  assert.equal(reply.success, false);
+  assert.match(reply.message, /non compatibile/);
+});
+
+test('un messaggio enorme prima della password chiude la connessione', async () => {
+  const { ws, closed } = await rawSocket();
+  ws.send('x'.repeat(10_000));
+  await closed;
+});
+
+test('auth_result con versione, funzioni e monitor; scelta del monitor', async () => {
+  const s = await connect(PASSWORD);
+  const auth = s.messages.find(m => m.type === 'auth_result');
+  assert.match(auth.version, /^\d+\.\d+\.\d+$/);
+  assert.ok(auth.features.includes('files_sha256'));
+  assert.ok(auth.features.includes('monitors'));
+  assert.ok(auth.monitors.length >= 1);
+  s.channel.sendJson({ type: 'select_monitor', index: 99 });
+  const reply = await s.next(m => m.type === 'monitor');
+  assert.equal(reply.index, auth.monitor);
+  s.ws.close();
+  await s.closed;
+});
+
+test('file: invio al PC remoto e ricezione con SHA-256', async () => {
+  const s = await connect(PASSWORD);
+  const dir = join(root, 'scambio');
+  mkdirSync(dir);
+  const content = new Uint8Array(randomBytes(700_000)); // più pezzi da 192 KB
+  const upload = await s.transfers.upload('prova', {
+    dirs: ['cartella'],
+    files: [{ rel: 'cartella/dati.bin', size: content.length, read: async (o, l) => content.slice(o, o + l) }],
+  }, dir);
+  assert.equal(upload.status, 'done', upload.error);
+  const saved = join(dir, 'cartella', 'dati.bin');
+  assert.equal(sha256(readFileSync(saved)), sha256(content));
+
+  const received: Uint8Array[] = [];
+  let hostHash: string | undefined;
+  const sink: DownloadSink = {
+    mkdirs: async () => {},
+    begin: async () => {},
+    write: async d => {
+      received.push(d);
+    },
+    end: async (_ok, hash) => {
+      hostHash = hash;
+    },
+  };
+  const download = await s.transfers.download('prova', [saved], sink);
+  assert.equal(download.status, 'done', download.error);
+  const all = Buffer.concat(received);
+  assert.equal(sha256(all), sha256(content));
+  assert.equal(hostHash, sha256(content));
+  s.ws.close();
+  await s.closed;
+});
+
+test('blocco input e oscuramento: risposta chiara dove non sono supportati', async t => {
+  if (process.platform === 'win32') return t.skip('su Windows sono supportati');
+  const s = await connect(PASSWORD);
+  s.channel.sendJson({ type: 'block_input', enabled: true });
+  s.channel.sendJson({ type: 'privacy', enabled: true });
+  const block = await s.next(m => m.type === 'input_block');
+  const privacy = await s.next(m => m.type === 'privacy');
+  assert.equal(block.enabled, false);
+  assert.match(block.error, /solo con il PC remoto Windows/);
+  assert.equal(privacy.enabled, false);
+  assert.match(privacy.error, /solo con il PC remoto Windows/);
+  s.ws.close();
+  await s.closed;
+});
+
+// Last: it locks this address out for a minute
+test('troppi tentativi: indirizzo bloccato, tutto nel registro accessi', async () => {
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(connect('ancora-sbagliata'), /Password non valida/);
+  }
+  await assert.rejects(connect(PASSWORD), /Troppi tentativi/);
+
+  const logFile = join(root, 'config', 'novadesk', 'access-log.json');
+  assert.ok(existsSync(logFile), 'registro non salvato');
+  const log: any[] = JSON.parse(readFileSync(logFile, 'utf8'));
+  const outcomes = new Set(log.map(e => e.outcome));
+  assert.ok(outcomes.has('wrong_password') && outcomes.has('locked_out') && outcomes.has('connected'));
+  const sessions = log.filter(e => e.outcome === 'connected');
+  assert.ok(sessions.every(e => e.end && e.credential === 'temporary'), 'sessioni senza fine o con la password sbagliata');
+  const wrong = log.filter(e => e.outcome === 'wrong_password').reduce((n, e) => n + e.count, 0);
+  assert.equal(wrong, 6);
+});
+
+// Keeps a temp file out of the way if a test failed half-way
+process.on('exit', () => {
+  if (root && existsSync(root)) {
+    try {
+      writeFileSync(join(root, 'host.log'), hostLog);
+    } catch {}
+  }
+});

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import type { FC, FormEvent, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi } from 'lucide-react';
+import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi, ShieldCheck, History } from 'lucide-react';
+import { AccessEntry, clearAccessLog, describeEntry, formatTime, getAccessLog } from '../accessLog';
 
 interface SettingsProps {
   onClose: () => void;
@@ -17,9 +18,20 @@ interface SettingsView {
   unattended_enabled: boolean;
   lan_visible: boolean;
   tray_available: boolean;
+  unattended_strong: boolean;
+}
+
+/** Windows system service (`service/` in the repo). */
+interface SystemServiceView {
+  supported: boolean;
+  available: boolean;
+  installed: boolean;
+  running: boolean;
 }
 
 const MIN_PASSWORD_LEN = 8;
+/** With the system service on (must match settings.rs). */
+const MIN_SERVICE_PASSWORD_LEN = 12;
 
 const Switch: FC<{ checked: boolean; disabled?: boolean; onChange: (v: boolean) => void; label: string }> = ({
   checked, disabled, onChange, label
@@ -57,12 +69,20 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
   const [confirm, setConfirm] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [service, setService] = useState<SystemServiceView | null>(null);
+  const [serviceBusy, setServiceBusy] = useState(false);
+  const [accessLog, setAccessLog] = useState<AccessEntry[] | null>(null);
+  const [showAllLog, setShowAllLog] = useState(false);
 
   useEffect(() => {
     invoke<SettingsView>('get_settings')
       .then(setSettings)
       .catch(() => onToast('Impossibile leggere le impostazioni', 'warning'));
+    invoke<SystemServiceView>('get_system_service').then(setService).catch(() => {});
+    getAccessLog().then(setAccessLog).catch(() => setAccessLog([]));
   }, [onToast]);
+
+  const minPasswordLen = service?.installed ? MIN_SERVICE_PASSWORD_LEN : MIN_PASSWORD_LEN;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -94,8 +114,8 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
 
   const savePassword = async (e: FormEvent) => {
     e.preventDefault();
-    if (password.length < MIN_PASSWORD_LEN) {
-      onToast(`La password deve avere almeno ${MIN_PASSWORD_LEN} caratteri`, 'warning');
+    if ([...password].length < minPasswordLen) {
+      onToast(`La password deve avere almeno ${minPasswordLen} caratteri`, 'warning');
       return;
     }
     if (password !== confirm) {
@@ -105,7 +125,8 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
     setSaving(true);
     try {
       await invoke('set_unattended_password', { password });
-      setSettings(s => (s ? { ...s, unattended_enabled: true } : s));
+      const strong = [...password].length >= MIN_SERVICE_PASSWORD_LEN;
+      setSettings(s => (s ? { ...s, unattended_enabled: true, unattended_strong: strong } : s));
       onUnattendedChange(true);
       setEditingPassword(false);
       setPassword('');
@@ -121,13 +142,34 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
   const removePassword = async () => {
     try {
       await invoke('set_unattended_password', { password: null });
-      setSettings(s => (s ? { ...s, unattended_enabled: false } : s));
+      setSettings(s => (s ? { ...s, unattended_enabled: false, unattended_strong: false } : s));
       onUnattendedChange(false);
       onToast('Accesso non presidiato disattivato', 'info');
     } catch (err) {
       onToast(String(err), 'warning');
     }
   };
+
+  const toggleService = async (enabled: boolean) => {
+    setServiceBusy(true);
+    try {
+      setService(await invoke<SystemServiceView>('set_system_service', { enabled }));
+      onToast(enabled ? 'Servizio di sistema attivo' : 'Servizio di sistema rimosso', enabled ? 'success' : 'info');
+    } catch (err) {
+      onToast(String(err), 'warning');
+    } finally {
+      setServiceBusy(false);
+    }
+  };
+
+  const serviceDescription = !service
+    ? ''
+    : !service.available
+      ? 'Richiede NovaDesk installato per tutti gli utenti (in Programmi). Reinstallalo con l\'installer.'
+      : service.installed && !service.running
+        ? 'Installato ma fermo: riattivalo o controllalo in Servizi di Windows.'
+        : 'Chi si collega vede e controlla anche la richiesta di amministratore (UAC), la schermata di blocco e le finestre aperte come amministratore; Ctrl+Alt+Canc funziona. '
+          + `Serve una password fissa di almeno ${MIN_SERVICE_PASSWORD_LEN} caratteri e la password temporanea vale per una sola sessione. Non funziona alla schermata di accesso dopo un riavvio.`;
 
   const trayHint = settings && !settings.tray_available
     ? ' Non disponibile: il sistema non mostra icone nella tray.'
@@ -253,7 +295,8 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                     </div>
                   </div>
                   <p className="form-hint">
-                    Almeno {MIN_PASSWORD_LEN} caratteri. Viene salvata solo come hash; dopo 5 tentativi sbagliati
+                    Almeno {minPasswordLen} caratteri{service?.supported && !service.installed
+                      ? ` (${MIN_SERVICE_PASSWORD_LEN} per usare il servizio di sistema)` : ''}. Viene salvata solo come hash; dopo 5 tentativi sbagliati
                     un indirizzo viene bloccato per un minuto.
                   </p>
                   <div className="form-actions">
@@ -271,6 +314,70 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                 </form>
               )}
             </section>
+
+            <section className="settings-section">
+              <h3 className="section-label">Registro accessi</h3>
+              {!accessLog ? null : accessLog.length === 0 ? (
+                <p className="form-hint">Nessun accesso registrato.</p>
+              ) : (
+                <>
+                  <ul className="access-log">
+                    {(showAllLog ? accessLog : accessLog.slice(0, 8)).map(e => (
+                      <li key={e.id} className={`access-entry ${e.outcome}${e.active ? ' active' : ''}`}>
+                        <History size={14} />
+                        <span className="access-time">{formatTime(e.time)}</span>
+                        <span className="mono access-ip">{e.ip}</span>
+                        <span className="access-what">{describeEntry(e)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="setting-actions">
+                    {accessLog.length > 8 && (
+                      <button className="btn btn-secondary btn-sm" onClick={() => setShowAllLog(v => !v)}>
+                        {showAllLog ? 'Mostra meno' : `Mostra tutti (${accessLog.length})`}
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={async () => {
+                        try {
+                          await clearAccessLog();
+                          setAccessLog(await getAccessLog());
+                        } catch (err) {
+                          onToast(String(err), 'warning');
+                        }
+                      }}
+                    >
+                      Svuota
+                    </button>
+                  </div>
+                </>
+              )}
+            </section>
+
+            {service?.supported && (
+              <section className="settings-section">
+                <h3 className="section-label">Controllo completo</h3>
+                <Row
+                  icon={<ShieldCheck size={18} />}
+                  title="Servizio di sistema"
+                  description={serviceDescription}
+                  disabled={!service.available && !service.installed}
+                >
+                  <Switch
+                    label="Servizio di sistema"
+                    checked={service.installed}
+                    disabled={serviceBusy || (!service.available && !service.installed)}
+                    onChange={toggleService}
+                  />
+                </Row>
+                {!service.installed && service.available && !settings.unattended_strong && (
+                  <p className="form-hint">
+                    Per attivarlo imposta prima una password fissa di almeno {MIN_SERVICE_PASSWORD_LEN} caratteri.
+                  </p>
+                )}
+              </section>
+            )}
           </div>
         )}
       </div>

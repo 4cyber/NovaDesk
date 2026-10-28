@@ -1,0 +1,42 @@
+[package]
+name = "novadesk-service"
+version = "1.0.0"
+description = "NovaDesk system service (Windows): lets the app see and control protected desktops"
+edition = "2024"
+
+# Small on purpose: this code runs as SYSTEM. It never touches the network;
+# the NovaDesk app stays the only process that talks to viewers.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+enigo = { version = "0.6.1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_IO",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_Services",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

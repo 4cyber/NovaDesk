@@ -2,8 +2,16 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import type { DragEvent, FC, FormEvent, MouseEvent, WheelEvent, TouchEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Maximize2, Minimize2, X, MousePointer2, Hand, ShieldAlert, Command,
-  Pin, PinOff, LoaderCircle, Keyboard, FolderOpen, ClipboardCopy, Lock
+  Pin, PinOff, LoaderCircle, Keyboard, FolderOpen, ClipboardCopy, Lock, Monitor, EyeOff
 } from 'lucide-react';
+
+/** A screen of the host (`auth_result.monitors`). */
+interface HostMonitor {
+  name: string;
+  width: number;
+  height: number;
+  primary: boolean;
+}
 import { TouchMode } from '../types';
 import { createDecoders } from '../frameDecoder';
 import { kbDiff, KB_SENTINEL } from '../softKeyboard';
@@ -115,7 +123,18 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const [protectedDesktop, setProtectedDesktop] = useState(false);
   /** Physical mouse and keyboard of the remote PC blocked (`block_input`). */
   const [inputBlocked, setInputBlocked] = useState(false);
+  /** From `auth_result`: hosts before 28/10/2026 send neither (`features` null). */
+  /** The host's screen is blacked out for whoever sits there (`privacy`). */
+  const [privacyOn, setPrivacyOn] = useState(false);
+  const [monitors, setMonitors] = useState<HostMonitor[]>([]);
+  const [monitorIndex, setMonitorIndex] = useState(0);
+  const [hostInfo, setHostInfo] = useState<{ version: string | null; features: string[] | null } | null>(null);
   const inputBlockedRef = useRef(false);
+  /** Pending `block_input` request: warns if the host never answers. */
+  const blockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (blockTimerRef.current) clearTimeout(blockTimerRef.current);
+  }, []);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number } | null>(null);
   const [hudVisible, setHudVisible] = useState(true);
   const [hudPinned, setHudPinned] = useState(false);
@@ -381,12 +400,34 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           return;
         }
         if (msg?.type === 'input_block') {
+          if (blockTimerRef.current) clearTimeout(blockTimerRef.current);
+          blockTimerRef.current = null;
           inputBlockedRef.current = !!msg.enabled;
           setInputBlocked(!!msg.enabled);
           if (msg.error) onToastRef.current(msg.error, 'warning');
           else onToastRef.current(msg.enabled
             ? 'Mouse e tastiera del PC remoto bloccati: chi è lì può sbloccarli con Ctrl+Alt+Canc'
             : 'Mouse e tastiera del PC remoto sbloccati', 'info');
+          return;
+        }
+        if (msg?.type === 'auth_result' && msg.success) {
+          setHostInfo({
+            version: typeof msg.version === 'string' ? msg.version : null,
+            features: Array.isArray(msg.features) ? msg.features : null,
+          });
+          if (Array.isArray(msg.monitors)) setMonitors(msg.monitors);
+          if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
+        }
+        if (msg?.type === 'privacy') {
+          setPrivacyOn(!!msg.enabled);
+          if (msg.error) onToastRef.current(msg.error, 'warning');
+          else onToastRef.current(msg.enabled
+            ? 'Schermo del PC remoto oscurato: chi è lì vede nero, tu continui a vedere tutto'
+            : 'Schermo del PC remoto di nuovo visibile', 'info');
+          return;
+        }
+        if (msg?.type === 'monitor' && typeof msg.index === 'number') {
+          setMonitorIndex(msg.index);
           return;
         }
         if (transfers?.handleJson(msg)) return;
@@ -974,9 +1015,35 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
         <div className="hud-stats">
           <b>{fps}</b> fps{frameSize && <> · {frameSize.w}×{frameSize.h}</>}
+          {hostInfo && <> · {hostInfo.version ? `v${hostInfo.version}` : 'versione vecchia'}</>}
         </div>
 
         <div className="hud-sep" />
+
+        {monitors.length > 1 && (
+          <>
+            <div className="segmented" role="radiogroup" aria-label="Schermo">
+              {monitors.map((m, i) => (
+                <button
+                  key={i}
+                  role="radio"
+                  aria-checked={monitorIndex === i}
+                  className={`hud-btn${monitorIndex === i ? ' active' : ''}`}
+                  title={`${m.name || `Schermo ${i + 1}`} · ${m.width}×${m.height}${m.primary ? ' · principale' : ''}`}
+                  onClick={() => {
+                    if (i === monitorIndex) return;
+                    setMonitorIndex(i);
+                    sendWs({ type: 'select_monitor', index: i });
+                  }}
+                >
+                  <Monitor size={14} />
+                  {i + 1}
+                </button>
+              ))}
+            </div>
+            <div className="hud-sep" />
+          </>
+        )}
 
         <div className="segmented" role="radiogroup" aria-label="Qualità">
           {(Object.keys(QUALITY) as Quality[]).map(q => (
@@ -1037,9 +1104,40 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             title={inputBlocked ? 'Sblocca mouse e tastiera del PC remoto' : 'Blocca mouse e tastiera del PC remoto'}
             aria-label={inputBlocked ? 'Sblocca mouse e tastiera del PC remoto' : 'Blocca mouse e tastiera del PC remoto'}
             aria-pressed={inputBlocked}
-            onClick={() => sendWs({ type: 'block_input', enabled: !inputBlocked })}
+            onClick={() => {
+              // Older hosts ignore the request: say why nothing happens
+              if (!inputBlocked && hostInfo && !hostInfo.features?.includes('block_input')) {
+                onToast(hostInfo.features
+                  ? 'Il blocco di mouse e tastiera per ora funziona solo con un PC remoto Windows'
+                  : 'Il PC remoto ha una versione di NovaDesk troppo vecchia per bloccare mouse e tastiera: aggiornala', 'warning');
+                return;
+              }
+              sendWs({ type: 'block_input', enabled: !inputBlocked });
+              if (blockTimerRef.current) clearTimeout(blockTimerRef.current);
+              blockTimerRef.current = setTimeout(() => {
+                blockTimerRef.current = null;
+                onToast('Il PC remoto non ha risposto alla richiesta di blocco', 'warning');
+              }, 4000);
+            }}
           >
             <Lock size={16} />
+          </button>
+          <button
+            className={`hud-btn${privacyOn ? ' active' : ''}`}
+            title={privacyOn ? 'Mostra di nuovo lo schermo del PC remoto' : 'Oscura lo schermo del PC remoto (tu continui a vederlo)'}
+            aria-label={privacyOn ? 'Mostra lo schermo del PC remoto' : 'Oscura lo schermo del PC remoto'}
+            aria-pressed={privacyOn}
+            onClick={() => {
+              if (!privacyOn && hostInfo && !hostInfo.features?.includes('privacy')) {
+                onToast(hostInfo.features
+                  ? "L'oscuramento dello schermo per ora funziona solo con un PC remoto Windows"
+                  : 'Il PC remoto ha una versione di NovaDesk troppo vecchia per oscurare lo schermo: aggiornala', 'warning');
+                return;
+              }
+              sendWs({ type: 'privacy', enabled: !privacyOn });
+            }}
+          >
+            <EyeOff size={16} />
           </button>
           <button className="hud-btn" title={isFullscreen ? 'Esci da schermo intero' : 'Schermo intero'} onClick={toggleFullscreen}>
             {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}

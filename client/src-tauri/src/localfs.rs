@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::State;
 
@@ -20,6 +21,8 @@ struct Incoming {
     /// Size announced by the host: anything else is a broken transfer.
     size: u64,
     written: u64,
+    /// SHA-256 of the bytes written, checked against the host's.
+    hasher: Sha256,
 }
 
 /// Files being received, by token.
@@ -97,7 +100,7 @@ pub async fn local_write_begin(writes: State<'_, LocalWrites>, dir: String, rel:
         *next += 1;
         *next
     };
-    writes.open.lock().unwrap().insert(token, Incoming { file, part, dest, size, written: 0 });
+    writes.open.lock().unwrap().insert(token, Incoming { file, part, dest, size, written: 0, hasher: Sha256::new() });
     Ok(token)
 }
 
@@ -111,6 +114,13 @@ pub async fn local_write(writes: State<'_, LocalWrites>, request: Request<'_>) -
         .and_then(|v| v.parse().ok())
         .ok_or("Trasferimento sconosciuto")?;
     let InvokeBody::Raw(data) = request.body() else { return Err("Dati non validi".into()) };
+    // Length the webview meant to send: catches a body altered on the way to Rust
+    let sent: Option<usize> = request.headers().get("x-len").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+    if let Some(sent) = sent
+        && sent != data.len()
+    {
+        return Err(format!("Dati arrivati diversi da quelli inviati ({} byte invece di {})", data.len(), sent));
+    }
     let mut open = writes.open.lock().unwrap();
     let incoming = open.get_mut(&token).ok_or("Trasferimento sconosciuto")?;
     if incoming.written + data.len() as u64 > incoming.size {
@@ -118,16 +128,28 @@ pub async fn local_write(writes: State<'_, LocalWrites>, request: Request<'_>) -
     }
     incoming.file.write_all(data).map_err(|e| format!("Errore di scrittura: {}", e))?;
     incoming.written += data.len() as u64;
+    incoming.hasher.update(data);
     Ok(())
 }
 
 /// Completes (`ok`) or discards the file; returns where it was saved.
+/// `sha256`: digest computed by the host while sending (hosts before it send none).
 #[tauri::command]
-pub async fn local_write_end(writes: State<'_, LocalWrites>, token: u32, ok: bool) -> Result<String, String> {
+pub async fn local_write_end(
+    writes: State<'_, LocalWrites>,
+    token: u32,
+    ok: bool,
+    sha256: Option<String>,
+) -> Result<String, String> {
     let incoming = writes.open.lock().unwrap().remove(&token).ok_or("Trasferimento sconosciuto")?;
-    let Incoming { file, part, dest, size, written } = incoming;
+    let Incoming { file, part, dest, size, written, hasher } = incoming;
     let flushed = file.sync_all();
     drop(file);
+    let corrupted = ok && written == size && sha256.is_some_and(|h| !h.eq_ignore_ascii_case(&crate::transfer::hex(&hasher.finalize())));
+    if corrupted {
+        let _ = std::fs::remove_file(&part);
+        return Err("File arrivato diverso dall'originale (controllo SHA-256): scartato".into());
+    }
     if !ok || flushed.is_err() || written != size {
         let _ = std::fs::remove_file(&part);
         flushed.map_err(|e| e.to_string())?;

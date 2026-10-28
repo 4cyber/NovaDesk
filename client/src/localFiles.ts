@@ -27,9 +27,9 @@ export function localSink(dir: string): DownloadSink {
     begin: async (rel, size) => {
       token = await invoke<number>('local_write_begin', { dir, rel, size });
     },
-    write: data => invoke('local_write', data, { headers: { 'x-token': String(token) } }),
-    end: async ok => {
-      await invoke('local_write_end', { token, ok });
+    write: data => invoke('local_write', data, { headers: { 'x-token': String(token), 'x-len': String(data.length) } }),
+    end: async (ok, sha256) => {
+      await invoke('local_write_end', { token, ok, sha256: sha256 ?? null });
     },
   };
 }

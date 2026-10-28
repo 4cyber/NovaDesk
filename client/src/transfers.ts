@@ -42,8 +42,9 @@ export interface DownloadSink {
   mkdirs(dirs: string[]): Promise<void>;
   begin(rel: string, size: number): Promise<void>;
   write(data: Uint8Array): Promise<void>;
-  /** Current file complete (`ok`) or to discard. */
-  end(ok: boolean): Promise<void>;
+  /** Current file complete (`ok`) or to discard. `sha256`: the host's digest of
+   *  the file, to check what was written (absent from older hosts). */
+  end(ok: boolean, sha256?: string): Promise<void>;
 }
 
 export type TransferStatus = 'running' | 'done' | 'error' | 'cancelled';
@@ -72,6 +73,8 @@ interface ActiveDownload {
   /** Writes happen in order, one after the other. */
   queue: Promise<void>;
   open: boolean;
+  /** Host's SHA-256 of the file being received, once it has all been sent. */
+  sha256?: string;
   errors: string[];
   resolve(): void;
 }
@@ -249,7 +252,14 @@ export class TransferClient {
     const closeCurrent = () => {
       if (d.open) {
         d.open = false;
-        d.queue = d.queue.then(() => d.sink.end(true));
+        const sha256 = d.sha256;
+        d.sha256 = undefined;
+        // A broken file is reported, the others still arrive
+        d.queue = d.queue
+          .then(() => d.sink.end(true, sha256))
+          .catch(e => {
+            d.errors.push(e instanceof Error ? e.message : String(e));
+          });
       }
     };
     switch (msg.type) {
@@ -267,6 +277,9 @@ export class TransferClient {
         d.queue = d.queue.then(() => d.sink.begin(f.rel, f.size));
         break;
       }
+      case 'download_file_done':
+        if (typeof msg.sha256 === 'string') d.sha256 = msg.sha256;
+        break;
       case 'download_skip':
         closeCurrent();
         d.errors.push(msg.error);

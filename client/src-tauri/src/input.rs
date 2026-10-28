@@ -109,6 +109,10 @@ pub struct InputController {
     uinput: Mutex<Option<VirtualDevice>>,
     enigo: Mutex<Option<Enigo>>,
     last_abs_pos: Mutex<(i32, i32)>,
+    /// Desktop agent of the system service: when it runs, input goes through
+    /// it and also reaches the UAC prompt, the lock screen and admin windows.
+    #[cfg(windows)]
+    agent: crate::agent::AgentLink,
 }
 
 impl InputController {
@@ -140,6 +144,8 @@ impl InputController {
             uinput: Mutex::new(uinput),
             enigo: Mutex::new(enigo),
             last_abs_pos: Mutex::new((960, 540)),
+            #[cfg(windows)]
+            agent: crate::agent::AgentLink::new(),
         }
     }
 
@@ -245,6 +251,18 @@ impl InputController {
         }
     }
 
+    /// Sends `op` through the system service's agent; false if it is not running.
+    #[cfg(windows)]
+    fn via_agent(&self, op: crate::agent::InputOp) -> bool {
+        self.agent.input(op)
+    }
+
+    /// True if the system service's agent is running for this session.
+    #[cfg(windows)]
+    pub fn system_agent_available(&self) -> bool {
+        self.agent.available()
+    }
+
     /// Current pointer position in desktop coordinates (used to draw the cursor
     /// on captured frames, since screen grabs do not include it).
     pub fn cursor_position(&self) -> Option<(i32, i32)> {
@@ -288,6 +306,10 @@ impl InputController {
         {
             *self.last_abs_pos.lock().unwrap() = (x, y);
         }
+        #[cfg(windows)]
+        if self.via_agent(crate::agent::InputOp::MoveAbs { x, y }) {
+            return;
+        }
 
         self.with_enigo(|e| {
             let _ = e.move_mouse(x, y, Coordinate::Abs);
@@ -306,6 +328,11 @@ impl InputController {
             if self.emit_uinput(&[ev_x, ev_y]) {
                 return;
             }
+        }
+
+        #[cfg(windows)]
+        if self.via_agent(crate::agent::InputOp::MoveRel { dx, dy }) {
+            return;
         }
 
         self.with_enigo(|e| {
@@ -353,6 +380,10 @@ impl InputController {
         }
 
         let btn = Self::map_mouse_button(button);
+        #[cfg(windows)]
+        if self.via_agent(crate::agent::InputOp::Button { button: btn, direction }) {
+            return;
+        }
         self.with_enigo(|e| {
             let _ = e.button(btn, direction);
         });
@@ -384,6 +415,10 @@ impl InputController {
         }
 
         // Positive delta_y means "scroll up" on the wire; enigo uses positive = down
+        #[cfg(windows)]
+        if self.via_agent(crate::agent::InputOp::Scroll { amount: -delta_y as i32 }) {
+            return;
+        }
         self.with_enigo(|e| {
             let _ = e.scroll(-delta_y as i32, Axis::Vertical);
         });
@@ -404,6 +439,10 @@ impl InputController {
             }
         }
 
+        #[cfg(windows)]
+        if self.via_agent(crate::agent::InputOp::Text { text: text.to_string() }) {
+            return;
+        }
         self.with_enigo(|e| {
             let _ = e.text(text);
         });
@@ -419,6 +458,10 @@ impl InputController {
 
         if let Some(k) = Self::map_key(code, key) {
             let direction = if pressed { Direction::Press } else { Direction::Release };
+            #[cfg(windows)]
+            if self.via_agent(crate::agent::InputOp::Key { key: k, direction }) {
+                return;
+            }
             self.with_enigo(|e| {
                 let _ = e.key(k, direction);
             });
@@ -452,8 +495,10 @@ impl InputController {
             "meta" | "win" | "windows" | "super" => self.tap_combo(&[("MetaLeft", "Meta")]),
             "escape" | "esc" => self.tap_combo(&[("Escape", "Escape")]),
             "tab" => self.tap_combo(&[("Tab", "Tab")]),
-            // Note: Windows ignores injected Ctrl+Alt+Del (Secure Attention Sequence);
-            // on GNOME it opens the log-out dialog.
+            // Windows ignores an injected Ctrl+Alt+Del (Secure Attention Sequence):
+            // only the system service can send it. On GNOME it opens the log-out dialog.
+            #[cfg(windows)]
+            "ctrlaltdel" | "ctrlaltcanc" if self.via_agent(crate::agent::InputOp::CtrlAltDel) => {}
             "ctrlaltdel" | "ctrlaltcanc" => self.tap_combo(&[
                 ("ControlLeft", "Control"),
                 ("AltLeft", "Alt"),

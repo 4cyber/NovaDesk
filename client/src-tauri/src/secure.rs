@@ -353,11 +353,14 @@ pub(crate) mod tests {
         assert_eq!(out, secret.prs);
     }
 
-    /// Fixed vector shared with the JavaScript client test (channel.test.mjs).
+    /// Fixed vector shared with the JavaScript client (`client/tests/host.test.mts`):
+    /// both sides must derive the same generator from the same password.
+    pub(crate) const GENERATOR_VECTOR: &str = "uovhn9Fc5hprmCeZZsbfD2EsmLfdlk4OZbV7MbO1dF4=";
+
     #[test]
     fn generator_vector() {
         let g = generator(&session_prs("abc123"), &[7u8; 16], CredentialKind::Session);
         let y = Scalar::from_bytes_mod_order([3u8; 32]);
-        println!("VECTOR {}", B64.encode((g * y).compress().as_bytes()));
+        assert_eq!(B64.encode((g * y).compress().as_bytes()), GENERATOR_VECTOR);
     }
 }

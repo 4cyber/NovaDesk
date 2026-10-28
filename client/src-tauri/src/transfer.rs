@@ -20,8 +20,10 @@
 //!
 //!   viewer -> {"type":"download_start","id":N,"paths":["/abs",..]}
 //!   host   -> {"type":"download_list","id":N,"files":[{rel,size}],"dirs":[rel],"total":T}
-//!   host   -> for each file: {"type":"download_file","id":N,"index":I}, KIND_FILE chunks
+//!   host   -> for each file: {"type":"download_file","id":N,"index":I}, KIND_FILE chunks,
+//!             {"type":"download_file_done","id":N,"index":I,"sha256":HEX}
 //!             (or {"type":"download_skip","id":N,"index":I,"error":..}), then {"type":"download_end","id":N}
+//!   The viewer checks the SHA-256 of what it wrote (viewers before it ignore the message).
 //!   viewer -> {"type":"download_cancel","id":N}
 //!
 //! `rel` paths use `/` and start with the name of the item that was picked.
@@ -32,6 +34,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -447,6 +450,11 @@ impl Drop for Transfers {
     }
 }
 
+/// Lowercase hexadecimal, as the viewer compares digests.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 /// Sends the picked files and folders to the viewer.
 async fn send_files(id: u32, paths: Vec<PathBuf>, out_tx: mpsc::Sender<Outgoing>) {
     let send = |msg: Value| {
@@ -475,9 +483,16 @@ async fn send_files(id: u32, paths: Vec<PathBuf>, out_tx: mpsc::Sender<Outgoing>
         if !send(json!({ "type": "download_file", "id": id, "index": index })).await {
             return;
         }
+        let mut hasher = Sha256::new();
         loop {
             let n = match file.read(&mut buf).await {
-                Ok(0) => break,
+                Ok(0) => {
+                    let sha256 = hex(&hasher.finalize());
+                    if !send(json!({ "type": "download_file_done", "id": id, "index": index, "sha256": sha256 })).await {
+                        return;
+                    }
+                    break;
+                }
                 Ok(n) => n,
                 Err(e) => {
                     let error = format!("Errore di lettura di {}: {}", path.display(), e);
@@ -485,6 +500,7 @@ async fn send_files(id: u32, paths: Vec<PathBuf>, out_tx: mpsc::Sender<Outgoing>
                     break;
                 }
             };
+            hasher.update(&buf[..n]);
             if out_tx.send(Outgoing::File(file_payload(id, &buf[..n]))).await.is_err() {
                 return;
             }

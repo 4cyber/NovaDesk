@@ -72,6 +72,8 @@ struct SettingsView {
     lan_visible: bool,
     /// False when no tray icon could be created: tray options are then unavailable.
     tray_available: bool,
+    /// The fixed password is long enough for the system service.
+    unattended_strong: bool,
 }
 
 /// Whether the tray icon exists (needs AppIndicator support on Linux).
@@ -87,6 +89,75 @@ fn get_settings(app: AppHandle, state: State<Arc<AppState>>, tray: State<TrayAva
         unattended_enabled: s.unattended_enabled(),
         lan_visible: s.lan_visible,
         tray_available: tray.0.load(Ordering::Relaxed),
+        unattended_strong: s.unattended_password_strong,
+    }
+}
+
+/// The Windows system service, for the settings dialog.
+#[derive(Serialize, Default)]
+struct SystemServiceView {
+    /// False outside Windows: the section is not shown.
+    supported: bool,
+    /// NovaDesk is installed in Program Files with the service executable.
+    available: bool,
+    installed: bool,
+    running: bool,
+}
+
+#[cfg(windows)]
+impl From<crate::sysservice::ServiceState> for SystemServiceView {
+    fn from(s: crate::sysservice::ServiceState) -> Self {
+        Self { supported: true, available: s.available, installed: s.installed, running: s.running }
+    }
+}
+
+/// True if the system service is installed (Windows).
+fn system_service_installed() -> bool {
+    #[cfg(windows)]
+    {
+        crate::sysservice::state().installed
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+async fn get_system_service() -> Result<SystemServiceView, ()> {
+    #[cfg(windows)]
+    {
+        Ok(tauri::async_runtime::spawn_blocking(|| crate::sysservice::state().into()).await.unwrap_or_default())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(SystemServiceView::default())
+    }
+}
+
+/// Turns the system service on or off (Windows asks for administrator rights).
+#[tauri::command]
+async fn set_system_service(state: State<'_, Arc<AppState>>, enabled: bool) -> Result<SystemServiceView, String> {
+    if enabled {
+        let s = state.settings.read().unwrap();
+        if !(s.unattended_enabled() && s.unattended_password_strong) {
+            return Err(format!(
+                "Prima imposta una password fissa di almeno {} caratteri: con il servizio attivo chi si collega controlla anche la schermata di blocco",
+                crate::settings::MIN_SERVICE_PASSWORD_LEN
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || crate::sysservice::set_enabled(enabled))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(Into::into)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Il servizio di sistema esiste solo su Windows".into())
     }
 }
 
@@ -120,6 +191,23 @@ fn update_settings(
     s.save()
 }
 
+/// Who connected to this PC, newest first (also the sessions in progress).
+#[tauri::command]
+fn get_access_log(state: State<Arc<AppState>>) -> Vec<crate::accesslog::Entry> {
+    state.access_log.entries()
+}
+
+#[tauri::command]
+fn clear_access_log(state: State<Arc<AppState>>) {
+    state.access_log.clear();
+}
+
+/// Ends a session in progress; false if it had already ended.
+#[tauri::command]
+fn disconnect_session(state: State<Arc<AppState>>, id: u64) -> bool {
+    state.access_log.disconnect(id)
+}
+
 /// NovaDesk hosts found on the local network (mDNS).
 #[tauri::command]
 fn list_lan_devices(state: State<Arc<AppState>>) -> Vec<discovery::LanDevice> {
@@ -129,6 +217,16 @@ fn list_lan_devices(state: State<Arc<AppState>>) -> Vec<discovery::LanDevice> {
 /// Sets the fixed password for unattended access; `None` disables it.
 #[tauri::command]
 async fn set_unattended_password(state: State<'_, Arc<AppState>>, password: Option<String>) -> Result<(), String> {
+    if tauri::async_runtime::spawn_blocking(system_service_installed).await.unwrap_or(false) {
+        let min = crate::settings::MIN_SERVICE_PASSWORD_LEN;
+        match password.as_deref() {
+            None => return Err("Con il servizio di sistema attivo serve una password fissa: disattiva prima il servizio".into()),
+            Some(p) if p.chars().count() < min => {
+                return Err(format!("Con il servizio di sistema attivo la password deve avere almeno {} caratteri", min));
+            }
+            Some(_) => {}
+        }
+    }
     let mut updated = state.settings.read().unwrap().clone();
     // Hashing is slow on purpose: keep it off the main thread
     let updated = tauri::async_runtime::spawn_blocking(move || {
@@ -416,6 +514,11 @@ fn run_gui() {
             set_autostart,
             update_settings,
             set_unattended_password,
+            get_system_service,
+            get_access_log,
+            clear_access_log,
+            disconnect_session,
+            set_system_service,
             check_update,
             list_lan_devices,
             install_update,

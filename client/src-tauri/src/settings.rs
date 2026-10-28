@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 /// Minimum length of the unattended-access password.
 pub const MIN_PASSWORD_LEN: usize = 8;
+/// Minimum length while the Windows system service is on: a session then
+/// reaches the lock screen and the UAC prompt too.
+pub const MIN_SERVICE_PASSWORD_LEN: usize = 12;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -21,6 +24,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Argon2 hash (PHC string) of the fixed password for unattended access.
     pub unattended_password_hash: Option<String>,
+    /// The fixed password is at least `MIN_SERVICE_PASSWORD_LEN` characters long.
+    pub unattended_password_strong: bool,
     /// Announce this computer on the local network (mDNS) so other NovaDesk apps list it.
     pub lan_visible: bool,
     /// NovaDesk ID of this computer, generated on first start.
@@ -33,6 +38,7 @@ impl Default for Settings {
             start_minimized: false,
             close_to_tray: true,
             unattended_password_hash: None,
+            unattended_password_strong: false,
             lan_visible: true,
             device_id: None,
         }
@@ -83,6 +89,7 @@ impl Settings {
 
     /// Sets (or with `None` removes) the unattended-access password.
     pub fn set_unattended_password(&mut self, password: Option<&str>) -> Result<(), String> {
+        self.unattended_password_strong = password.is_some_and(|p| p.chars().count() >= MIN_SERVICE_PASSWORD_LEN);
         self.unattended_password_hash = match password {
             None => None,
             Some(p) if p.chars().count() < MIN_PASSWORD_LEN => {
@@ -114,6 +121,9 @@ mod tests {
         let hash = s.unattended_password_hash.clone().unwrap();
         assert!(hash.starts_with("$argon2id$"));
         assert!(!hash.contains("una-password-lunga"));
+        assert!(s.unattended_password_strong);
+        s.set_unattended_password(Some("otto-car")).unwrap();
+        assert!(!s.unattended_password_strong);
         // The viewer recomputes this hash during the key exchange (secure.rs)
         assert!(crate::secure::UnattendedSecret::from_phc(&hash).is_some());
         s.set_unattended_password(None).unwrap();

@@ -39,7 +39,7 @@ Scarica l'ultima versione dalla pagina **[Releases](https://github.com/4cyber/No
 | Ubuntu, Debian, Linux Mint, Pop!_OS, Zorin | `NovaDesk_x.y.z_amd64.deb` |
 | Fedora, openSUSE, RHEL | `NovaDesk-x.y.z-1.x86_64.rpm` |
 | Qualsiasi distro Linux | `NovaDesk_x.y.z_amd64.AppImage` |
-| Windows 10 / 11 | `NovaDesk_x.y.z_x64-setup.exe` oppure `.msi` |
+| Windows 10 / 11 | `NovaDesk_x.y.z_x64-setup.exe` |
 
 ---
 
@@ -121,10 +121,10 @@ sudo firewall-cmd --permanent --add-service=mdns && sudo firewall-cmd --reload  
 
 ## 🪟 Installazione su Windows
 
-Esegui l'installer `.exe` (o il `.msi`). Note:
+Esegui l'installer `.exe`: installa NovaDesk in *Programmi* per tutti gli utenti, quindi chiede i permessi di amministratore. Note:
 - L'eseguibile non è firmato: SmartScreen mostra un avviso, clicca su *Ulteriori informazioni → Esegui comunque*.
 - Al primo avvio Windows chiede di consentire NovaDesk nel firewall (porta 7860 e rilevamento in rete): accetta per le reti private.
-- `Ctrl+Alt+Canc` inviato da remoto viene ignorato da Windows (è una sequenza protetta) e, senza privilegi di amministratore, non si possono controllare le finestre elevate (UAC).
+- Senza il **servizio di sistema** (vedi *Impostazioni*) la richiesta di amministratore (UAC) e la schermata di blocco non si vedono da remoto, le finestre aperte come amministratore non si controllano e `Ctrl+Alt+Canc` viene ignorato.
 
 ---
 
@@ -151,6 +151,9 @@ Dall'icona a ingranaggio in alto a destra:
 - **Chiudendo la finestra resta nella tray** (attivo di default): il PC resta raggiungibile; per uscire usa *Esci* dal menu dell'icona. Riaprire NovaDesk dal menu delle applicazioni mostra la finestra già in esecuzione.
 - **Visibile nella rete** (attivo di default): annuncia questo PC agli altri NovaDesk della rete via mDNS (`_novadesk._tcp`) con nome, ID, sistema operativo e porta, mai la password. Se lo disattivi, il PC non compare nelle liste ma resta raggiungibile con l'indirizzo.
 - **Accesso non presidiato**: una password fissa valida insieme a quella temporanea. È salvata come hash in `~/.config/novadesk/settings.json` (`%APPDATA%\novadesk\settings.json` su Windows) e vale anche per `novadesk --server`. Dopo 5 tentativi sbagliati un indirizzo è bloccato per un minuto.
+- Nella barra del viewer: **Blocca mouse e tastiera** e **Oscura lo schermo** del PC remoto (solo con host Windows): chi è davanti al PC non può interferire né vedere; tutto torna normale a fine sessione.
+- **Registro accessi**: chi si è collegato (o ha sbagliato password), quando, da quale indirizzo e con quale password. Mentre qualcuno controlla il PC, la schermata principale lo mostra con il pulsante *Disconnetti*.
+- **Servizio di sistema** (solo Windows, sezione *Controllo completo*): chi si collega vede e controlla anche la richiesta di amministratore (UAC), la schermata di blocco e le finestre aperte come amministratore, e `Ctrl+Alt+Canc` funziona. Attivarlo chiede i permessi di amministratore e richiede una password fissa di almeno 12 caratteri; finché è attivo, la password temporanea vale per una sola sessione. Non rende raggiungibile la schermata di accesso dopo un riavvio o un logout (serve un utente collegato con NovaDesk aperto).
 
 Su GNOME l'icona nella tray richiede l'estensione *AppIndicator* (già presente su Ubuntu e Zorin).
 
@@ -158,7 +161,7 @@ Su GNOME l'icona nella tray richiede l'estensione *AppIndicator* (già presente 
 
 All'avvio (e poi ogni 6 ore) l'app controlla le Release di GitHub. Se c'è una versione nuova compare un avviso con *Aggiorna e riavvia*: non si installa mai da sola, per non interrompere una sessione remota in corso. Gli aggiornamenti sono firmati e l'app rifiuta pacchetti con firma non valida.
 
-- **Windows** (installer `.exe`/`.msi`) e **AppImage**: aggiornamento diretto.
+- **Windows** (installer `.exe`) e **AppImage**: aggiornamento diretto (su Windows conferma come amministratore).
 - **`.deb` / `.rpm`**: l'installazione chiede la password di amministratore.
 - La modalità `--server` non si aggiorna da sola.
 
@@ -220,7 +223,8 @@ La connessione è cifrata e autenticata con la password (vedi *Sicurezza* più s
 
 - **La password non viaggia mai in rete.** App e browser si autenticano con un PAKE (CPace su ristretto255): entrambi i lati dimostrano di conoscere la password e ne ricavano una chiave di sessione nuova a ogni connessione. Chi intercetta il traffico non ottiene nulla su cui tentare la password offline, e un falso host in mezzo viene scoperto.
 - **Tutto il traffico è cifrato** (ChaCha20-Poly1305): schermo, mouse e tastiera. Messaggi alterati o ripetuti chiudono la sessione.
-- **Tentativi limitati**: 5 password sbagliate in un minuto bloccano quell'indirizzo; le connessioni che non si autenticano entro 10 s vengono chiuse.
+- **Tentativi limitati**: 5 password sbagliate in un minuto bloccano quell'indirizzo (un intero prefisso IPv6 /64 conta come un indirizzo) e oltre 30 in un minuto, da qualsiasi indirizzo, bloccano tutti i nuovi tentativi. Al massimo 32 connessioni possono essere in attesa di autenticazione, e quelle che non si autenticano entro 10 s vengono chiuse.
+- **Servizio di sistema (Windows) a ruoli separati**: la parte che gira come SYSTEM non comunica in rete. Avvia soltanto un agente nella sessione dell'utente che cattura lo schermo e invia l'input sul desktop attivo, e risponde solo all'app NovaDesk installata in *Programmi* nella stessa sessione (named pipe locale con permessi limitati all'utente). La rete resta all'app, che gira con i permessi dell'utente: un errore nel codice di rete non dà mai i privilegi di sistema. Il servizio si installa solo da *Programmi*, dove un utente normale non può sostituire i file.
 - **La password temporanea** è visibile solo sul PC host (mai inviata ad altri dispositivi). **La password fissa** è salvata solo come hash Argon2.
 - **Limite del client web**: la pagina `http://IP:7860` arriva in HTTP, quindi chi controlla attivamente la rete potrebbe modificarla. Contro l'intercettazione passiva è protetta come l'app; su reti non fidate usa l'app desktop.
 
@@ -307,14 +311,14 @@ NovaDesk/
 │       ├── lib.rs             Avvio GUI / modalità --server
 │       ├── server.rs          Server HTTP + WebSocket (Axum), streaming e controllo di flusso
 │       ├── screencast.rs      Cattura nativa GNOME Wayland (Mutter + PipeWire + GStreamer)
-│       └── input.rs           Iniezione input (Mutter RemoteDesktop, uinput, enigo)
+│       ├── input.rs           Iniezione input (Mutter RemoteDesktop, uinput, enigo)
+│       └── agent.rs           Windows: client dell'agente del servizio di sistema
+├── service/                   Servizio di sistema Windows (novadesk-service.exe, SYSTEM, senza rete)
 ├── static/                   Client web per browser/smartphone (servito dall'host,
 │                              generato da client/src/WebApp.tsx con npm run build:web)
 ├── .github/workflows/         Build e release automatiche
 └── PROJECT_STATUS.md          Stato del progetto, decisioni e roadmap
 ```
-
-I file `*.py` nella radice sono il vecchio prototipo Python, non più usato dall'app.
 
 ## 🗺️ Roadmap
 

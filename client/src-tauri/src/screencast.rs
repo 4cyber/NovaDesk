@@ -29,6 +29,8 @@ struct EncoderSettings {
 /// Frames come from a native PipeWire consumer (see `pwcapture`) and are
 /// JPEG-encoded by a gst-launch process fed through its stdin.
 pub struct MutterScreenCastStream {
+    /// Monitor being streamed (`None`: the primary one).
+    connector: Option<String>,
     conn: Connection,
     rd_session_path: OwnedObjectPath,
     stream_path: String,
@@ -42,9 +44,15 @@ pub struct MutterScreenCastStream {
 }
 
 impl MutterScreenCastStream {
-    pub async fn start(quality: u8, scale: f32) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    /// Streams the monitor plugged into `connector` (`None`: the primary one).
+    pub async fn start(
+        quality: u8,
+        scale: f32,
+        connector: Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let record = connector.clone();
         let (conn, rd_session_path, stream_path, node_id, width, height) =
-            tokio::task::spawn_blocking(Self::create_linked_session)
+            tokio::task::spawn_blocking(move || Self::create_linked_session(record.as_deref()))
                 .await
                 .map_err(|e| e.to_string())??;
 
@@ -81,6 +89,7 @@ impl MutterScreenCastStream {
         };
 
         Ok(Self {
+            connector,
             conn,
             rd_session_path,
             stream_path,
@@ -95,7 +104,7 @@ impl MutterScreenCastStream {
     }
 
     #[allow(clippy::type_complexity)]
-    fn create_linked_session() -> Result<(Connection, OwnedObjectPath, String, u32, u32, u32), String> {
+    fn create_linked_session(connector: Option<&str>) -> Result<(Connection, OwnedObjectPath, String, u32, u32, u32), String> {
         let conn = Connection::session().map_err(|e| e.to_string())?;
 
         let rd_proxy = Proxy::new(&conn, RD_BUS, "/org/gnome/Mutter/RemoteDesktop", RD_BUS)
@@ -120,7 +129,7 @@ impl MutterScreenCastStream {
         let mut record_props: HashMap<&str, Value> = HashMap::new();
         record_props.insert("cursor-mode", Value::U32(1));
         let stream_path: OwnedObjectPath = sc_session
-            .call("RecordMonitor", &("", record_props))
+            .call("RecordMonitor", &(connector.unwrap_or(""), record_props))
             .map_err(|e| e.to_string())?;
 
         let stream_proxy = Proxy::new(&conn, SC_BUS, &stream_path, "org.gnome.Mutter.ScreenCast.Stream")
@@ -155,7 +164,7 @@ impl MutterScreenCastStream {
     /// their range is the monitor's physical resolution, not the stream size
     /// (with 125% scaling: stream 1728x1152, pointer range 2160x1440).
     pub fn input_session(&self) -> MutterSession {
-        let (w, h) = primary_monitor_physical_size(&self.conn).unwrap_or((self.width, self.height));
+        let (w, h) = monitor_physical_size(&self.conn, self.connector.as_deref()).unwrap_or((self.width, self.height));
         println!("🖱️ [NovaDesk Wayland] Spazio coordinate puntatore: {}x{}", w, h);
         MutterSession::linked(
             self.conn.clone(),
@@ -219,9 +228,7 @@ type DisplayMode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedV
 type DisplayMonitor = ((String, String, String, String), Vec<DisplayMode>, HashMap<String, OwnedValue>);
 type LogicalMonitor = (i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, OwnedValue>);
 
-/// Current mode resolution of the primary monitor (the one `RecordMonitor("")`
-/// streams), rotated like the logical monitor, from org.gnome.Mutter.DisplayConfig.
-fn primary_monitor_physical_size(conn: &Connection) -> Option<(u32, u32)> {
+fn display_state(conn: &Connection) -> Option<(Vec<DisplayMonitor>, Vec<LogicalMonitor>)> {
     let proxy = Proxy::new(
         conn,
         "org.gnome.Mutter.DisplayConfig",
@@ -230,17 +237,63 @@ fn primary_monitor_physical_size(conn: &Connection) -> Option<(u32, u32)> {
     ).ok()?;
     let (_serial, monitors, logical, _props): (u32, Vec<DisplayMonitor>, Vec<LogicalMonitor>, HashMap<String, OwnedValue>) =
         proxy.call("GetCurrentState", &()).ok()?;
+    Some((monitors, logical))
+}
 
-    let primary = logical.iter().find(|l| l.4).or(logical.first())?;
-    let transform = primary.3;
-    let connector = &primary.5.first()?.0;
-    let monitor = monitors.iter().find(|m| &m.0.0 == connector)?;
+/// Current mode resolution of a monitor, rotated like its logical monitor.
+fn physical_size(monitors: &[DisplayMonitor], logical: &LogicalMonitor, connector: &str) -> Option<(u32, u32)> {
+    let monitor = monitors.iter().find(|m| m.0.0 == connector)?;
     let mode = monitor.1.iter().find(|mode| {
         mode.6.get("is-current").and_then(|v| bool::try_from(v).ok()).unwrap_or(false)
     })?;
     let (w, h) = (mode.1.max(1) as u32, mode.2.max(1) as u32);
     // Transforms 1, 3, 5, 7 rotate by 90/270 degrees
-    Some(if transform % 2 == 1 { (h, w) } else { (w, h) })
+    Some(if logical.3 % 2 == 1 { (h, w) } else { (w, h) })
+}
+
+/// Physical resolution of the monitor on `connector` (`None`: the primary one,
+/// what `RecordMonitor("")` streams), from org.gnome.Mutter.DisplayConfig.
+fn monitor_physical_size(conn: &Connection, connector: Option<&str>) -> Option<(u32, u32)> {
+    let (monitors, logical) = display_state(conn)?;
+    let wanted = match connector {
+        Some(c) => logical.iter().find(|l| l.5.iter().any(|m| m.0 == c))?,
+        None => logical.iter().find(|l| l.4).or(logical.first())?,
+    };
+    physical_size(&monitors, wanted, &wanted.5.first()?.0)
+}
+
+/// A monitor of the GNOME Wayland session.
+pub struct WaylandMonitor {
+    pub connector: String,
+    pub name: String,
+    /// Logical position in the desktop layout.
+    pub x: i32,
+    pub y: i32,
+    /// Physical resolution.
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// Monitors of the session, as Mutter lays them out (`None` outside GNOME Wayland).
+pub fn wayland_monitors() -> Option<Vec<WaylandMonitor>> {
+    let conn = Connection::session().ok()?;
+    let (monitors, logical) = display_state(&conn)?;
+    let list = logical
+        .iter()
+        .filter_map(|l| {
+            let connector = l.5.first()?.0.clone();
+            let (width, height) = physical_size(&monitors, l, &connector)?;
+            let name = monitors
+                .iter()
+                .find(|m| m.0.0 == connector)
+                .and_then(|m| m.2.get("display-name"))
+                .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
+                .unwrap_or_else(|| connector.clone());
+            Some(WaylandMonitor { connector, name, x: l.0, y: l.1, width, height, primary: l.4 })
+        })
+        .collect();
+    Some(list)
 }
 
 /// A running gst-launch JPEG encoder for one frame size/format and settings.
@@ -513,7 +566,7 @@ mod capture_rate {
     #[test]
     #[ignore]
     fn native_capture_rate() {
-        let (_conn, _rd, _stream, node_id, w, h) = super::MutterScreenCastStream::create_linked_session().unwrap();
+        let (_conn, _rd, _stream, node_id, w, h) = super::MutterScreenCastStream::create_linked_session(None).unwrap();
         println!("node {node_id} {w}x{h}");
         let cap = crate::pwcapture::PipeWireCapture::start(node_id, true).unwrap();
         let start = std::time::Instant::now();
@@ -527,5 +580,19 @@ mod capture_rate {
             }
         }
         println!("dmabuf={} fps={:.1}", cap.slot.is_dmabuf(), frames as f32 / 5.0);
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    /// Reads the monitors of the running GNOME session: run by hand with `--ignored`.
+    #[test]
+    #[ignore]
+    fn lists_wayland_monitors() {
+        let list = super::wayland_monitors().expect("serve una sessione GNOME");
+        assert!(!list.is_empty());
+        for m in list {
+            println!("MONITOR {} '{}' {}x{} in {},{} principale={}", m.connector, m.name, m.width, m.height, m.x, m.y, m.primary);
+        }
     }
 }

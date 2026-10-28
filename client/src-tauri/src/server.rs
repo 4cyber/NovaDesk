@@ -22,9 +22,11 @@ use futures_util::stream::FuturesOrdered;
 use tokio::sync::{mpsc, watch, Notify};
 use xcap::Monitor;
 
+use crate::accesslog::{AccessLog, Credential, Outcome};
 use crate::clipboard::{ClipboardSync, Content, SystemClipboard, POLL_INTERVAL as CLIPBOARD_POLL_INTERVAL};
 use crate::input::InputController;
 use crate::inputblock::InputBlock;
+use crate::privacy::PrivacyScreen;
 use crate::transfer::Transfers;
 use crate::secure::{self, CipherState, CredentialKind, HostExchange, UnattendedSecret};
 use crate::settings::Settings;
@@ -58,6 +60,11 @@ pub struct AppState {
     pub clipboard: SystemClipboard,
     /// Failed logins per address, to slow down password guessing.
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// Failed logins from every address in the current window.
+    auth_failures_total: Mutex<(u32, Instant)>,
+    /// Connections that have not authenticated yet.
+    pending_auth: AtomicUsize,
+    pub access_log: AccessLog,
 }
 
 /// Messages to the viewer, in the order they are sent.
@@ -76,12 +83,51 @@ pub enum Outgoing {
 
 /// Failed attempts after which an address is locked out for `AUTH_LOCKOUT`.
 const AUTH_MAX_FAILURES: u32 = 5;
+/// Failed attempts from all addresses together in one `AUTH_LOCKOUT` window:
+/// an attacker who changes address (easy with IPv6) still gets few guesses.
+const AUTH_MAX_FAILURES_TOTAL: u32 = 30;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+/// Connections allowed to be in the handshake at the same time.
+const MAX_PENDING_AUTH: usize = 32;
+
+/// The address the limits apply to: a whole IPv6 /64 counts as one address,
+/// since a single machine can pick any address inside its prefix.
+fn auth_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
+}
+
+/// A connection counted in `AppState::pending_auth` until it authenticates or closes.
+struct PendingAuth<'a>(Option<&'a AtomicUsize>);
+
+impl PendingAuth<'_> {
+    fn done(&mut self) {
+        if let Some(count) = self.0.take() {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for PendingAuth<'_> {
+    fn drop(&mut self) {
+        self.done();
+    }
+}
 
 impl AppState {
     /// Counts a login attempt before checking it, so parallel connections cannot
-    /// get more guesses than allowed. Returns false while the address is locked out.
+    /// get more guesses than allowed. Returns false while the address, or the
+    /// host as a whole, is locked out.
     fn begin_auth_attempt(&self, ip: IpAddr) -> bool {
+        let ip = auth_key(ip);
         let mut failures = self.auth_failures.lock().unwrap();
         if failures.len() > 1024 {
             failures.retain(|_, (_, last)| last.elapsed() < AUTH_LOCKOUT);
@@ -93,20 +139,50 @@ impl AppState {
         if entry.0 >= AUTH_MAX_FAILURES {
             return false;
         }
+        let mut total = self.auth_failures_total.lock().unwrap();
+        if total.1.elapsed() >= AUTH_LOCKOUT {
+            *total = (0, Instant::now());
+        }
+        if total.0 >= AUTH_MAX_FAILURES_TOTAL {
+            return false;
+        }
+        total.0 += 1;
         entry.0 += 1;
         entry.1 = Instant::now();
         true
     }
 
     fn auth_succeeded(&self, ip: IpAddr) {
-        self.auth_failures.lock().unwrap().remove(&ip);
+        self.auth_failures.lock().unwrap().remove(&auth_key(ip));
+        let mut total = self.auth_failures_total.lock().unwrap();
+        total.0 = total.0.saturating_sub(1);
+    }
+
+    /// Reserves a handshake slot; `None` if too many connections are already waiting.
+    fn begin_pending_auth(&self) -> Option<PendingAuth<'_>> {
+        let previous = self.pending_auth.fetch_add(1, Ordering::AcqRel);
+        let guard = PendingAuth(Some(&self.pending_auth));
+        (previous < MAX_PENDING_AUTH).then_some(guard)
     }
 }
+
+/// Features of this host announced in `auth_result` (hosts before 28/10 announce none).
+const HOST_FEATURES: &[&str] = &[
+    "host_status",
+    "monitors",
+    "files_sha256",
+    #[cfg(windows)]
+    "block_input",
+    #[cfg(windows)]
+    "privacy",
+];
 
 /// Unauthenticated connections are closed after this long.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest viewer message: commands, clipboard text (up to 1 MiB) and file chunks.
 const MAX_CLIENT_MESSAGE: usize = 2 * 1024 * 1024;
+/// Largest handshake message (the real ones are a few hundred bytes).
+const MAX_HANDSHAKE_MESSAGE: usize = 4096;
 
 /// A request from a program on this machine, not from a web page of another
 /// site: loopback peer, loopback Host (blocks DNS rebinding, where an attacker's
@@ -202,6 +278,10 @@ fn state_with_settings(settings: Settings) -> Arc<AppState> {
         input: InputController::new(),
         clipboard: SystemClipboard::default(),
         auth_failures: Mutex::new(HashMap::new()),
+        auth_failures_total: Mutex::new((0, Instant::now())),
+        pending_auth: AtomicUsize::new(0),
+        // Tests must not touch the real log
+        access_log: AccessLog::open(if cfg!(test) { None } else { AccessLog::default_path() }),
     })
 }
 
@@ -288,9 +368,12 @@ async fn handle_ws(
 }
 
 
-/// Frames sent but not yet acknowledged by the viewer. Two keeps the link busy
-/// (one frame decoding, one in transit) without building up latency.
-const MAX_IN_FLIGHT: usize = 2;
+/// Frames sent (or being encoded) but not yet acknowledged by the viewer. The
+/// viewer acknowledges after decoding, so each slot spans encode + network +
+/// decrypt + decode: with ~50 ms of that between two real PCs, two slots
+/// capped the stream at ~40 fps; three reach the capture rate. Measured on
+/// Linux with the ack delayed 30 ms: 29 fps with two, 45 with three.
+const MAX_IN_FLIGHT: usize = 3;
 /// Viewers that stop acknowledging (or never do) get frames again after this long.
 const ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Minimum interval between two screen grabs in the fallback capture loop (~60 FPS cap).
@@ -298,6 +381,9 @@ const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
 /// With nothing sent for this long the fallback loop resends the screen and,
 /// on Windows, restarts Desktop Duplication in case it stopped delivering.
 const IDLE_REFRESH: Duration = Duration::from_secs(3);
+/// Longest wait for a new frame from the system service's agent.
+#[cfg(windows)]
+const AGENT_CAPTURE_WAIT_MS: u32 = 50;
 /// Interval of the `host_status` messages: they tell the viewer the host is
 /// alive even when the screen does not change.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -392,34 +478,134 @@ struct ScreenGeometry {
     height: u32,
 }
 
-fn pick_monitor() -> Option<Monitor> {
-    let monitors = Monitor::all().unwrap_or_default();
-    let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
-    monitors.into_iter().nth(primary)
+/// A monitor the viewer can pick (sent in `auth_result`).
+#[derive(Clone, Serialize)]
+struct MonitorInfo {
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    primary: bool,
+    /// Connector recorded by the GNOME Wayland screen cast.
+    #[serde(skip)]
+    connector: Option<String>,
 }
 
-fn monitor_geometry() -> ScreenGeometry {
-    match pick_monitor() {
-        Some(m) => ScreenGeometry {
+impl MonitorInfo {
+    fn geometry(&self) -> ScreenGeometry {
+        ScreenGeometry { x: self.x, y: self.y, width: self.width, height: self.height }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_wayland() -> bool {
+    std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
+}
+
+/// Monitors of this computer, never empty.
+fn list_monitors() -> Vec<MonitorInfo> {
+    #[cfg(target_os = "linux")]
+    if is_wayland()
+        && let Some(list) = crate::screencast::wayland_monitors()
+        && !list.is_empty()
+    {
+        return list
+            .into_iter()
+            .map(|m| MonitorInfo {
+                name: m.name,
+                x: m.x,
+                y: m.y,
+                width: m.width,
+                height: m.height,
+                primary: m.primary,
+                connector: Some(m.connector),
+            })
+            .collect();
+    }
+    let list: Vec<MonitorInfo> = Monitor::all()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| MonitorInfo {
+            name: m.friendly_name().or_else(|_| m.name()).unwrap_or_default(),
             x: m.x().unwrap_or(0),
             y: m.y().unwrap_or(0),
             width: m.width().unwrap_or(1920),
             height: m.height().unwrap_or(1080),
-        },
-        None => ScreenGeometry { x: 0, y: 0, width: 1920, height: 1080 },
+            primary: m.is_primary().unwrap_or(false),
+            connector: None,
+        })
+        .collect();
+    if list.is_empty() {
+        let name = "Schermo".to_string();
+        return vec![MonitorInfo { name, x: 0, y: 0, width: 1920, height: 1080, primary: true, connector: None }];
+    }
+    list
+}
+
+fn primary_index(monitors: &[MonitorInfo]) -> usize {
+    monitors.iter().position(|m| m.primary).unwrap_or(0)
+}
+
+/// The xcap monitor whose desktop origin is (`x`, `y`), or the primary one.
+fn monitor_at(x: i32, y: i32) -> Option<Monitor> {
+    let monitors = Monitor::all().unwrap_or_default();
+    let index = monitors
+        .iter()
+        .position(|m| m.x().ok() == Some(x) && m.y().ok() == Some(y))
+        .or_else(|| monitors.iter().position(|m| m.is_primary().unwrap_or(false)))
+        .unwrap_or(0);
+    monitors.into_iter().nth(index)
+}
+
+#[cfg(test)]
+fn monitor_geometry() -> ScreenGeometry {
+    let monitors = list_monitors();
+    monitors[primary_index(&monitors)].geometry()
+}
+
+/// Starts streaming `monitor`; the sender stops it.
+fn spawn_streamer(
+    state: &Arc<AppState>,
+    out_tx: &mpsc::Sender<Outgoing>,
+    settings: &Arc<StreamSettings>,
+    flow: &Arc<FlowControl>,
+    monitor: &MonitorInfo,
+) -> (tokio::task::JoinHandle<()>, watch::Sender<bool>) {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(run_streamer(
+        state.clone(),
+        out_tx.clone(),
+        settings.clone(),
+        flow.clone(),
+        stop_rx,
+        monitor.geometry(),
+        monitor.connector.clone(),
+    ));
+    (handle, stop_tx)
+}
+
+/// Stops a streamer, giving it time to release the screen cast session cleanly.
+async fn stop_streamer(streamer: Option<(tokio::task::JoinHandle<()>, watch::Sender<bool>)>) {
+    if let Some((mut handle, stop)) = streamer {
+        let _ = stop.send(true);
+        if tokio::time::timeout(Duration::from_secs(3), &mut handle).await.is_err() {
+            handle.abort();
+        }
     }
 }
 
 async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr) {
+    // Too many connections still in the handshake: refuse before doing any work
+    let Some(mut pending) = state.begin_pending_auth() else { return };
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
     let expected_password = {
         state.config.read().unwrap().password.clone()
     };
 
-    let geometry = tokio::task::spawn_blocking(monitor_geometry)
-        .await
-        .unwrap_or(ScreenGeometry { x: 0, y: 0, width: 1920, height: 1080 });
+    // Known after authentication: nobody without the password makes the host enumerate screens
+    let mut geometry = ScreenGeometry { x: 0, y: 0, width: 1920, height: 1080 };
 
     // Matches the viewer's default "balanced" profile
     let settings = Arc::new(StreamSettings::new(65, 0.75));
@@ -459,7 +645,10 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
         }
     });
 
-    let mut streamer_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut streamer: Option<(tokio::task::JoinHandle<()>, watch::Sender<bool>)> = None;
+    // Monitors of the host and the one being streamed (known after authentication)
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    let mut monitor_index = 0usize;
     let mut clipboard: Option<Arc<ClipboardSync>> = None;
     let mut transfers: Option<Transfers> = None;
 
@@ -496,23 +685,41 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     let mut viewer_pings = false;
     // Physical mouse and keyboard of the host blocked by this viewer
     let mut input_block: Option<InputBlock> = None;
+    // Host's screen blacked out for whoever sits there
+    let mut privacy: Option<PrivacyScreen> = None;
     let input_blocked = Arc::new(AtomicBool::new(false));
+    // Authenticated with the temporary password (not the fixed one)
+    let mut used_temporary_password = false;
+    // Entry of this session in the access log, and the host's request to close it
+    let mut log_id: Option<u64> = None;
+    let mut kicked: Option<watch::Receiver<bool>> = None;
+    let peer_text = peer.to_canonical().to_string();
 
     // Main receive loop for incoming WebSocket messages
     let auth_deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
     loop {
         let next = if rx_cipher.is_some() {
-            if viewer_pings {
-                let limit = if input_blocked.load(Ordering::Acquire) { BLOCKED_VIEWER_TIMEOUT } else { VIEWER_TIMEOUT };
-                match tokio::time::timeout(limit, ws_receiver.next()).await {
-                    Ok(next) => next,
-                    Err(_) => {
-                        println!("🔌 [NovaDesk] Il viewer non risponde da {} s, chiudo la sessione", limit.as_secs());
+            let limit = viewer_pings.then(|| {
+                if input_blocked.load(Ordering::Acquire) { BLOCKED_VIEWER_TIMEOUT } else { VIEWER_TIMEOUT }
+            });
+            tokio::select! {
+                biased;
+                _ = closed_by_host(&mut kicked) => {
+                    println!("🔌 [NovaDesk] Sessione chiusa da chi è al PC");
+                    break;
+                }
+                next = async {
+                    match limit {
+                        Some(limit) => tokio::time::timeout(limit, ws_receiver.next()).await.ok(),
+                        None => Some(ws_receiver.next().await),
+                    }
+                } => match next {
+                    Some(next) => next,
+                    None => {
+                        println!("🔌 [NovaDesk] Il viewer non risponde da {} s, chiudo la sessione", limit.unwrap_or_default().as_secs());
                         break;
                     }
-                }
-            } else {
-                ws_receiver.next().await
+                },
             }
         } else {
             match tokio::time::timeout_at(auth_deadline, ws_receiver.next()).await {
@@ -571,6 +778,42 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                         "error": error,
                     });
                     let _ = out_tx.send(Outgoing::Json(reply.to_string())).await;
+                } else if msg_type == "privacy" {
+                    let enabled = val["enabled"].as_bool().unwrap_or(false);
+                    let error = if !enabled {
+                        privacy = None;
+                        None
+                    } else if privacy.is_some() {
+                        None
+                    } else {
+                        match tokio::task::spawn_blocking(PrivacyScreen::start).await {
+                            Ok(Ok(screen)) => {
+                                privacy = Some(screen);
+                                None
+                            }
+                            Ok(Err(e)) => Some(e),
+                            Err(e) => Some(e.to_string()),
+                        }
+                    };
+                    let reply = serde_json::json!({ "type": "privacy", "enabled": privacy.is_some(), "error": error });
+                    let _ = out_tx.send(Outgoing::Json(reply.to_string())).await;
+                } else if msg_type == "select_monitor" {
+                    let wanted = val["index"].as_u64().map(|i| i as usize).filter(|&i| i < monitors.len());
+                    if let Some(index) = wanted
+                        && index != monitor_index
+                    {
+                        stop_streamer(streamer.take()).await;
+                        monitor_index = index;
+                        geometry = monitors[index].geometry();
+                        streamer = Some(spawn_streamer(&state, &out_tx, &settings, &flow, &monitors[index]));
+                    }
+                    let reply = serde_json::json!({
+                        "type": "monitor",
+                        "index": monitor_index,
+                        "width": geometry.width,
+                        "height": geometry.height,
+                    });
+                    let _ = out_tx.send(Outgoing::Json(reply.to_string())).await;
                 } else if Transfers::handles(msg_type)
                     && let Some(t) = transfers.as_mut()
                 {
@@ -584,6 +827,9 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
         }
 
         let Message::Text(text) = msg else { continue };
+        if text.len() > MAX_HANDSHAKE_MESSAGE {
+            break;
+        }
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
@@ -597,6 +843,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
             }
             ("pake_init", false) => {
                 if !state.begin_auth_attempt(peer) {
+                    state.access_log.failure(&peer_text, Outcome::LockedOut);
                     let _ = out_tx.send(fail("Troppi tentativi errati: riprova tra un minuto")).await;
                     break;
                 }
@@ -646,16 +893,30 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                         .and_then(|t| B64.decode(t).ok())
                         .is_some_and(|tag| ex.keys().verify_client_tag(&tag));
                     if ok && matched.is_none() {
-                        matched = Some(ex);
+                        matched = Some((kind, ex));
                     }
                 }
-                let Some(ex) = matched else {
+                let Some((kind, ex)) = matched else {
+                    state.access_log.failure(&peer_text, Outcome::WrongPassword);
                     // Slows down guessing on a single connection
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let _ = out_tx.send(fail("Password non valida")).await;
                     break;
                 };
                 state.auth_succeeded(peer);
+                pending.done();
+                used_temporary_password = kind == CredentialKind::Session;
+                let credential = if used_temporary_password { Credential::Temporary } else { Credential::Fixed };
+                let (id, kick) = state.access_log.session_started(&peer_text, credential);
+                log_id = Some(id);
+                kicked = Some(kick);
+                monitors = tokio::task::spawn_blocking(list_monitors).await.unwrap_or_default();
+                if monitors.is_empty() {
+                    let name = "Schermo".to_string();
+                    monitors.push(MonitorInfo { name, x: 0, y: 0, width: 1920, height: 1080, primary: true, connector: None });
+                }
+                monitor_index = primary_index(&monitors);
+                geometry = monitors[monitor_index].geometry();
                 let keys = ex.into_keys();
                 let ok = serde_json::json!({ "type": "pake_ok", "tag": B64.encode(keys.server_tag()) });
                 let _ = out_tx.send(Outgoing::Plain(ok.to_string())).await;
@@ -667,7 +928,12 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                     "type": "auth_result",
                     "success": true,
                     "width": geometry.width,
-                    "height": geometry.height
+                    "height": geometry.height,
+                    "version": env!("NOVADESK_VERSION"),
+                    "monitors": monitors,
+                    "monitor": monitor_index,
+                    // Viewers explain a missing feature instead of a button doing nothing
+                    "features": HOST_FEATURES,
                 });
                 let _ = out_tx.send(Outgoing::Json(res.to_string())).await;
 
@@ -680,31 +946,24 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                 }
                 clipboard = clip;
                 transfers = Some(Transfers::new(out_tx.clone(), state.clone(), clipboard.clone()));
-                tokio::spawn(send_heartbeats(out_tx.clone(), stop_rx.clone(), input_blocked.clone()));
+                tokio::spawn(send_heartbeats(state.clone(), out_tx.clone(), stop_rx.clone(), input_blocked.clone()));
 
-                streamer_handle = Some(tokio::spawn(run_streamer(
-                    state.clone(),
-                    out_tx.clone(),
-                    settings.clone(),
-                    flow.clone(),
-                    stop_rx.clone(),
-                    geometry,
-                )));
+                streamer = Some(spawn_streamer(&state, &out_tx, &settings, &flow, &monitors[monitor_index]));
             }
             _ => {}
         }
     }
 
-    // Mouse and keyboard back to whoever sits at the host
+    if let Some(id) = log_id {
+        state.access_log.session_ended(id);
+    }
+    // Mouse, keyboard and screen back to whoever sits at the host
     let _ = input_block.take();
+    let _ = privacy.take();
     // Let the streamer release the screen cast session cleanly before giving up on it
     authenticated.store(false, Ordering::Relaxed);
     let _ = stop_tx.send(true);
-    if let Some(mut h) = streamer_handle
-        && tokio::time::timeout(Duration::from_secs(3), &mut h).await.is_err()
-    {
-        h.abort();
-    }
+    stop_streamer(streamer.take()).await;
     // Stops downloads, which also hold a sender
     drop(transfers);
     // Flush pending messages (e.g. a failed auth_result) before closing
@@ -712,6 +971,31 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     if tokio::time::timeout(Duration::from_secs(1), &mut forwarder_handle).await.is_err() {
         forwarder_handle.abort();
     }
+
+    // With the system service a session reaches even the UAC prompt and the
+    // lock screen: the temporary password is then good for one session only
+    #[cfg(windows)]
+    if used_temporary_password {
+        let state = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if state.input.system_agent_available() {
+                state.config.write().unwrap().password = generate_password();
+            }
+        })
+        .await;
+    }
+    #[cfg(not(windows))]
+    let _ = used_temporary_password;
+}
+
+/// Resolves when whoever sits at the host closes the session from the app.
+async fn closed_by_host(kicked: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = kicked
+        && rx.wait_for(|close| *close).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 /// Runs one command from an authenticated viewer.
@@ -834,29 +1118,44 @@ async fn stopped(stop_rx: &mut watch::Receiver<bool>) {
     let _ = stop_rx.wait_for(|stop| *stop).await;
 }
 
-/// True while Windows shows a desktop NovaDesk can neither see nor control
-/// (UAC prompt, lock screen): the viewer explains why the image is frozen.
+/// True while Windows shows a desktop this process can neither see nor
+/// control (UAC prompt, lock screen).
+#[cfg(windows)]
 fn protected_desktop_active() -> bool {
+    crate::securedesk::protected_desktop_active()
+}
+
+/// True while the viewer cannot see the screen: a protected desktop is shown
+/// and the system service's agent is not there to capture it.
+fn protected_desktop_hidden(state: &AppState) -> bool {
     #[cfg(windows)]
     {
-        crate::securedesk::protected_desktop_active()
+        protected_desktop_active() && !state.input.system_agent_available()
     }
     #[cfg(not(windows))]
     {
+        let _ = state;
         false
     }
 }
 
 /// Sends `host_status` every `HEARTBEAT_INTERVAL` until the session stops.
-async fn send_heartbeats(out_tx: mpsc::Sender<Outgoing>, mut stop_rx: watch::Receiver<bool>, input_blocked: Arc<AtomicBool>) {
+async fn send_heartbeats(
+    state: Arc<AppState>,
+    out_tx: mpsc::Sender<Outgoing>,
+    mut stop_rx: watch::Receiver<bool>,
+    input_blocked: Arc<AtomicBool>,
+) {
     let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
     loop {
         tokio::select! {
             _ = stopped(&mut stop_rx) => break,
             _ = tick.tick() => {
+                let check = state.clone();
+                let hidden = tokio::task::spawn_blocking(move || protected_desktop_hidden(&check)).await.unwrap_or(false);
                 let status = serde_json::json!({
                     "type": "host_status",
-                    "protected_desktop": protected_desktop_active(),
+                    "protected_desktop": hidden,
                     "input_blocked": input_blocked.load(Ordering::Acquire),
                 });
                 if out_tx.send(Outgoing::Json(status.to_string())).await.is_err() {
@@ -874,15 +1173,17 @@ async fn run_streamer(
     flow: Arc<FlowControl>,
     mut stop_rx: watch::Receiver<bool>,
     geometry: ScreenGeometry,
+    connector: Option<String>,
 ) {
-    println!("🎬 [NovaDesk Stream] Client autenticato! Avvio live video stream...");
+    println!("🎬 [NovaDesk Stream] Avvio dello streaming ({}x{} in {},{})", geometry.width, geometry.height, geometry.x, geometry.y);
 
+    #[cfg(not(target_os = "linux"))]
+    let _ = connector;
     #[cfg(target_os = "linux")]
     {
-        let is_wayland = std::env::var("XDG_SESSION_TYPE").map(|v| v == "wayland").unwrap_or(false);
-        if is_wayland {
+        if is_wayland() {
             let (q, s) = settings.get();
-            match crate::screencast::MutterScreenCastStream::start(q, s).await {
+            match crate::screencast::MutterScreenCastStream::start(q, s, connector).await {
                 Ok(stream) => {
                     run_wayland_stream(stream, &state, &out_tx, &settings, &flow, &mut stop_rx).await;
                     return;
@@ -1213,7 +1514,7 @@ fn capture_xcap(
     cursor: Option<(i32, i32)>,
     last_hash: u64,
 ) -> Result<Option<(RawFrame, u64)>, Box<dyn std::error::Error + Send + Sync>> {
-    let monitor = pick_monitor().ok_or("No monitor available")?;
+    let monitor = monitor_at(geometry.x, geometry.y).ok_or("No monitor available")?;
     let img = monitor.capture_image()?;
     let cursor = cursor_in_frame(cursor, geometry, img.width(), img.height());
 
@@ -1243,6 +1544,9 @@ struct FrameSource {
     dxgi_started: bool,
     #[cfg(windows)]
     last_pointer: Option<(i32, i32)>,
+    /// Connection to the system service's agent, for protected desktops.
+    #[cfg(windows)]
+    agent: Option<crate::agent::AgentLink>,
 }
 
 impl FrameSource {
@@ -1264,7 +1568,12 @@ impl FrameSource {
     ) -> Result<Option<RawFrame>, Box<dyn std::error::Error + Send + Sync>> {
         #[cfg(windows)]
         if protected_desktop_active() {
-            // UAC prompt or lock screen: neither DXGI nor GDI can grab it
+            // UAC prompt or lock screen: neither DXGI nor GDI can grab it,
+            // only the system service's agent (if it is running)
+            self.dxgi = None;
+            if let Some(frame) = self.capture_agent(geometry) {
+                return Ok(frame);
+            }
             self.refresh();
             return Ok(None);
         }
@@ -1327,6 +1636,30 @@ impl FrameSource {
         self.last_hash = 1;
         self.last_pointer = pointer;
         Some(Some(RawFrame { data, width, height, order: PixelOrder::Bgra, cursor }))
+    }
+
+    /// Frame of the protected desktop from the system service's agent; `None`
+    /// if the agent is not running.
+    #[cfg(windows)]
+    fn capture_agent(&mut self, geometry: ScreenGeometry) -> Option<Option<RawFrame>> {
+        let agent = self.agent.get_or_insert_with(crate::agent::AgentLink::new);
+        match agent.capture(geometry.x, geometry.y, AGENT_CAPTURE_WAIT_MS)? {
+            Ok(Some(px)) => {
+                let cursor = cursor_in_frame(px.cursor, geometry, px.width, px.height);
+                self.last_hash = 1;
+                self.last_pointer = cursor.map(|(x, y, _)| (x, y));
+                Some(Some(RawFrame {
+                    data: Arc::new(px.data),
+                    width: px.width,
+                    height: px.height,
+                    order: PixelOrder::Bgra,
+                    cursor,
+                }))
+            }
+            Ok(None) => Some(None),
+            // Desktop switching or mode change: the agent recreates its capture
+            Err(_) => Some(None),
+        }
     }
 
     #[cfg(windows)]
@@ -1433,6 +1766,40 @@ mod tests {
         assert!(state.begin_auth_attempt(b));
         state.auth_succeeded(b);
         assert!(state.begin_auth_attempt(b));
+    }
+
+    #[test]
+    fn login_attempts_are_limited_per_ipv6_prefix_and_in_total() {
+        let state = state_with_settings(Settings::default());
+        for i in 0..AUTH_MAX_FAILURES {
+            assert!(state.begin_auth_attempt(format!("2001:db8:1:2::{:x}", i + 1).parse().unwrap()));
+        }
+        // Another address of the same /64 is the same machine
+        assert!(!state.begin_auth_attempt("2001:db8:1:2::ffff".parse().unwrap()));
+        // An IPv4-mapped address counts as the IPv4 one
+        for _ in 0..AUTH_MAX_FAILURES {
+            assert!(state.begin_auth_attempt("10.0.0.9".parse().unwrap()));
+        }
+        assert!(!state.begin_auth_attempt("::ffff:10.0.0.9".parse().unwrap()));
+
+        // Many addresses together: the total limit stops them
+        let state = state_with_settings(Settings::default());
+        for i in 0..AUTH_MAX_FAILURES_TOTAL {
+            assert!(state.begin_auth_attempt(format!("2001:db8:{:x}::1", i + 1).parse().unwrap()));
+        }
+        assert!(!state.begin_auth_attempt("192.168.1.50".parse().unwrap()));
+    }
+
+    #[test]
+    fn handshakes_in_progress_are_limited() {
+        let state = state_with_settings(Settings::default());
+        let mut slots: Vec<_> = (0..MAX_PENDING_AUTH).map(|_| state.begin_pending_auth().unwrap()).collect();
+        assert!(state.begin_pending_auth().is_none());
+        slots.pop();
+        assert!(state.begin_pending_auth().is_some());
+        slots[0].done();
+        drop(slots);
+        assert_eq!(state.pending_auth.load(Ordering::Acquire), 0);
     }
 
     /// Moves the real pointer: run by hand with `--ignored`.

@@ -3,6 +3,10 @@
 //! tray, autostart, updates, mDNS) is not built there.
 
 #[cfg(desktop)]
+pub mod accesslog;
+#[cfg(windows)]
+pub mod agent;
+#[cfg(desktop)]
 pub mod clipboard;
 #[cfg(desktop)]
 mod desktop;
@@ -19,6 +23,8 @@ pub mod dxgi;
 pub mod input;
 #[cfg(desktop)]
 pub mod inputblock;
+#[cfg(desktop)]
+pub mod privacy;
 #[cfg(target_os = "linux")]
 pub mod pwcapture;
 #[cfg(target_os = "linux")]
@@ -31,6 +37,8 @@ pub mod securedesk;
 pub mod server;
 #[cfg(desktop)]
 pub mod settings;
+#[cfg(windows)]
+mod sysservice;
 #[cfg(desktop)]
 pub mod transfer;
 
