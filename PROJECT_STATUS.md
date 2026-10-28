@@ -245,13 +245,13 @@ Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. F
 7. **Audio** dal PC remoto.
 8. **Codifica H.264** (hardware dove possibile) per ridurre la banda rispetto al JPEG.
 9. **Wayland non GNOME** (KDE, Sway): cattura e input via `xdg-desktop-portal` (ScreenCast + RemoteDesktop) invece del fallback lento.
-10. **Connessione via Internet**: rendezvous/relay (o WebRTC) per collegarsi fuori dalla LAN senza aprire porte; la cifratura PAKE c'è già.
+10. ~~**Connessione via Internet**~~ (decisione del 28/10, prima versione fatta): con **iroh** (Rust, QUIC). Connessione diretta tra i due PC con NAT traversal; solo se non riesce si passa da un relay, che vede soltanto byte già cifrati dal PAKE. Relay: quelli pubblici gratuiti di n0 (senza garanzie) oppure uno personale indicato nelle impostazioni (Raspberry Pi, VM gratuita), il codice del relay è open source. Il progetto non gestisce né paga server propri. Il **client web resta solo LAN**. Scritto il 28/10 (vedi `pre-commit.md`): opzione "Raggiungibile via Internet" spenta di default, ID Internet lungo da copiare (scelta: niente ID corti, servirebbe un registro centrale). Da fare: prova con due reti vere (es. telefono in hotspot), app Android, QR code per l'ID.
 11. **Controllare il telefono da PC** (Android come host): MediaProjection per lo schermo + servizio di accessibilità per l'input. Progetto a parte.
 12. **Firma del codice** su Windows (niente avviso SmartScreen) e pubblicazione su store (Play Store, Flathub).
-13. **Richiesta di accesso sull'host** (idea del 28/10, consigliata): chi si collega con la password temporanea fa comparire sul PC remoto "Accetta / Rifiuta" con timeout; la password fissa resta per l'accesso non presidiato. Difende da chi si fa dettare la password al telefono.
+13. ~~**Richiesta di accesso sull'host**~~ (fatta il 28/10 come richiesta *senza* password con codice di verifica, più l'opzione "Chiedi conferma per ogni connessione"; idea originale): chi si collega con la password temporanea fa comparire sul PC remoto "Accetta / Rifiuta" con timeout; la password fissa resta per l'accesso non presidiato. Difende da chi si fa dettare la password al telefono.
 14. **Wake-on-LAN dalla rubrica** (28/10): l'host annuncia il suo MAC via mDNS, la rubrica lo ricorda e può accendere il PC spento.
 15. **Immagini negli appunti condivisi** (28/10): oggi passano solo testo e file.
 16. **Chat** tra viewer e chi sta al PC remoto (28/10).
-17. **CI di soli test** (28/10): `npm run test:host` + clippy Linux/Windows su un ramo, senza creare release, da far girare prima di ogni push su `main`.
+17. ~~**CI di soli test**~~ (fatta il 28/10, `test.yml`): `npm run test:host` + clippy Linux/Windows su un ramo, senza creare release, da far girare prima di ogni push su `main`.
 18. **Decifratura nel worker** e **mDNS su Android**: vedi "Miglioramenti importanti".
 19. **Blocco input e oscuramento su Linux** (28/10): `EVIOCGRAB` (serve il gruppo `input`); per l'oscuramento su GNOME Wayland da studiare.

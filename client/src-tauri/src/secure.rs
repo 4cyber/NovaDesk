@@ -49,6 +49,10 @@ pub const KIND_FILE: u8 = 2;
 pub enum CredentialKind {
     Session,
     Unattended,
+    /// No password: an access request that someone at the host must accept
+    /// (approval.rs). The exchange still encrypts the channel but proves nothing,
+    /// so both sides show a verification code derived from the keys.
+    Request,
 }
 
 impl CredentialKind {
@@ -56,8 +60,19 @@ impl CredentialKind {
         match self {
             CredentialKind::Session => b"session",
             CredentialKind::Unattended => b"unattended",
+            CredentialKind::Request => b"request",
         }
     }
+
+    /// Field name in `pake_init`, `pake_reply` and `pake_confirm`.
+    pub fn field(self) -> &'static str {
+        std::str::from_utf8(self.tag()).unwrap_or("")
+    }
+}
+
+/// Secret of an access request: public, the same for everyone.
+pub fn request_prs() -> Vec<u8> {
+    session_prs("")
 }
 
 /// Password-derived secret ("PRS" in CPace terms).
@@ -98,6 +113,7 @@ pub struct SessionKeys {
     confirm_server: [u8; 32],
     pub client_to_server: [u8; 32],
     pub server_to_client: [u8; 32],
+    verification: [u8; 32],
     transcript: Vec<u8>,
 }
 
@@ -125,6 +141,7 @@ impl SessionKeys {
             confirm_server: expand(b"NovaDesk confirm server"),
             client_to_server: expand(b"NovaDesk client to server"),
             server_to_client: expand(b"NovaDesk server to client"),
+            verification: expand(b"NovaDesk verification code"),
             transcript,
         }
     }
@@ -134,6 +151,13 @@ impl SessionKeys {
         mac.update(label);
         mac.update(transcript);
         mac.finalize().into_bytes().into()
+    }
+
+    /// Four digits both sides show for an access request: someone in between
+    /// would have different keys on each side, hence different codes.
+    pub fn verification_code(&self) -> String {
+        let n = u32::from_le_bytes(self.verification[..4].try_into().unwrap());
+        format!("{:04}", n % 10_000)
     }
 
     pub fn client_tag(&self) -> [u8; 32] {
@@ -324,6 +348,22 @@ pub(crate) mod tests {
 
         let prs = session_prs("abc123");
         let viewer = ViewerExchange::start(&prs, &sid, CredentialKind::Unattended);
+        let host = HostExchange::respond(&prs, &sid, CredentialKind::Session, &B64.encode(viewer.share)).unwrap();
+        let vk = viewer.finish(&sid, &host.server_share_b64).unwrap();
+        assert!(!host.keys().verify_client_tag(&vk.client_tag()));
+    }
+
+    #[test]
+    fn request_exchange_and_verification_code() {
+        let sid = new_session_id();
+        let prs = request_prs();
+        let viewer = ViewerExchange::start(&prs, &sid, CredentialKind::Request);
+        let host = HostExchange::respond(&prs, &sid, CredentialKind::Request, &B64.encode(viewer.share)).unwrap();
+        let vk = viewer.finish(&sid, &host.server_share_b64).unwrap();
+        assert!(host.keys().verify_client_tag(&vk.client_tag()));
+        assert_eq!(vk.verification_code(), host.keys().verification_code());
+        assert_eq!(vk.verification_code().len(), 4);
+        // A request does not pass for a temporary password, even an empty one
         let host = HostExchange::respond(&prs, &sid, CredentialKind::Session, &B64.encode(viewer.share)).unwrap();
         let vk = viewer.finish(&sid, &host.server_share_b64).unwrap();
         assert!(!host.keys().verify_client_tag(&vk.client_tag()));

@@ -1681,7 +1681,8 @@ button {
 }
 
 .access-entry.wrong_password .access-what,
-.access-entry.locked_out .access-what {
+.access-entry.locked_out .access-what,
+.access-entry.rejected .access-what {
   color: var(--danger);
 }
 
@@ -1697,4 +1698,93 @@ button {
   .access-entry .access-what {
     grid-column: 2;
   }
+}
+
+.internet-id {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 4px;
+}
+
+.internet-id-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.internet-id-row code {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  word-break: break-all;
+  color: var(--text);
+}
+
+/* Above everything, also above a remote session in progress */
+.access-request-backdrop {
+  z-index: 2000;
+}
+
+.access-request {
+  max-width: 420px;
+  padding: 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.access-request h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.access-request p {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.access-request-icon {
+  color: var(--warning);
+}
+
+.access-request .form-actions {
+  margin-top: 8px;
+}
+
+.internet-qr {
+  align-self: center;
+  width: 200px;
+  height: 200px;
+  padding: 8px;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.internet-qr svg {
+  width: 100%;
+  height: 100%;
+}
+
+.access-request-code {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.access-request-code strong {
+  font-size: 28px;
+  letter-spacing: 0.2em;
+  color: var(--text);
 }

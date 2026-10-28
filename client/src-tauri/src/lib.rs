@@ -4,6 +4,8 @@
 
 #[cfg(desktop)]
 pub mod accesslog;
+#[cfg(desktop)]
+pub mod approval;
 #[cfg(windows)]
 pub mod agent;
 #[cfg(desktop)]
@@ -23,6 +25,8 @@ pub mod dxgi;
 pub mod input;
 #[cfg(desktop)]
 pub mod inputblock;
+#[cfg(desktop)]
+pub mod internet;
 #[cfg(desktop)]
 pub mod privacy;
 #[cfg(target_os = "linux")]

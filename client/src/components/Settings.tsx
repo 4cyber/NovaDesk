@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FC, FormEvent, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi, ShieldCheck, History } from 'lucide-react';
+import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi, ShieldCheck, History, Globe, Copy, Link2, QrCode } from 'lucide-react';
 import { AccessEntry, clearAccessLog, describeEntry, formatTime, getAccessLog } from '../accessLog';
 
 interface SettingsProps {
@@ -19,6 +19,17 @@ interface SettingsView {
   lan_visible: boolean;
   tray_available: boolean;
   unattended_strong: boolean;
+  allow_access_requests: boolean;
+  confirm_every_connection: boolean;
+}
+
+/** Internet access (src-tauri/src/internet.rs). */
+interface InternetView {
+  enabled: boolean;
+  relay_url: string | null;
+  id: string | null;
+  /** Relay the host is reachable through, once online. */
+  relay: string | null;
 }
 
 /** Windows system service (`service/` in the repo). */
@@ -72,6 +83,12 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
   const [service, setService] = useState<SystemServiceView | null>(null);
   const [serviceBusy, setServiceBusy] = useState(false);
   const [accessLog, setAccessLog] = useState<AccessEntry[] | null>(null);
+  const [internet, setInternet] = useState<InternetView | null>(null);
+  const [internetBusy, setInternetBusy] = useState(false);
+  const [relayDraft, setRelayDraft] = useState('');
+  const [relayOpen, setRelayOpen] = useState(false);
+  /** QR code of the Internet link (SVG made by the app itself), when shown. */
+  const [qrSvg, setQrSvg] = useState<string | null>(null);
   const [showAllLog, setShowAllLog] = useState(false);
 
   useEffect(() => {
@@ -80,6 +97,12 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
       .catch(() => onToast('Impossibile leggere le impostazioni', 'warning'));
     invoke<SystemServiceView>('get_system_service').then(setService).catch(() => {});
     getAccessLog().then(setAccessLog).catch(() => setAccessLog([]));
+    invoke<InternetView>('get_internet')
+      .then(i => {
+        setInternet(i);
+        setRelayDraft(i.relay_url ?? '');
+      })
+      .catch(() => {});
   }, [onToast]);
 
   const minPasswordLen = service?.installed ? MIN_SERVICE_PASSWORD_LEN : MIN_PASSWORD_LEN;
@@ -104,6 +127,8 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
           startMinimized: patch.start_minimized,
           closeToTray: patch.close_to_tray,
           lanVisible: patch.lan_visible,
+          allowAccessRequests: patch.allow_access_requests,
+          confirmEveryConnection: patch.confirm_every_connection,
         });
       }
     } catch (e) {
@@ -145,6 +170,50 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
       setSettings(s => (s ? { ...s, unattended_enabled: false, unattended_strong: false } : s));
       onUnattendedChange(false);
       onToast('Accesso non presidiato disattivato', 'info');
+    } catch (err) {
+      onToast(String(err), 'warning');
+    }
+  };
+
+  const applyInternet = async (enabled: boolean, relayUrl: string | null) => {
+    setInternetBusy(true);
+    try {
+      const view = await invoke<InternetView>('set_internet', { enabled, relayUrl });
+      setInternet(view);
+      setRelayDraft(view.relay_url ?? '');
+      onToast(enabled ? 'Accesso via Internet attivo' : 'Accesso via Internet disattivato: solo rete locale', enabled ? 'success' : 'info');
+    } catch (err) {
+      onToast(String(err), 'warning');
+    } finally {
+      setInternetBusy(false);
+    }
+  };
+
+  // While going online, ask again until the relay is known
+  useEffect(() => {
+    if (!internet?.enabled || internet.relay) return;
+    const timer = setTimeout(() => {
+      invoke<InternetView>('get_internet').then(setInternet).catch(() => {});
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [internet]);
+
+  const copyText = async (text: string, what: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onToast(`${what} copiato`, 'success');
+    } catch {
+      onToast('Impossibile copiare', 'warning');
+    }
+  };
+
+  const toggleQr = async () => {
+    if (qrSvg) {
+      setQrSvg(null);
+      return;
+    }
+    try {
+      setQrSvg(await invoke<string>('internet_qr'));
     } catch (err) {
       onToast(String(err), 'warning');
     }
@@ -236,6 +305,118 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                 <Switch label="Visibile nella rete" checked={settings.lan_visible} onChange={v => update({ lan_visible: v })} />
               </Row>
             </section>
+
+            <section className="settings-section">
+              <h3 className="section-label">Richieste di accesso</h3>
+              <Row
+                icon={<ShieldCheck size={18} />}
+                title="Permetti richieste senza password"
+                description="Chi non ha la password può chiedere di collegarsi: qui compare Accetta / Rifiuta con un codice di verifica. Chi ha la password entra subito."
+              >
+                <Switch
+                  label="Permetti richieste senza password"
+                  checked={settings.allow_access_requests}
+                  onChange={v => update({ allow_access_requests: v })}
+                />
+              </Row>
+              <Row
+                icon={<ShieldCheck size={18} />}
+                title="Chiedi conferma per ogni connessione"
+                description="Anche chi ha la password aspetta che qualcuno davanti a questo PC clicchi Accetta. Con questa opzione l'accesso non presidiato non funziona."
+              >
+                <Switch
+                  label="Chiedi conferma per ogni connessione"
+                  checked={settings.confirm_every_connection}
+                  onChange={v => update({ confirm_every_connection: v })}
+                />
+              </Row>
+            </section>
+
+            {internet && (
+              <section className="settings-section">
+                <h3 className="section-label">Accesso via Internet</h3>
+                <Row
+                  icon={<Globe size={18} />}
+                  title="Raggiungibile via Internet"
+                  description={internet.enabled
+                    ? 'Chi ha l\'ID Internet e la password può collegarsi da qualsiasi rete. La connessione è diretta quando possibile, altrimenti passa da un relay che vede solo dati cifrati.'
+                    : 'Spento: questo PC si raggiunge solo dalla rete locale.'}
+                >
+                  <Switch
+                    label="Raggiungibile via Internet"
+                    checked={internet.enabled}
+                    disabled={internetBusy}
+                    onChange={v => applyInternet(v, internet.relay_url)}
+                  />
+                </Row>
+                {internet.enabled && internet.id && (
+                  <div className="internet-id">
+                    <span className="field-name">ID Internet</span>
+                    <div className="internet-id-row">
+                      <code className="mono">{internet.id}</code>
+                      <button
+                        className="icon-btn"
+                        title="Copia l'ID Internet"
+                        aria-label="Copia l'ID Internet"
+                        onClick={() => copyText(internet.id!, 'ID Internet')}
+                      >
+                        <Copy size={15} />
+                      </button>
+                    </div>
+                    <div className="setting-actions">
+                      <button className="btn btn-secondary btn-sm" onClick={() => copyText(`novadesk:${internet.id}`, 'Link')}>
+                        <Link2 size={14} /> Copia link
+                      </button>
+                      <button className="btn btn-secondary btn-sm" onClick={toggleQr}>
+                        <QrCode size={14} /> {qrSvg ? 'Nascondi QR' : 'QR code'}
+                      </button>
+                    </div>
+                    {qrSvg && (
+                      // Generated by the app (internet.rs), not by the network
+                      <div className="internet-qr" dangerouslySetInnerHTML={{ __html: qrSvg }} />
+                    )}
+                    <p className="form-hint">
+                      {internet.relay
+                        ? `In linea (relay ${new URL(internet.relay).hostname.replace(/\.$/, '')}). Comunica l'ID insieme alla password; chi si collega lo incolla nel campo dell'indirizzo.`
+                        : 'Collegamento a Internet in corso…'}
+                    </p>
+                  </div>
+                )}
+                {internet.enabled && (
+                  relayOpen ? (
+                    <form
+                      className="password-form"
+                      onSubmit={e => {
+                        e.preventDefault();
+                        void applyInternet(true, relayDraft.trim() || null);
+                      }}
+                    >
+                      <div className="input-group">
+                        <label htmlFor="relay-url">Relay personale</label>
+                        <input
+                          id="relay-url"
+                          className="input mono"
+                          placeholder="https://relay.esempio.it"
+                          value={relayDraft}
+                          onChange={e => setRelayDraft(e.target.value)}
+                        />
+                      </div>
+                      <p className="form-hint">
+                        Vuoto: relay pubblici e gratuiti di n0. Il relay serve solo quando i due PC non riescono a collegarsi direttamente.
+                      </p>
+                      <div className="form-actions">
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRelayOpen(false)}>Annulla</button>
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={internetBusy}>Salva</button>
+                      </div>
+                    </form>
+                  ) : (
+                    <button className="unattended-link" onClick={() => setRelayOpen(true)}>
+                      {internet.relay_url ? `Relay personale: ${internet.relay_url}` : 'Usa un relay personale'}
+                    </button>
+                  )
+                )}
+              </section>
+            )}
 
             <section className="settings-section">
               <h3 className="section-label">Accesso non presidiato</h3>

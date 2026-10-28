@@ -30,6 +30,17 @@ pub struct Settings {
     pub lan_visible: bool,
     /// NovaDesk ID of this computer, generated on first start.
     pub device_id: Option<String>,
+    /// Reachable over the Internet (internet.rs); off: LAN only.
+    pub internet_enabled: bool,
+    /// Persistent iroh key (hex), created when Internet access is first turned
+    /// on: its public half is the Internet ID. Same protection as the password hash.
+    pub internet_secret: Option<String>,
+    /// Relay of one's own (`None`: n0's free public relays).
+    pub relay_url: Option<String>,
+    /// Viewers without a password may ask to come in (approval.rs).
+    pub allow_access_requests: bool,
+    /// Someone at the host must accept every connection, also with a password.
+    pub confirm_every_connection: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +52,11 @@ impl Default for Settings {
             unattended_password_strong: false,
             lan_visible: true,
             device_id: None,
+            internet_enabled: false,
+            internet_secret: None,
+            relay_url: None,
+            allow_access_requests: true,
+            confirm_every_connection: false,
         }
     }
 }

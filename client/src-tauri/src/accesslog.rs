@@ -24,6 +24,10 @@ pub enum Outcome {
     WrongPassword,
     /// Refused without trying: too many failures.
     LockedOut,
+    /// Access request (or, with confirmation on, a right password) refused at the host.
+    Rejected,
+    /// Nobody at the host answered.
+    Unanswered,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +35,8 @@ pub enum Outcome {
 pub enum Credential {
     Temporary,
     Fixed,
+    /// No password: an access request accepted at the host.
+    Request,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

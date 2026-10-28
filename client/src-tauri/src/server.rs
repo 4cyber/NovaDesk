@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::net::UdpSocket;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use rand::Rng;
@@ -23,6 +24,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use xcap::Monitor;
 
 use crate::accesslog::{AccessLog, Credential, Outcome};
+use crate::approval::{APPROVAL_TIMEOUT, Approvals, Decision};
 use crate::clipboard::{ClipboardSync, Content, SystemClipboard, POLL_INTERVAL as CLIPBOARD_POLL_INTERVAL};
 use crate::input::InputController;
 use crate::inputblock::InputBlock;
@@ -65,6 +67,10 @@ pub struct AppState {
     /// Connections that have not authenticated yet.
     pending_auth: AtomicUsize,
     pub access_log: AccessLog,
+    /// Requests waiting for someone at the host (temporary password).
+    pub approvals: Approvals,
+    /// Internet access (iroh), while it is on.
+    pub internet: tokio::sync::Mutex<Option<crate::internet::InternetHost>>,
 }
 
 /// Messages to the viewer, in the order they are sent.
@@ -171,6 +177,7 @@ const HOST_FEATURES: &[&str] = &[
     "host_status",
     "monitors",
     "files_sha256",
+    "access_request",
     #[cfg(windows)]
     "block_input",
     #[cfg(windows)]
@@ -258,7 +265,7 @@ pub fn create_initial_state() -> Arc<AppState> {
     state_with_settings(settings)
 }
 
-fn state_with_settings(settings: Settings) -> Arc<AppState> {
+pub(crate) fn state_with_settings(settings: Settings) -> Arc<AppState> {
     let ip = get_local_ip();
     let password = generate_password();
     let device_id = settings.device_id.clone().unwrap_or_else(generate_device_id);
@@ -282,6 +289,8 @@ fn state_with_settings(settings: Settings) -> Arc<AppState> {
         pending_auth: AtomicUsize::new(0),
         // Tests must not touch the real log
         access_log: AccessLog::open(if cfg!(test) { None } else { AccessLog::default_path() }),
+        internet: tokio::sync::Mutex::new(None),
+        approvals: Approvals::default(),
     })
 }
 
@@ -596,9 +605,21 @@ async fn stop_streamer(streamer: Option<(tokio::task::JoinHandle<()>, watch::Sen
 }
 
 async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr) {
+    let (sender, receiver) = socket.split();
+    handle_session(Box::pin(sender), Box::pin(receiver), state, peer, None).await;
+}
+
+/// One viewer, from the LAN (WebSocket) or the Internet (internet.rs).
+/// `peer` is what the login limits count; `label` replaces it in the access log.
+pub async fn handle_session(
+    mut ws_sender: Pin<Box<dyn futures_util::Sink<Message, Error = axum::Error> + Send>>,
+    mut ws_receiver: Pin<Box<dyn futures_util::Stream<Item = Result<Message, axum::Error>> + Send>>,
+    state: Arc<AppState>,
+    peer: IpAddr,
+    label: Option<String>,
+) {
     // Too many connections still in the handshake: refuse before doing any work
     let Some(mut pending) = state.begin_pending_auth() else { return };
-    let (mut ws_sender, mut ws_receiver) = socket.split();
 
     let expected_password = {
         state.config.read().unwrap().password.clone()
@@ -661,10 +682,13 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
         .unattended_password_hash
         .as_deref()
         .and_then(UnattendedSecret::from_phc);
+    // Viewers without a password may ask to come in: only if someone can answer
+    let accepts_requests = state.settings.read().unwrap().allow_access_requests && state.approvals.has_notifier();
     let hello = serde_json::json!({
         "type": "hello",
         "protocol": secure::PROTOCOL_VERSION,
         "sid": B64.encode(sid),
+        "request": accepts_requests,
         "unattended": unattended.as_ref().map(|u| serde_json::json!({
             "salt": u.salt_b64,
             "m": u.m_cost,
@@ -693,7 +717,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
     // Entry of this session in the access log, and the host's request to close it
     let mut log_id: Option<u64> = None;
     let mut kicked: Option<watch::Receiver<bool>> = None;
-    let peer_text = peer.to_canonical().to_string();
+    let peer_text = label.unwrap_or_else(|| peer.to_canonical().to_string());
 
     // Main receive loop for incoming WebSocket messages
     let auth_deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
@@ -848,7 +872,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                     break;
                 }
                 let mut list = Vec::new();
-                let mut reply = serde_json::json!({ "type": "pake_reply", "session": null, "unattended": null });
+                let mut reply = serde_json::json!({ "type": "pake_reply", "session": null, "unattended": null, "request": null });
                 let mut invalid = false;
                 if let Some(share) = str_field("session") {
                     if expected_password.is_empty() {
@@ -874,6 +898,15 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                         None => invalid = true,
                     }
                 }
+                if let (Some(share), true) = (str_field("request"), accepts_requests) {
+                    match HostExchange::respond(&secure::request_prs(), &sid, CredentialKind::Request, share) {
+                        Some(ex) => {
+                            reply["request"] = ex.server_share_b64.clone().into();
+                            list.push((CredentialKind::Request, ex));
+                        }
+                        None => invalid = true,
+                    }
+                }
                 if invalid {
                     let _ = out_tx.send(fail("Richiesta di accesso non valida")).await;
                     break;
@@ -885,11 +918,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                 // Every tag is checked, so timing does not reveal which password matched
                 let mut matched = None;
                 for (kind, ex) in exchanges.take().unwrap_or_default() {
-                    let field = match kind {
-                        CredentialKind::Session => "session",
-                        CredentialKind::Unattended => "unattended",
-                    };
-                    let ok = str_field(field)
+                    let ok = str_field(kind.field())
                         .and_then(|t| B64.decode(t).ok())
                         .is_some_and(|tag| ex.keys().verify_client_tag(&tag));
                     if ok && matched.is_none() {
@@ -903,10 +932,50 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                     let _ = out_tx.send(fail("Password non valida")).await;
                     break;
                 };
-                state.auth_succeeded(peer);
+                let is_request = kind == CredentialKind::Request;
+                // A request is not a right password: the failure count stays until it is accepted
+                if !is_request {
+                    state.auth_succeeded(peer);
+                }
+                // Someone at the host accepts first (approval.rs): always for a request,
+                // for passwords only with "Chiedi conferma per ogni connessione"
+                let ask = is_request
+                    || (state.settings.read().unwrap().confirm_every_connection && state.approvals.has_notifier());
+                if ask {
+                    let code = is_request.then(|| ex.keys().verification_code());
+                    let wait = serde_json::json!({
+                        "type": "auth_wait",
+                        "timeout": APPROVAL_TIMEOUT.as_secs(),
+                        "kind": kind.field(),
+                    });
+                    let _ = out_tx.send(Outgoing::Plain(wait.to_string())).await;
+                    let decision = tokio::select! {
+                        decision = state.approvals.ask(&peer_text, code, APPROVAL_TIMEOUT) => decision,
+                        // The viewer gave up: the request disappears from the host's screen
+                        _ = ws_receiver.next() => Decision::Rejected,
+                    };
+                    let refusal = match decision {
+                        Decision::Accepted => None,
+                        Decision::Rejected => Some((Outcome::Rejected, "Accesso rifiutato dal PC remoto")),
+                        Decision::TimedOut => Some((Outcome::Unanswered, "Nessuno ha accettato la richiesta sul PC remoto")),
+                        Decision::Busy => Some((Outcome::Rejected, "Sul PC remoto c'è già una richiesta di accesso in attesa: riprova tra poco")),
+                    };
+                    if let Some((outcome, message)) = refusal {
+                        state.access_log.failure(&peer_text, outcome);
+                        let _ = out_tx.send(fail(message)).await;
+                        break;
+                    }
+                    if is_request {
+                        state.auth_succeeded(peer);
+                    }
+                }
                 pending.done();
                 used_temporary_password = kind == CredentialKind::Session;
-                let credential = if used_temporary_password { Credential::Temporary } else { Credential::Fixed };
+                let credential = match kind {
+                    CredentialKind::Session => Credential::Temporary,
+                    CredentialKind::Unattended => Credential::Fixed,
+                    CredentialKind::Request => Credential::Request,
+                };
                 let (id, kick) = state.access_log.session_started(&peer_text, credential);
                 log_id = Some(id);
                 kicked = Some(kick);
@@ -924,6 +993,7 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                 rx_cipher = Some(CipherState::new(&keys.client_to_server));
                 authenticated.store(true, Ordering::Relaxed);
 
+                let internet_id = state.internet.lock().await.as_ref().and_then(|h| h.status().id);
                 let res = serde_json::json!({
                     "type": "auth_result",
                     "success": true,
@@ -932,6 +1002,8 @@ async fn handle_ws_session(socket: WebSocket, state: Arc<AppState>, peer: IpAddr
                     "version": env!("NOVADESK_VERSION"),
                     "monitors": monitors,
                     "monitor": monitor_index,
+                    // Known only after authentication: the viewer remembers it to come back from outside
+                    "internet_id": internet_id,
                     // Viewers explain a missing feature instead of a button doing nothing
                     "features": HOST_FEATURES,
                 });
@@ -1672,8 +1744,41 @@ impl FrameSource {
     }
 }
 
+/// Turns Internet access on or off as the settings say (creating the
+/// host's persistent key the first time). Returns the current status.
+pub async fn apply_internet_settings(state: &Arc<AppState>) -> Result<crate::internet::InternetStatus, String> {
+    let mut current = state.internet.lock().await;
+    if let Some(host) = current.take() {
+        host.stop().await;
+    }
+    let (enabled, secret, relay) = {
+        let mut settings = state.settings.write().unwrap();
+        if settings.internet_enabled && settings.internet_secret.is_none() {
+            settings.internet_secret = Some(crate::internet::new_secret_hex());
+            settings.save()?;
+        }
+        (settings.internet_enabled, settings.internet_secret.clone(), settings.relay_url.clone())
+    };
+    if !enabled {
+        return Ok(Default::default());
+    }
+    let secret = secret.as_deref().and_then(crate::internet::secret_from_hex).ok_or("Chiave per Internet non valida nelle impostazioni")?;
+    let host = crate::internet::InternetHost::start(state.clone(), secret, relay.as_deref()).await?;
+    let status = host.status();
+    *current = Some(host);
+    Ok(status)
+}
+
 pub async fn start_server(state: Arc<AppState>) {
     let port = state.config.read().unwrap().port;
+    if state.settings.read().unwrap().internet_enabled {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = apply_internet_settings(&state).await {
+                eprintln!("⚠️ [NovaDesk] {}", e);
+            }
+        });
+    }
     let (device_id, visible) = (
         state.config.read().unwrap().device_id.clone(),
         state.settings.read().unwrap().lan_visible,

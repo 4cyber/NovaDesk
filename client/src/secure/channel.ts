@@ -22,7 +22,9 @@ const KIND_FRAME = 1;
 const KIND_FILE = 2;
 
 type Point = InstanceType<typeof ristretto255.Point>;
-type Kind = 'session' | 'unattended';
+/** `request`: no password, someone at the host must accept (see approval.rs). */
+type Kind = 'session' | 'unattended' | 'request';
+const KINDS: Kind[] = ['session', 'unattended', 'request'];
 
 /**
  * A host's fixed (unattended) password, remembered to reconnect without typing
@@ -43,6 +45,9 @@ export interface ChannelHandlers {
   onFrame(jpeg: Uint8Array): void;
   /** File content of a transfer (see src-tauri/src/transfer.rs). */
   onFile?(id: number, data: Uint8Array): void;
+  /** Someone at the host must accept (within `timeout` seconds). `code`: the
+   *  verification code of a request without password, shown on both screens. */
+  onWaitingApproval?(timeout: number, code: string | null): void;
   /** Wrong password, locked out, outdated host, tampering... The socket should be closed. */
   onFailure(message: string): void;
   /** Authenticated with the fixed password (to remember), or `null`: the
@@ -81,6 +86,14 @@ interface Keys {
   serverTag: Uint8Array;
   c2s: Uint8Array;
   s2c: Uint8Array;
+  /** Four digits shown on both sides for an access request. */
+  code: string;
+}
+
+/** Same four digits as `SessionKeys::verification_code` in secure.rs. */
+function verificationCode(bytes: Uint8Array): string {
+  const n = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
+  return String(n % 10000).padStart(4, '0');
 }
 
 function deriveKeys(sid: Uint8Array, clientShare: Uint8Array, serverShare: Uint8Array, shared: Point): Keys {
@@ -92,6 +105,7 @@ function deriveKeys(sid: Uint8Array, clientShare: Uint8Array, serverShare: Uint8
     serverTag: hmac(sha256, expand('NovaDesk confirm server'), concatBytes(enc('server'), transcript)),
     c2s: expand('NovaDesk client to server'),
     s2c: expand('NovaDesk server to client'),
+    code: verificationCode(expand('NovaDesk verification code')),
   };
 }
 
@@ -202,6 +216,11 @@ export class SecureChannel {
       this.fail(msg.message || 'Accesso negato');
       return;
     }
+    if (msg.type === 'auth_wait' && this.state === 'ok') {
+      const code = msg.kind === 'request' ? this.exchanges.request?.keys?.code ?? null : null;
+      this.handlers.onWaitingApproval?.(typeof msg.timeout === 'number' ? msg.timeout : 30, code);
+      return;
+    }
     if (this.state === 'hello' && msg.type === 'hello') {
       void this.start(msg);
     } else if (this.state === 'reply' && msg.type === 'pake_reply') {
@@ -239,6 +258,22 @@ export class SecureChannel {
     this.state = 'deriving';
     try {
       this.sid = fromB64(hello.sid);
+      if (!this.password && !this.saved) {
+        // No password at all: ask whoever sits at the host
+        if (hello.request !== true) {
+          this.fail('Il PC remoto non accetta richieste senza password: inserisci la password');
+          return;
+        }
+        this.exchanges.request = new Exchange(sessionPrs(''), this.sid, 'request');
+        this.state = 'reply';
+        this.handlers.send(JSON.stringify({
+          type: 'pake_init',
+          session: null,
+          unattended: null,
+          request: toB64(this.exchanges.request.share),
+        }));
+        return;
+      }
       this.exchanges.session = new Exchange(sessionPrs(this.password), this.sid, 'session');
       const u = hello.unattended;
       const useSaved = !this.password && !!this.saved;
@@ -271,7 +306,7 @@ export class SecureChannel {
 
   private confirm(reply: any) {
     const tags: Partial<Record<Kind, string>> = {};
-    for (const kind of ['session', 'unattended'] as Kind[]) {
+    for (const kind of KINDS) {
       const ex = this.exchanges[kind];
       const share = reply[kind];
       if (ex && typeof share === 'string') {
@@ -284,6 +319,7 @@ export class SecureChannel {
       type: 'pake_confirm',
       session: tags.session ?? null,
       unattended: tags.unattended ?? null,
+      request: tags.request ?? null,
     }));
   }
 
@@ -296,7 +332,7 @@ export class SecureChannel {
       return;
     }
     // The host proves it knows the password too: this rules out an impostor in between
-    const kind = (['session', 'unattended'] as Kind[])
+    const kind = KINDS
       .find(k => { const keys = this.exchanges[k]?.keys; return keys && sameBytes(keys.serverTag, tag); });
     const keys = kind && this.exchanges[kind]!.keys;
     if (!keys) {

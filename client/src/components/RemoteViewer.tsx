@@ -15,6 +15,7 @@ interface HostMonitor {
 import { TouchMode } from '../types';
 import { createDecoders } from '../frameDecoder';
 import { kbDiff, KB_SENTINEL } from '../softKeyboard';
+import { INTERNET_PORT, shortInternetId } from '../internetId';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { SecureChannel } from '../secure/channel';
@@ -27,15 +28,19 @@ import { FileManager } from './FileManager';
 interface RemoteViewerProps {
   host: string;
   port: number;
+  /** Overrides `ws://host:port/ws` (Internet hosts go through the app's proxy). */
+  socketUrl?: string;
   password?: string;
   /** Remembered fixed password, used when `password` is empty. */
   credential?: SavedCredential;
   onCredential?: (credential: SavedCredential | null) => void;
+  /** The host's Internet ID (`null`: Internet access off), told after authentication. */
+  onInternetId?: (id: string | null) => void;
   onDisconnect: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
 }
 
-type Phase = 'connecting' | 'authenticating' | 'waiting' | 'live';
+type Phase = 'connecting' | 'authenticating' | 'approval' | 'waiting' | 'live';
 type Quality = 'high' | 'balanced' | 'fast';
 
 const QUALITY: Record<Quality, { label: string; scale: number; quality: number }> = {
@@ -93,12 +98,15 @@ const SOFT_KEYS = ['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft'
 export const RemoteViewer: FC<RemoteViewerProps> = ({
   host,
   port,
+  socketUrl,
   password = '',
   credential,
   onCredential,
+  onInternetId,
   onDisconnect,
   onToast
 }) => {
+  const hostLabel = port === INTERNET_PORT ? `Internet · ${shortInternetId(host)}` : host;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   // Every message goes through the encrypted channel once authenticated
@@ -126,6 +134,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   /** From `auth_result`: hosts before 28/10/2026 send neither (`features` null). */
   /** The host's screen is blacked out for whoever sits there (`privacy`). */
   const [privacyOn, setPrivacyOn] = useState(false);
+  /** Verification code of a request without password, while it waits. */
+  const [approvalCode, setApprovalCode] = useState<string | null>(null);
   const [monitors, setMonitors] = useState<HostMonitor[]>([]);
   const [monitorIndex, setMonitorIndex] = useState(0);
   const [hostInfo, setHostInfo] = useState<{ version: string | null; features: string[] | null } | null>(null);
@@ -163,6 +173,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   // Callbacks from the parent are read through refs so that the connection
   // effect does not restart when they change identity.
   const onToastRef = useRef(onToast);
+  const onInternetIdRef = useRef(onInternetId);
+  onInternetIdRef.current = onInternetId;
   const onDisconnectRef = useRef(onDisconnect);
   const onCredentialRef = useRef(onCredential);
   onToastRef.current = onToast;
@@ -337,7 +349,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
   // WebSocket lifecycle
   useEffect(() => {
-    const ws = new WebSocket(`ws://${host}:${port}/ws`);
+    const ws = new WebSocket(socketUrl ?? `ws://${host}:${port}/ws`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
     let closedByUs = false;
@@ -416,6 +428,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             features: Array.isArray(msg.features) ? msg.features : null,
           });
           if (Array.isArray(msg.monitors)) setMonitors(msg.monitors);
+          // Hosts before 28/10 do not send it: nothing to change then
+          if ('internet_id' in msg) onInternetIdRef.current?.(typeof msg.internet_id === 'string' ? msg.internet_id : null);
           if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
         }
         if (msg?.type === 'privacy') {
@@ -446,6 +460,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       onCredential: c => onCredentialRef.current?.(c),
       onFrame: jpeg => onFrame(jpeg.slice().buffer),
       onFile: (id, data) => transfers?.handleFile(id, data),
+      onWaitingApproval: (_timeout, code) => {
+        setApprovalCode(code);
+        setPhase('approval');
+      },
       onFailure: message => {
         authFailed = true;
         onToastRef.current(message, 'warning');
@@ -552,7 +570,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
     ws.onerror = () => {
       if (!closedByUs && firstFrame && !authFailed) {
-        onToastRef.current(`Impossibile connettersi a ${host}:${port}. Verifica l'indirizzo e che NovaDesk sia aperto.`, 'warning');
+        onToastRef.current(`Impossibile connettersi a ${hostLabel}. Verifica l'indirizzo e che NovaDesk sia aperto.`, 'warning');
       }
     };
 
@@ -577,7 +595,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       }
     };
     // `credential` is read once per connection, like the password
-  }, [host, port, password]);
+  }, [host, port, password, socketUrl]);
 
   useEffect(() => {
     const handleFsChange = () => setIsFullscreen(!!document.fullscreenElement);
@@ -934,6 +952,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const phaseText: Record<Exclude<Phase, 'live'>, string> = {
     connecting: 'Connessione in corso…',
     authenticating: 'Verifica della password…',
+    approval: approvalCode
+      ? `In attesa che qualcuno sul PC remoto accetti la richiesta. Codice di verifica: ${approvalCode} (deve essere uguale a quello sul PC remoto)`
+      : 'In attesa che qualcuno sul PC remoto accetti il collegamento…',
     waiting: 'In attesa del primo fotogramma…',
   };
 
@@ -1010,7 +1031,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       >
         <div className="hud-host">
           <span className={`status-dot${phase === 'live' ? ' on' : ''}`} />
-          <span className="mono">{host}</span>
+          <span className="mono">{hostLabel}</span>
         </div>
 
         <div className="hud-stats">
@@ -1198,7 +1219,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           <div className="overlay-box">
             <LoaderCircle size={28} className="spin" />
             <h2>{phaseText[phase]}</h2>
-            <span className="mono">{host}:{port}</span>
+            <span className="mono">{port === INTERNET_PORT ? hostLabel : `${host}:${port}`}</span>
             <button className="btn btn-secondary btn-sm" onClick={onDisconnect}>Annulla</button>
           </div>
         </div>

@@ -6,8 +6,8 @@ export interface AccessEntry {
   ip: string;
   /** Unix time in seconds. */
   time: number;
-  outcome: 'connected' | 'wrong_password' | 'locked_out';
-  credential: 'temporary' | 'fixed' | null;
+  outcome: 'connected' | 'wrong_password' | 'locked_out' | 'rejected' | 'unanswered';
+  credential: 'temporary' | 'fixed' | 'request' | null;
   end: number | null;
   count: number;
   active: boolean;
@@ -18,7 +18,7 @@ export const clearAccessLog = () => invoke<void>('clear_access_log');
 export const disconnectSession = (id: number) => invoke<boolean>('disconnect_session', { id });
 
 export const credentialLabel = (c: AccessEntry['credential']) =>
-  c === 'fixed' ? 'password fissa' : c === 'temporary' ? 'password temporanea' : '';
+  c === 'fixed' ? 'password fissa' : c === 'temporary' ? 'password temporanea' : c === 'request' ? 'richiesta accettata' : '';
 
 export function formatDuration(seconds: number): string {
   if (seconds < 60) return `${Math.max(0, Math.round(seconds))} s`;
@@ -36,6 +36,8 @@ export function formatTime(seconds: number): string {
 /** One line describing an entry (used by the settings list). */
 export function describeEntry(e: AccessEntry): string {
   if (e.outcome === 'wrong_password') return e.count > 1 ? `${e.count} password errate` : 'Password errata';
+  if (e.outcome === 'rejected') return e.count > 1 ? `Richiesta rifiutata (${e.count} volte)` : 'Richiesta di accesso rifiutata';
+  if (e.outcome === 'unanswered') return e.count > 1 ? `Richiesta senza risposta (${e.count} volte)` : 'Richiesta di accesso senza risposta';
   if (e.outcome === 'locked_out') return e.count > 1 ? `Bloccato ${e.count} volte (troppi tentativi)` : 'Bloccato (troppi tentativi)';
   const how = credentialLabel(e.credential);
   if (e.active) return `Collegato ora, con ${how}`;

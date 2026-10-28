@@ -12,6 +12,8 @@ export interface SavedDevice {
   named?: boolean;
   /** Fixed password of the host, stored derived (see SavedCredential). */
   credential?: SavedCredential;
+  /** Internet ID the host announced on a LAN connection: used when it is not on the LAN. */
+  internetId?: string;
 }
 
 export type TouchMode = 'direct' | 'trackpad';

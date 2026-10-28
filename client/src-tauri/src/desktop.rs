@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -74,6 +74,8 @@ struct SettingsView {
     tray_available: bool,
     /// The fixed password is long enough for the system service.
     unattended_strong: bool,
+    allow_access_requests: bool,
+    confirm_every_connection: bool,
 }
 
 /// Whether the tray icon exists (needs AppIndicator support on Linux).
@@ -90,6 +92,8 @@ fn get_settings(app: AppHandle, state: State<Arc<AppState>>, tray: State<TrayAva
         lan_visible: s.lan_visible,
         tray_available: tray.0.load(Ordering::Relaxed),
         unattended_strong: s.unattended_password_strong,
+        allow_access_requests: s.allow_access_requests,
+        confirm_every_connection: s.confirm_every_connection,
     }
 }
 
@@ -174,6 +178,8 @@ fn update_settings(
     start_minimized: Option<bool>,
     close_to_tray: Option<bool>,
     lan_visible: Option<bool>,
+    allow_access_requests: Option<bool>,
+    confirm_every_connection: Option<bool>,
 ) -> Result<(), String> {
     if let (Some(v), Some(d)) = (lan_visible, state.discovery.get()) {
         d.set_visible(v);
@@ -188,7 +194,77 @@ fn update_settings(
     if let Some(v) = close_to_tray {
         s.close_to_tray = v;
     }
+    if let Some(v) = allow_access_requests {
+        s.allow_access_requests = v;
+    }
+    if let Some(v) = confirm_every_connection {
+        s.confirm_every_connection = v;
+    }
     s.save()
+}
+
+/// Internet access as shown in the settings.
+#[derive(Serialize)]
+struct InternetView {
+    enabled: bool,
+    /// Relay of one's own, if set.
+    relay_url: Option<String>,
+    #[serde(flatten)]
+    status: crate::internet::InternetStatus,
+}
+
+async fn internet_view(state: &Arc<AppState>) -> InternetView {
+    let status = state.internet.lock().await.as_ref().map(|h| h.status()).unwrap_or_default();
+    let s = state.settings.read().unwrap();
+    InternetView { enabled: s.internet_enabled, relay_url: s.relay_url.clone(), status }
+}
+
+#[tauri::command]
+async fn get_internet(state: State<'_, Arc<AppState>>) -> Result<InternetView, ()> {
+    Ok(internet_view(state.inner()).await)
+}
+
+/// Turns Internet access on or off and sets the relay (`None` or empty: n0's public ones).
+#[tauri::command]
+async fn set_internet(state: State<'_, Arc<AppState>>, enabled: bool, relay_url: Option<String>) -> Result<InternetView, String> {
+    let relay_url = relay_url.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+    if let Some(relay) = &relay_url {
+        crate::internet::validate_relay(relay)?;
+    }
+    {
+        let mut s = state.settings.write().unwrap();
+        s.internet_enabled = enabled;
+        s.relay_url = relay_url;
+        s.save()?;
+    }
+    let state = state.inner().clone();
+    crate::server::apply_internet_settings(&state).await?;
+    Ok(internet_view(&state).await)
+}
+
+/// QR code (SVG) of this host's Internet link, while Internet access is on.
+#[tauri::command]
+async fn internet_qr(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let id = state.internet.lock().await.as_ref().and_then(|h| h.status().id).ok_or("Accesso via Internet spento")?;
+    crate::internet::qr_svg(&id)
+}
+
+/// Where the viewer's local proxy to Internet hosts listens (started on first use).
+#[tauri::command]
+async fn internet_proxy() -> Result<crate::internet::ProxyInfo, String> {
+    crate::internet::proxy().await
+}
+
+/// Access requests waiting for an answer (also those whose event the window missed).
+#[tauri::command]
+fn get_access_requests(state: State<Arc<AppState>>) -> Vec<crate::approval::AccessRequest> {
+    state.approvals.pending()
+}
+
+/// Accetta / Rifiuta; false if the request is gone (timed out or the viewer left).
+#[tauri::command]
+fn answer_access_request(state: State<Arc<AppState>>, id: u64, accept: bool) -> bool {
+    state.approvals.answer(id, accept)
 }
 
 /// Who connected to this PC, newest first (also the sessions in progress).
@@ -479,6 +555,12 @@ fn run_gui() {
         .manage(TrayAvailable(AtomicBool::new(false)))
         .manage(localfs::LocalWrites::default())
         .setup(|app| {
+            // Access requests (temporary password) come up even with the window in the tray
+            let handle = app.handle().clone();
+            app.state::<Arc<AppState>>().approvals.set_notifier(move |request| {
+                show_main_window(&handle);
+                let _ = handle.emit("access-request", request.clone());
+            });
             let tray_ok = match build_tray(app) {
                 Ok(()) => true,
                 Err(e) => {
@@ -516,6 +598,12 @@ fn run_gui() {
             set_unattended_password,
             get_system_service,
             get_access_log,
+            get_access_requests,
+            answer_access_request,
+            get_internet,
+            set_internet,
+            internet_proxy,
+            internet_qr,
             clear_access_log,
             disconnect_session,
             set_system_service,

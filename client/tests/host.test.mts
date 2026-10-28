@@ -149,6 +149,10 @@ test('password errata rifiutata', async () => {
   await assert.rejects(connect('sbagliata'), /Password non valida/);
 });
 
+test('senza password: un host senza nessuno davanti non accetta richieste', async () => {
+  await assert.rejects(connect(''), /non accetta richieste senza password/);
+});
+
 test('i viewer con il vecchio protocollo in chiaro vengono respinti', async () => {
   const { ws, next } = await rawSocket();
   ws.send(JSON.stringify({ type: 'auth', password: PASSWORD }));
@@ -170,6 +174,9 @@ test('auth_result con versione, funzioni e monitor; scelta del monitor', async (
   assert.ok(auth.features.includes('files_sha256'));
   assert.ok(auth.features.includes('monitors'));
   assert.ok(auth.monitors.length >= 1);
+  // Internet access is off in the test host: the key is there, empty
+  assert.ok('internet_id' in auth);
+  assert.equal(auth.internet_id, null);
   s.channel.sendJson({ type: 'select_monitor', index: 99 });
   const reply = await s.next(m => m.type === 'monitor');
   assert.equal(reply.index, auth.monitor);

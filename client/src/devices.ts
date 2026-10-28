@@ -24,6 +24,16 @@ export function storeDevices(devices: SavedDevice[]) {
   }
 }
 
+/** Remembers the Internet ID a LAN host announced (`null`: it has Internet access off). */
+export function rememberInternetId(host: string, port: number, internetId: string | null) {
+  const id = `${host}:${port}`;
+  storeDevices(loadDevices().map(d => {
+    if (d.id !== id) return d;
+    const { internetId: _old, ...rest } = d;
+    return internetId ? { ...rest, internetId } : rest;
+  }));
+}
+
 /** Remembers (or with `null` forgets) the fixed password of a recent device. */
 export function rememberCredential(host: string, port: number, credential: SavedCredential | null) {
   const id = `${host}:${port}`;

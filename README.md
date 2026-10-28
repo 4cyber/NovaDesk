@@ -152,6 +152,8 @@ Dall'icona a ingranaggio in alto a destra:
 - **Visibile nella rete** (attivo di default): annuncia questo PC agli altri NovaDesk della rete via mDNS (`_novadesk._tcp`) con nome, ID, sistema operativo e porta, mai la password. Se lo disattivi, il PC non compare nelle liste ma resta raggiungibile con l'indirizzo.
 - **Accesso non presidiato**: una password fissa valida insieme a quella temporanea. È salvata come hash in `~/.config/novadesk/settings.json` (`%APPDATA%\novadesk\settings.json` su Windows) e vale anche per `novadesk --server`. Dopo 5 tentativi sbagliati un indirizzo è bloccato per un minuto.
 - Nella barra del viewer: **Blocca mouse e tastiera** e **Oscura lo schermo** del PC remoto (solo con host Windows): chi è davanti al PC non può interferire né vedere; tutto torna normale a fine sessione.
+- **Richieste di accesso**: chi non ha la password può chiedere di collegarsi lasciando vuoto il campo password; sul PC compare *Accetta / Rifiuta* con un codice di verifica di 4 cifre, uguale sui due schermi. Opzione *Chiedi conferma per ogni connessione* (spenta) per chiedere l'Accetta anche a chi ha la password.
+- **Accesso via Internet** (spento di default): vedi *Connessione via Internet*.
 - **Registro accessi**: chi si è collegato (o ha sbagliato password), quando, da quale indirizzo e con quale password. Mentre qualcuno controlla il PC, la schermata principale lo mostra con il pulsante *Disconnetti*.
 - **Servizio di sistema** (solo Windows, sezione *Controllo completo*): chi si collega vede e controlla anche la richiesta di amministratore (UAC), la schermata di blocco e le finestre aperte come amministratore, e `Ctrl+Alt+Canc` funziona. Attivarlo chiede i permessi di amministratore e richiede una password fissa di almeno 12 caratteri; finché è attivo, la password temporanea vale per una sola sessione. Non rende raggiungibile la schermata di accesso dopo un riavvio o un logout (serve un utente collegato con NovaDesk aperto).
 
@@ -211,11 +213,14 @@ Il servizio deve vedere le variabili della sessione grafica (`XDG_SESSION_TYPE`,
 
 ### 🌍 Connessione via Internet
 
-La connessione è cifrata e autenticata con la password (vedi *Sicurezza* più sotto), ma il servizio non è pensato per stare esposto su Internet: **non aprire la porta 7860 sul router.** Per collegarti da fuori casa:
+Di default NovaDesk funziona **solo nella rete locale**. Per raggiungere un PC da un'altra rete, sul PC da controllare apri *Impostazioni → Accesso via Internet* e attiva **Raggiungibile via Internet**: compare un **ID Internet** (64 caratteri) da copiare e mandare insieme alla password. Chi si collega lo incolla nel campo dell'indirizzo, come un IP.
 
-1. **[Tailscale](https://tailscale.com/)** (consigliato): VPN mesh gratuita e cifrata, poi usa l'IP Tailscale del PC.
-2. **Cloudflare Tunnel**: `cloudflared tunnel --url http://localhost:7860` fornisce un indirizzo HTTPS.
-3. **WireGuard** / VPN del router.
+- **Niente porte da aprire sul router e niente server del progetto.** I due PC si collegano direttamente attraverso i NAT quando possono ([iroh](https://www.iroh.computer/), QUIC). Se non ci riescono, il traffico passa da un relay: di default quelli pubblici e gratuiti di n0, oppure un **relay personale** (Raspberry Pi, VM gratuita...) indicato nelle impostazioni.
+- **Il relay vede solo dati cifrati**: la password e la cifratura sono le stesse della rete locale (vedi *Sicurezza*).
+- L'ID Internet resta sempre lo stesso, anche spegnendo e riaccendendo l'opzione: cambia solo se cancelli le impostazioni di NovaDesk.
+- Funziona tra le app desktop; il client web nel browser resta solo per la rete locale, e l'app Android per ora non lo supporta.
+
+In alternativa, senza attivare nulla: [Tailscale](https://tailscale.com/) (VPN mesh gratuita) su entrambi i PC, poi usa l'IP Tailscale come in LAN. **Non aprire la porta 7860 sul router.**
 
 ---
 

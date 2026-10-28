@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import type { FC, FormEvent, MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  Copy, Check, RefreshCw, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole,
+  Copy, Check, RefreshCw, Globe, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole,
   Download, LoaderCircle, Wifi, Star, Pencil, Plus, BookUser
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
@@ -11,6 +11,7 @@ import { loadDevices, storeDevices } from '../devices';
 import { Header } from './Header';
 import { Settings } from './Settings';
 import { ActiveSessions } from './ActiveSessions';
+import { INTERNET_PORT, parseInternetId, shortInternetId } from '../internetId';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 /** The mobile app is a viewer only: no host server, settings, updates or mDNS there. */
@@ -38,7 +39,8 @@ interface UpdateInfo {
 }
 
 interface DashboardProps {
-  onConnect: (host: string, port: number, password: string, credential?: SavedCredential) => void;
+  /** `record`: the saved device, when it is reached by another route (its Internet ID). */
+  onConnect: (host: string, port: number, password: string, credential?: SavedCredential, record?: { host: string; port: number }) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
 }
 
@@ -48,6 +50,8 @@ function formatId(id: string): string {
 
 /** "host", "host:port" or a pasted URL; the port defaults to 7860. */
 function parseAddress(raw: string): { host: string; port: number } | null {
+  const internetId = parseInternetId(raw);
+  if (internetId) return { host: internetId, port: INTERNET_PORT };
   const cleaned = raw.trim().replace(/^(http|https|ws|wss):\/\//i, '').replace(/\/.*$/, '');
   if (!cleaned) return null;
   const [host, p] = cleaned.split(':');
@@ -103,6 +107,8 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const [isServerRunning, setIsServerRunning] = useState(false);
   const [recentDevices, setRecentDevices] = useState<SavedDevice[]>(loadDevices);
   const [controlledBy, setControlledBy] = useState(0);
+  /** This PC's Internet ID while Internet access is on. */
+  const [internetId, setInternetId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [unattended, setUnattended] = useState(false);
 
@@ -151,6 +157,9 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
       const cfg = await invoke<LocalHostConfig>('get_host_config');
       if (cfg && cfg.device_id) {
         setLocalConfig(cfg);
+        invoke<{ enabled: boolean; id: string | null }>('get_internet')
+          .then(i => setInternetId(i.enabled ? i.id : null))
+          .catch(() => {});
         setIsServerRunning(true);
         return;
       }
@@ -210,7 +219,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     const existing = recentDevices.find(d => d.id === id);
     const device: SavedDevice = existing
       ? { ...existing, name: existing.named ? existing.name : name ?? existing.name, lastConnected: Date.now() }
-      : { id, name: name ?? `PC ${host}`, host, port, lastConnected: Date.now() };
+      : { id, name: name ?? (port === INTERNET_PORT ? `PC ${shortInternetId(host)}` : `PC ${host}`), host, port, lastConnected: Date.now() };
     updateDevices([device, ...recentDevices.filter(d => d.id !== id)]);
   };
 
@@ -261,14 +270,15 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   /** Uses the typed password, or the fixed one remembered for this device. */
   const connectTo = (host: string, port: number) => {
     const lan = lanDevices.find(d => d.host === host && d.port === port);
-    const credential = recentDevices.find(d => d.id === `${host}:${port}`)?.credential;
-    if (!targetPassword && !credential) {
-      setTargetHost(port === 7860 ? host : `${host}:${port}`);
-      passwordRef.current?.focus();
-      onToast(`Inserisci la password di ${lan?.name ?? host}`, 'info');
+    const saved = recentDevices.find(d => d.id === `${host}:${port}`);
+    const credential = saved?.credential;
+    // Without a password the viewer asks whoever sits at that PC to accept
+    saveDevice(host, port, lan?.name);
+    // Not on this network: reach it through the Internet ID it announced over the LAN
+    if (saved?.internetId && port !== INTERNET_PORT && !lan) {
+      onConnect(saved.internetId, INTERNET_PORT, targetPassword, credential, { host, port });
       return;
     }
-    saveDevice(host, port, lan?.name);
     onConnect(host, port, targetPassword, credential);
   };
 
@@ -289,10 +299,11 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     if (addr) connectTo(addr.host, addr.port);
   };
 
-  const addressOf = (d: { host: string; port: number }) => (d.port === 7860 ? d.host : `${d.host}:${d.port}`);
+  const addressOf = (d: { host: string; port: number }) =>
+    d.port === INTERNET_PORT ? `Internet · ${shortInternetId(d.host)}` : d.port === 7860 ? d.host : `${d.host}:${d.port}`;
 
   const selectDevice = (device: SavedDevice) => {
-    setTargetHost(device.port === 7860 ? device.host : `${device.host}:${device.port}`);
+    setTargetHost(device.port === 7860 || device.port === INTERNET_PORT ? device.host : `${device.host}:${device.port}`);
     passwordRef.current?.focus();
   };
 
@@ -357,6 +368,14 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
         <span className="device-meta">
           <Clock size={13} />
           {timeAgo(device.lastConnected)}
+          {device.internetId && (
+            <span
+              className="device-saved"
+              title="Raggiungibile anche via Internet: se non è nella tua rete, NovaDesk si collega con il suo ID Internet"
+            >
+              <Globe size={13} />
+            </span>
+          )}
           {device.credential && (
             <span className="device-saved" title="Password fissa salvata: ti colleghi senza scriverla">
               <LockKeyhole size={13} />
@@ -406,6 +425,16 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
               <CopyButton text={address} label="Indirizzo" onToast={onToast} />
             </div>
           </div>
+
+          {internetId && (
+            <div className="field-block">
+              <span className="field-name">ID Internet</span>
+              <div className="value-row">
+                <span className="value mono" title={internetId}>{shortInternetId(internetId)}</span>
+                <CopyButton text={internetId} label="ID Internet" onToast={onToast} />
+              </div>
+            </div>
+          )}
 
           <div className="field-block">
             <span className="field-name">Password temporanea</span>
@@ -475,7 +504,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                       ref={passwordRef}
                       type="password"
                       className="input"
-                      placeholder="Password del PC remoto"
+                      placeholder="Vuota: chiedi l'accesso"
                       value={targetPassword}
                       onChange={(e) => setTargetPassword(e.target.value)}
                     />

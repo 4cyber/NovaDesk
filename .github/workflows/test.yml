@@ -1,0 +1,108 @@
+# Controlli senza release: per provare un ramo prima di unirlo a main (dove ogni push
+# pubblica una Release). Parte a ogni push su un ramo diverso da main, sulle pull request
+# e a mano (Actions -> Test -> Run workflow).
+#
+# Linux: TypeScript, clippy senza avvisi, test Rust e test di protocollo contro l'host vero
+# (npm run test:host). Windows: clippy senza avvisi di app e servizio (compila davvero il
+# codice #[cfg(windows)], che su Linux non si compila).
+
+name: Test
+
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+# Un nuovo push sullo stesso ramo annulla il controllo precedente
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    # 24.04: header PipeWire gia' abbastanza recenti (le release usano 22.04, vedi release.yml)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Dipendenze di sistema
+        run: |
+          APT="-o Acquire::Languages=none -o Acquire::Retries=5"
+          for i in 1 2 3; do sudo apt-get $APT update && break; sleep 20; done
+          sudo apt-get $APT install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libpipewire-0.3-dev libspa-0.2-dev libclang-dev \
+            libdbus-1-dev libgbm-dev libegl1-mesa-dev libwayland-dev \
+            libxcb1-dev libxcb-randr0-dev libxrandr-dev libxdo-dev libudev-dev
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri -> target
+
+      - name: Frontend (TypeScript e build, serve anche a Tauri)
+        working-directory: client
+        run: |
+          npm ci
+          npx tsc --noEmit -p .
+          npm run build
+
+      - name: Clippy
+        working-directory: client/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test Rust
+        working-directory: client/src-tauri
+        run: cargo test --lib
+
+      - name: Test di protocollo contro l'host
+        working-directory: client
+        run: npm run test:host
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client/src-tauri -> target
+            service -> target
+
+      - name: Servizio di sistema (clippy, poi build per l'installer)
+        working-directory: service
+        run: |
+          cargo clippy --tests -- -D warnings
+          cargo build --release
+
+      - name: Frontend
+        working-directory: client
+        run: |
+          npm ci
+          npm run build
+
+      - name: Clippy dell'app
+        working-directory: client/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
