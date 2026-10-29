@@ -18,6 +18,7 @@ export const CHANGELOG: ChangelogEntry[] = [
       'Richiesta di accesso senza password: chi è al PC accetta o rifiuta, con un codice di 4 cifre da confrontare sui due schermi. Facoltativo: conferma per ogni connessione.',
       'Solo trasferimento file: pulsante "File" accanto a "Connetti". Niente schermo, mouse e tastiera, solo i file (e molta meno banda).',
       'Novità di ogni versione nelle impostazioni.',
+      'Nuova icona dell\'app.',
       'Android: la schermata non finisce più sotto le barre del telefono, la tastiera non copre la pagina e la linguetta per riaprire la barra del viewer si tocca facilmente.',
       'Sicurezza: siti aperti nel browser non possono più chiedere l\'accesso al PC, regole più strette su cosa l\'app può caricare, cartella degli appunti privata su Linux.',
       'Trasferimento file: un elemento sparito dal PC remoto ora dà un errore invece di un "completato" vuoto.',

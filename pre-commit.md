@@ -76,3 +76,12 @@ Per ogni voce: cosa cambia, file toccati, come è stato verificato e cosa resta 
 - **Verificato**: `npm run test:host` 10/10 (nuovo: `hello` con `files_only`, `auth_result.mode`, comandi dello schermo senza risposta, elenco file funzionante, sessioni segnate nel registro); test Rust 25; tsc; clippy `-D warnings` Linux e Windows. App vera in Xephyr: modulo con "File" → schermata file su un host locale `--server` (nessuna cattura nel log), Disconnetti; "File" verso il PC Windows 1.0.7 → avviso di aggiornare in 0,4 s, prima dell'autenticazione; Novità aperte e chiuse.
 - **Da provare**: Android (pulsante File e schermata a un solo pannello), richiesta di accesso senza password in modalità file, banner dopo un aggiornamento vero (serve una Release).
 - **Alla Release**: controllare la data della 1.0.8 in `changelog.ts`.
+
+## 29/10 — Nuova icona dell'app
+
+- **Sorgente**: `client/icona.png` (2048 px, la Terra con l'alba nello spazio; sostituisce `icona.jpg`). Niente scritta, quindi le taglie piccole usano un'inquadratura stretta su alba e orizzonte invece del logo completo.
+- **Desktop**: `app-icon.png` (immagine intera con angoli arrotondati come prima) → `npx tauri icon`; dalla variante stretta (`app-icon-small.png`) `32x32.png`, `Square30x30`, `Square44x44`, le taglie 16-48 di `icon.ico` e `tray.png` (incorporata nel binario). `public/logo.png` (barra in alto, client web, favicon) a 96 px.
+- **Android**: icona adattiva con l'immagine intera come primo piano (il sistema ne mostra il centro, che è proprio l'alba), sfondo `#04002B` al posto del bianco; `ic_launcher`/`ic_launcher_round` per i telefoni vecchi.
+- Riga "Nuova icona dell'app" nelle Novità della 1.0.8; `PROJECT_STATUS.md` spiega come rigenerarle.
+- **Verificato**: anteprime a tutte le taglie (anche la maschera rotonda di Android); tsc, build del frontend, clippy `-D warnings`, test Rust 25, `npm run test:host` 10/10.
+- **Da provare**: icona vera su Windows (barra delle applicazioni, tray, installer), sul launcher Android e nel menu di Linux.
