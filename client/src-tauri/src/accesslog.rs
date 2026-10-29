@@ -51,6 +51,9 @@ pub struct Entry {
     /// End of the session; `None` while it runs (or if the host stopped first).
     #[serde(default)]
     pub end: Option<u64>,
+    /// File transfer only: no screen, no mouse and keyboard.
+    #[serde(default)]
+    pub files_only: bool,
     /// Attempts merged into this entry (failures only).
     #[serde(default = "one")]
     pub count: u32,
@@ -119,13 +122,13 @@ impl AccessLog {
         } else {
             let id = inner.next_id;
             inner.next_id += 1;
-            Self::push(&mut inner, Entry { id, ip: ip.to_string(), time, outcome, credential: None, end: None, count: 1, active: false });
+            Self::push(&mut inner, Entry { id, ip: ip.to_string(), time, outcome, credential: None, end: None, files_only: false, count: 1, active: false });
         }
         self.save(&inner);
     }
 
     /// A session starts: returns its id and a flag set when the host wants it closed.
-    pub fn session_started(&self, ip: &str, credential: Credential) -> (u64, watch::Receiver<bool>) {
+    pub fn session_started(&self, ip: &str, credential: Credential, files_only: bool) -> (u64, watch::Receiver<bool>) {
         let mut inner = self.inner.lock().unwrap();
         let id = inner.next_id;
         inner.next_id += 1;
@@ -136,6 +139,7 @@ impl AccessLog {
             outcome: Outcome::Connected,
             credential: Some(credential),
             end: None,
+            files_only,
             count: 1,
             active: true,
         };
@@ -207,7 +211,7 @@ mod tests {
         log.failure("10.0.0.5", Outcome::WrongPassword);
         log.failure("10.0.0.5", Outcome::WrongPassword);
         log.failure("10.0.0.6", Outcome::WrongPassword);
-        let (id, mut kicked) = log.session_started("10.0.0.5", Credential::Fixed);
+        let (id, mut kicked) = log.session_started("10.0.0.5", Credential::Fixed, false);
 
         let entries = log.entries();
         assert_eq!(entries.len(), 3);
@@ -224,8 +228,9 @@ mod tests {
         let reloaded = AccessLog::open(Some(path.clone()));
         assert_eq!(reloaded.entries().len(), 3);
         assert!(reloaded.entries().iter().all(|e| !e.active));
-        let (new_id, _) = reloaded.session_started("10.0.0.7", Credential::Temporary);
+        let (new_id, _) = reloaded.session_started("10.0.0.7", Credential::Temporary, true);
         assert!(new_id > id);
+        assert!(reloaded.entries()[0].files_only && !reloaded.entries()[1].files_only);
         reloaded.clear();
         assert_eq!(reloaded.entries().len(), 1);
         let _ = std::fs::remove_file(&path);

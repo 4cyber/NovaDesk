@@ -327,6 +327,21 @@ button {
   align-items: end;
 }
 
+.connect-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.connect-buttons .btn-primary {
+  flex: 1;
+}
+
+.device-connect {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .input-group {
   display: flex;
   flex-direction: column;
@@ -642,7 +657,7 @@ button {
   .connect-form {
     grid-template-columns: 1fr 1fr;
   }
-  .connect-form .btn {
+  .connect-buttons {
     grid-column: 1 / -1;
   }
 }
@@ -1807,4 +1822,65 @@ button {
   font-size: 28px;
   letter-spacing: 0.2em;
   color: var(--text);
+}
+
+/* ---------- Changelog (Settings → Novità) ---------- */
+
+.changelog {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.changelog-entry {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.changelog-entry summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.changelog-entry summary::-webkit-details-marker {
+  display: none;
+}
+
+.changelog-chevron {
+  color: var(--text-subtle);
+  transition: transform 0.15s;
+}
+
+.changelog-entry[open] .changelog-chevron {
+  transform: rotate(90deg);
+}
+
+.changelog-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.changelog-date {
+  margin-left: auto;
+  color: var(--text-subtle);
+  font-size: 12px;
+}
+
+.changelog-entry ul {
+  margin: 8px 0 2px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-muted);
+}
+
+.fm-head-host {
+  color: var(--text-muted);
+  font-weight: 400;
 }

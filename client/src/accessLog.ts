@@ -9,6 +9,8 @@ export interface AccessEntry {
   outcome: 'connected' | 'wrong_password' | 'locked_out' | 'rejected' | 'unanswered';
   credential: 'temporary' | 'fixed' | 'request' | null;
   end: number | null;
+  /** File transfer only (hosts before 1.0.8 do not send it). */
+  files_only?: boolean;
   count: number;
   active: boolean;
 }
@@ -40,6 +42,7 @@ export function describeEntry(e: AccessEntry): string {
   if (e.outcome === 'unanswered') return e.count > 1 ? `Richiesta senza risposta (${e.count} volte)` : 'Richiesta di accesso senza risposta';
   if (e.outcome === 'locked_out') return e.count > 1 ? `Bloccato ${e.count} volte (troppi tentativi)` : 'Bloccato (troppi tentativi)';
   const how = credentialLabel(e.credential);
-  if (e.active) return `Collegato ora, con ${how}`;
-  return e.end ? `Sessione di ${formatDuration(e.end - e.time)}, con ${how}` : `Sessione con ${how}`;
+  const kind = e.files_only ? 'Solo file' : 'Sessione';
+  if (e.active) return e.files_only ? `Collegato ora per i file, con ${how}` : `Collegato ora, con ${how}`;
+  return e.end ? `${kind} di ${formatDuration(e.end - e.time)}, con ${how}` : `${kind} con ${how}`;
 }

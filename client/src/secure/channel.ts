@@ -183,6 +183,8 @@ export class SecureChannel {
   private tx: CipherState | null = null;
   private rx: CipherState | null = null;
   private credential: SavedCredential | null = null;
+  /** Ask for file transfer only (no screen, no input); set before the first message. */
+  filesOnly = false;
 
   /** `saved` is used only when no password is typed. */
   constructor(private password: string, private handlers: ChannelHandlers, private saved?: SavedCredential) {}
@@ -269,6 +271,11 @@ export class SecureChannel {
     this.state = 'deriving';
     try {
       this.sid = fromB64(hello.sid);
+      if (this.filesOnly && hello.files_only !== true) {
+        // Older hosts would start capturing the screen anyway
+        this.fail('Il PC remoto ha una versione di NovaDesk senza il solo trasferimento file: aggiornala, o collegati normalmente');
+        return;
+      }
       if (!this.password && !this.saved) {
         // No password at all: ask whoever sits at the host
         if (hello.request !== true) {
@@ -282,6 +289,7 @@ export class SecureChannel {
           session: null,
           unattended: null,
           request: toB64(this.exchanges.request.share),
+          ...this.mode(),
         }));
         return;
       }
@@ -316,7 +324,12 @@ export class SecureChannel {
       type: 'pake_init',
       session: toB64(this.exchanges.session.share),
       unattended: this.exchanges.unattended ? toB64(this.exchanges.unattended.share) : null,
+      ...this.mode(),
     }));
+  }
+
+  private mode() {
+    return this.filesOnly ? { mode: 'files' } : {};
   }
 
   private confirm(reply: any) {

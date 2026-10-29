@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FC, FormEvent, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getVersion } from '@tauri-apps/api/app';
 import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi, ShieldCheck, History, Globe, Copy, Link2, QrCode } from 'lucide-react';
+import { Changelog } from './Changelog';
 import { AccessEntry, clearAccessLog, describeEntry, formatTime, getAccessLog } from '../accessLog';
 
 interface SettingsProps {
@@ -9,6 +11,8 @@ interface SettingsProps {
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
   /** Called when unattended access is turned on or off. */
   onUnattendedChange: (enabled: boolean) => void;
+  /** Opens on the "Novità" section (after an update). */
+  focusNews?: boolean;
 }
 
 interface SettingsView {
@@ -73,8 +77,17 @@ const Row: FC<{ icon: ReactNode; title: string; description: string; children: R
   </div>
 );
 
-export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChange }) => {
+export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChange, focusNews }) => {
   const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [version, setVersion] = useState<string | null>(null);
+  const newsRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    getVersion().then(setVersion, () => {});
+  }, []);
+  // The section exists once the settings are loaded
+  useEffect(() => {
+    if (focusNews && settings) newsRef.current?.scrollIntoView({ block: 'start' });
+  }, [focusNews, !!settings]);
   const [editingPassword, setEditingPassword] = useState(false);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -559,6 +572,11 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                 )}
               </section>
             )}
+
+            <section className="settings-section" ref={newsRef}>
+              <h3 className="section-label">Novità{version && version !== '1.0.0' && <> · versione {version}</>}</h3>
+              <Changelog current={version} />
+            </section>
           </div>
         )}
       </div>

@@ -1,0 +1,99 @@
+/** What changed in each version, for people using the app (Settings → Novità).
+ *  Newest first. The version number of a release is chosen by the CI (first free
+ *  1.0.x tag), so the entry on top is the one being prepared. */
+export interface ChangelogEntry {
+  version: string;
+  /** Release day, `YYYY-MM-DD`. */
+  date: string;
+  items: string[];
+}
+
+export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '1.0.8',
+    date: '2026-10-29',
+    items: [
+      'Accesso via Internet (facoltativo, spento di default): collegamento diretto tra i due PC con l\'ID Internet, da copiare, come link o QR code. Nessun server di NovaDesk in mezzo.',
+      'I PC salvati ricordano il loro ID Internet: "Connetti" usa la rete di casa se il PC c\'è, altrimenti passa da Internet.',
+      'Richiesta di accesso senza password: chi è al PC accetta o rifiuta, con un codice di 4 cifre da confrontare sui due schermi. Facoltativo: conferma per ogni connessione.',
+      'Solo trasferimento file: pulsante "File" accanto a "Connetti". Niente schermo, mouse e tastiera, solo i file (e molta meno banda).',
+      'Novità di ogni versione nelle impostazioni.',
+      'Android: la schermata non finisce più sotto le barre del telefono, la tastiera non copre la pagina e la linguetta per riaprire la barra del viewer si tocca facilmente.',
+      'Sicurezza: siti aperti nel browser non possono più chiedere l\'accesso al PC, regole più strette su cosa l\'app può caricare, cartella degli appunti privata su Linux.',
+      'Trasferimento file: un elemento sparito dal PC remoto ora dà un errore invece di un "completato" vuoto.',
+    ],
+  },
+  {
+    version: '1.0.7',
+    date: '2026-10-28',
+    items: [
+      'Servizio di sistema per Windows: controllo anche delle richieste di amministratore (UAC) e della schermata di blocco, Ctrl+Alt+Canc dal viewer.',
+      'Registro accessi: chi si è collegato, quando, con quale password, i tentativi falliti. La sessione in corso si chiude con "Disconnetti".',
+      'Scelta del monitor sui PC con più schermi e modalità privacy (schermo nero per chi è al PC, su Windows).',
+      'Più fotogrammi al secondo tra due PC veri; file ricevuti controllati con SHA-256.',
+      'Limiti più severi ai tentativi di accesso.',
+    ],
+  },
+  {
+    version: '1.0.6',
+    date: '2026-10-27',
+    items: [
+      'Rubrica: PC salvati con un nome, stella, rinomina e aggiunta a mano.',
+      'Menu delle scorciatoie (Win+D, Alt+Tab, Ctrl+Maiusc+Esc…) nella barra del viewer.',
+      'Blocco di mouse e tastiera del PC remoto (Windows), sbloccabile con Ctrl+Alt+Canc.',
+      'Lo stream riparte da solo dopo una richiesta UAC o la schermata di blocco, con un avviso nel viewer.',
+      'Se il PC remoto non risponde più il viewer chiude la connessione invece di restare fermo.',
+    ],
+  },
+  {
+    version: '1.0.5',
+    date: '2026-10-26',
+    items: [
+      'Trasferimento file: schermata dedicata con i due PC affiancati, invio e ricezione di file e cartelle.',
+      'File trascinati sulla finestra del viewer e copia-incolla di file tra i due PC.',
+    ],
+  },
+  {
+    version: '1.0.4',
+    date: '2026-10-26',
+    items: [
+      'Host Windows a circa 55 fotogrammi al secondo.',
+      'Appunti condivisi (testo) tra i due PC; clic destro inviato solo al PC remoto.',
+      'Password fissa ricordata in modo sicuro nei recenti.',
+      'Tastiera del telefono più affidabile; client web rifatto.',
+    ],
+  },
+  {
+    version: '1.0.3',
+    date: '2026-10-21',
+    items: ['App Android per controllare un PC dal telefono.'],
+  },
+  {
+    version: '1.0.2',
+    date: '2026-10-21',
+    items: ['I PC con NovaDesk nella stessa rete compaiono da soli in "Nella tua rete".'],
+  },
+  {
+    version: '1.0.1',
+    date: '2026-10-21',
+    items: ['Connessione cifrata: la password non viaggia più in rete.'],
+  },
+  {
+    version: '1.0.0',
+    date: '2026-10-21',
+    items: [
+      'Prima versione: controllo remoto in rete locale fino a 60 fotogrammi al secondo, nuova interfaccia, aggiornamenti automatici.',
+    ],
+  },
+];
+
+/** Compares `1.0.10` and `1.0.9` as numbers. */
+export function compareVersions(a: string, b: string): number {
+  const pa = a.split('.').map(n => parseInt(n, 10) || 0);
+  const pb = b.split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d) return d;
+  }
+  return 0;
+}

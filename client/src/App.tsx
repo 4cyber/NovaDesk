@@ -22,6 +22,8 @@ interface ActiveSession {
   /** The saved device this session belongs to, when it is reached by another route
    *  (a LAN device reached through its Internet ID). */
   record?: { host: string; port: number };
+  /** File transfer only, no screen. */
+  filesOnly?: boolean;
 }
 
 export function App() {
@@ -41,6 +43,7 @@ export function App() {
     password: string,
     credential?: SavedCredential,
     record?: { host: string; port: number },
+    filesOnly = false,
   ) => {
     let socketUrl: string | undefined;
     if (port === INTERNET_PORT) {
@@ -51,7 +54,7 @@ export function App() {
         return;
       }
     }
-    setActiveSession({ host, port, password, credential, socketUrl, record });
+    setActiveSession({ host, port, password, credential, socketUrl, record, filesOnly });
   };
 
   const handleDisconnect = useCallback(() => {
@@ -82,6 +85,7 @@ export function App() {
           }}
           onDisconnect={handleDisconnect}
           onToast={showToast}
+          filesOnly={activeSession.filesOnly}
         />
       )}
 

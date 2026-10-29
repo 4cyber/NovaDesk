@@ -70,7 +70,7 @@ interface Session {
 }
 
 /** Connects and authenticates; rejects with the host's message if refused. */
-function connect(password: string): Promise<Session> {
+function connect(password: string, filesOnly = false): Promise<Session> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     ws.binaryType = 'arraybuffer';
@@ -98,6 +98,7 @@ function connect(password: string): Promise<Session> {
       },
       onFailure: message => reject(new Error(message)),
     });
+    channel.filesOnly = filesOnly;
     transfers = new TransferClient(channel, () => ws.bufferedAmount);
     const session: Session = {
       ws,
@@ -120,7 +121,7 @@ function connect(password: string): Promise<Session> {
 }
 
 /** Opens a raw socket and waits for the host's `hello`. */
-async function rawSocket(): Promise<{ ws: WebSocket; closed: Promise<void>; next: () => Promise<any> }> {
+async function rawSocket(): Promise<{ ws: WebSocket; closed: Promise<void>; next: () => Promise<any>; hello: any }> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
   const queue: any[] = [];
   let wake: (() => void) | null = null;
@@ -134,8 +135,9 @@ async function rawSocket(): Promise<{ ws: WebSocket; closed: Promise<void>; next
     while (!queue.length) await new Promise<void>(r => (wake = r));
     return queue.shift();
   };
-  assert.equal((await next()).type, 'hello');
-  return { ws, closed, next };
+  const hello = await next();
+  assert.equal(hello.type, 'hello');
+  return { ws, closed, next, hello };
 }
 
 const sha256 = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
@@ -238,6 +240,32 @@ test('blocco input e oscuramento: risposta chiara dove non sono supportati', asy
   await s.closed;
 });
 
+test('solo file: niente schermo né comandi dello schermo, i file sì', async () => {
+  // Announced before the password: viewers leave older hosts without authenticating
+  const raw = await rawSocket();
+  assert.equal(raw.hello.files_only, true);
+  raw.ws.close();
+  await raw.closed;
+  const s = await connect(PASSWORD, true);
+  const auth = await s.next(m => m.type === 'auth_result');
+  assert.equal(auth.mode, 'files');
+  assert.ok(auth.features.includes('files_only'));
+  const home = await s.transfers.list(null);
+  assert.ok(home.path);
+  // Commands about the screen get no answer in this session
+  s.channel.sendJson({ type: 'select_monitor', index: 0 });
+  s.channel.sendJson({ type: 'privacy', enabled: true });
+  await assert.rejects(s.next(m => m.type === 'monitor' || m.type === 'privacy', 800));
+  s.ws.close();
+  await s.closed;
+
+  // A normal session still says so
+  const full = await connect(PASSWORD);
+  assert.equal((await full.next(m => m.type === 'auth_result')).mode, 'full');
+  full.ws.close();
+  await full.closed;
+});
+
 // Last: it locks this address out for a minute
 test('troppi tentativi: indirizzo bloccato, tutto nel registro accessi', async () => {
   for (let i = 0; i < 5; i++) {
@@ -252,6 +280,7 @@ test('troppi tentativi: indirizzo bloccato, tutto nel registro accessi', async (
   assert.ok(outcomes.has('wrong_password') && outcomes.has('locked_out') && outcomes.has('connected'));
   const sessions = log.filter(e => e.outcome === 'connected');
   assert.ok(sessions.every(e => e.end && e.credential === 'temporary'), 'sessioni senza fine o con la password sbagliata');
+  assert.ok(sessions.some(e => e.files_only) && sessions.some(e => !e.files_only), 'sessioni solo file non segnate');
   const wrong = log.filter(e => e.outcome === 'wrong_password').reduce((n, e) => n + e.count, 0);
   assert.equal(wrong, 6);
 });

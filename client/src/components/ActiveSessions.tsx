@@ -57,7 +57,7 @@ export const ActiveSessions: FC<ActiveSessionsProps> = ({ onToast, onCount }) =>
         <div key={s.id} className="update-banner session-banner" role="status">
           <MonitorDot size={18} />
           <div className="update-text">
-            <strong>{s.ip} sta controllando questo PC</strong>
+            <strong>{s.files_only ? `${s.ip} sta usando i file di questo PC` : `${s.ip} sta controllando questo PC`}</strong>
             <span>Da {formatDuration(now - s.time)}, con {credentialLabel(s.credential)}.</span>
           </div>
           <button className="btn btn-danger btn-sm" onClick={() => disconnect(s)}>Disconnetti</button>

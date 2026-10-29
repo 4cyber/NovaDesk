@@ -1,9 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
 import type { FC, FormEvent, MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getVersion } from '@tauri-apps/api/app';
+import { compareVersions } from '../changelog';
 import {
   Copy, Check, RefreshCw, Globe, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole,
-  Download, LoaderCircle, Wifi, Star, Pencil, Plus, BookUser
+  Download, LoaderCircle, Wifi, Star, Pencil, Plus, BookUser, FolderOpen, Sparkles, X
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
 import type { SavedCredential } from '../secure/channel';
@@ -17,6 +19,8 @@ const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in windo
 /** The mobile app is a viewer only: no host server, settings, updates or mDNS there. */
 const MOBILE_APP = IN_TAURI && /Android|iPhone|iPad/i.test(navigator.userAgent);
 const DESKTOP_APP = IN_TAURI && !MOBILE_APP;
+/** Last version this app ran as: a newer one means it was just updated. */
+const SEEN_VERSION_KEY = 'novadesk-seen-version';
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 
 const LAN_POLL_INTERVAL = 3000;
@@ -40,7 +44,14 @@ interface UpdateInfo {
 
 interface DashboardProps {
   /** `record`: the saved device, when it is reached by another route (its Internet ID). */
-  onConnect: (host: string, port: number, password: string, credential?: SavedCredential, record?: { host: string; port: number }) => void;
+  onConnect: (
+    host: string,
+    port: number,
+    password: string,
+    credential?: SavedCredential,
+    record?: { host: string; port: number },
+    filesOnly?: boolean,
+  ) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
 }
 
@@ -110,6 +121,20 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   /** This PC's Internet ID while Internet access is on. */
   const [internetId, setInternetId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsNews, setSettingsNews] = useState(false);
+  // Shown once after an update: the version is new compared to the last one seen
+  const [updatedTo, setUpdatedTo] = useState<string | null>(null);
+  useEffect(() => {
+    if (!DESKTOP_APP) return;
+    getVersion().then(current => {
+      let seen: string | null = null;
+      try {
+        seen = localStorage.getItem(SEEN_VERSION_KEY);
+        localStorage.setItem(SEEN_VERSION_KEY, current);
+      } catch {}
+      if (seen && compareVersions(current, seen) > 0) setUpdatedTo(current);
+    }, () => {});
+  }, []);
   const [unattended, setUnattended] = useState(false);
 
   const [lanDevices, setLanDevices] = useState<LanDevice[]>([]);
@@ -268,7 +293,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   };
 
   /** Uses the typed password, or the fixed one remembered for this device. */
-  const connectTo = (host: string, port: number) => {
+  const connectTo = (host: string, port: number, filesOnly = false) => {
     const lan = lanDevices.find(d => d.host === host && d.port === port);
     const saved = recentDevices.find(d => d.id === `${host}:${port}`);
     const credential = saved?.credential;
@@ -276,14 +301,18 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     saveDevice(host, port, lan?.name);
     // Not on this network: reach it through the Internet ID it announced over the LAN
     if (saved?.internetId && port !== INTERNET_PORT && !lan) {
-      onConnect(saved.internetId, INTERNET_PORT, targetPassword, credential, { host, port });
+      onConnect(saved.internetId, INTERNET_PORT, targetPassword, credential, { host, port }, filesOnly);
       return;
     }
-    onConnect(host, port, targetPassword, credential);
+    onConnect(host, port, targetPassword, credential, undefined, filesOnly);
   };
 
   const handleSubmitConnect = (e: FormEvent) => {
     e.preventDefault();
+    submitConnect(false);
+  };
+
+  const submitConnect = (filesOnly: boolean) => {
     const raw = targetHost.trim();
     if (!raw) {
       onToast('Inserisci l\'indirizzo IP del computer remoto (es. 192.168.1.50)', 'warning');
@@ -296,8 +325,23 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     }
 
     const addr = parseAddress(raw);
-    if (addr) connectTo(addr.host, addr.port);
+    if (addr) connectTo(addr.host, addr.port, filesOnly);
   };
+
+  /** Next to "Connetti" on a card: file transfer only, no screen. */
+  const filesButton = (host: string, port: number) => (
+    <button
+      className="icon-btn"
+      title="Solo trasferimento file (senza schermo)"
+      aria-label="Solo trasferimento file"
+      onClick={(e) => {
+        e.stopPropagation();
+        connectTo(host, port, true);
+      }}
+    >
+      <FolderOpen size={15} />
+    </button>
+  );
 
   const addressOf = (d: { host: string; port: number }) =>
     d.port === INTERNET_PORT ? `Internet · ${shortInternetId(d.host)}` : d.port === 7860 ? d.host : `${d.host}:${d.port}`;
@@ -382,15 +426,18 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
             </span>
           )}
         </span>
-        <button
-          className="btn btn-secondary btn-sm"
-          onClick={(e) => {
-            e.stopPropagation();
-            connectTo(device.host, device.port);
-          }}
-        >
-          Connetti
-        </button>
+        <div className="device-connect">
+          {filesButton(device.host, device.port)}
+          <button
+            className="btn btn-secondary btn-sm"
+            onClick={(e) => {
+              e.stopPropagation();
+              connectTo(device.host, device.port);
+            }}
+          >
+            Connetti
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -465,6 +512,26 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
         <main className="main">
           <div className="main-inner">
             {DESKTOP_APP && <ActiveSessions onToast={onToast} onCount={setControlledBy} />}
+            {updatedTo && (
+              <div className="update-banner" role="status">
+                <Sparkles size={18} />
+                <div className="update-text">
+                  <strong>NovaDesk è stato aggiornato alla versione {updatedTo}</strong>
+                  <span>Guarda cosa c'è di nuovo.</span>
+                </div>
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setUpdatedTo(null);
+                    setSettingsNews(true);
+                    setSettingsOpen(true);
+                  }}
+                >
+                  Novità
+                </button>
+                <button className="icon-btn" title="Chiudi" aria-label="Chiudi" onClick={() => setUpdatedTo(null)}><X size={15} /></button>
+              </div>
+            )}
             {update && (
               <div className="update-banner" role="status">
                 <Download size={18} />
@@ -510,10 +577,21 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                     />
                   </div>
 
-                  <button type="submit" className="btn btn-primary">
-                    <span>Connetti</span>
-                    <ArrowRight size={16} />
-                  </button>
+                  <div className="connect-buttons">
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      title="Solo trasferimento file: niente schermo, mouse e tastiera"
+                      onClick={() => submitConnect(true)}
+                    >
+                      <FolderOpen size={16} />
+                      <span>File</span>
+                    </button>
+                    <button type="submit" className="btn btn-primary">
+                      <span>Connetti</span>
+                      <ArrowRight size={16} />
+                    </button>
+                  </div>
                 </form>
                 <p className="connect-note">La porta predefinita è 7860: scrivi <span className="mono">indirizzo:porta</span> solo se è diversa.</p>
               </div>
@@ -558,15 +636,18 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                             <span className="status-dot on" />
                             {OS_LABEL[device.os] ?? 'Online'}
                           </span>
-                          <button
-                            className="btn btn-secondary btn-sm"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              connectTo(device.host, device.port);
-                            }}
-                          >
-                            Connetti
-                          </button>
+                          <div className="device-connect">
+                            {filesButton(device.host, device.port)}
+                            <button
+                              className="btn btn-secondary btn-sm"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                connectTo(device.host, device.port);
+                              }}
+                            >
+                              Connetti
+                            </button>
+                          </div>
                         </div>
                       </div>
                     ))}
@@ -646,7 +727,15 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
       </div>
 
       {settingsOpen && (
-        <Settings onClose={() => setSettingsOpen(false)} onToast={onToast} onUnattendedChange={setUnattended} />
+        <Settings
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsNews(false);
+          }}
+          onToast={onToast}
+          onUnattendedChange={setUnattended}
+          focusNews={settingsNews}
+        />
       )}
     </div>
   );

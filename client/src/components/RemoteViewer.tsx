@@ -38,6 +38,8 @@ interface RemoteViewerProps {
   onInternetId?: (id: string | null) => void;
   onDisconnect: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
+  /** File transfer only: the host sends no screen and takes no input. */
+  filesOnly?: boolean;
 }
 
 type Phase = 'connecting' | 'authenticating' | 'approval' | 'waiting' | 'live';
@@ -104,7 +106,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   onCredential,
   onInternetId,
   onDisconnect,
-  onToast
+  onToast,
+  filesOnly = false,
 }) => {
   const hostLabel = port === INTERNET_PORT ? `Internet · ${shortInternetId(host)}` : host;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -152,7 +155,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
   // File transfer: one client per connection; the file manager shows over the screen
   const [transferClient, setTransferClient] = useState<TransferClient | null>(null);
-  const [filesOpen, setFilesOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(filesOnly);
   const filesOpenRef = useRef(false);
   filesOpenRef.current = filesOpen;
   // Folder open on the remote side of the file manager: dropped files go there
@@ -392,7 +395,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       },
       onReady: () => {
         setPhase(p => (p === 'live' ? p : 'waiting'));
-        if (DESKTOP_APP) {
+        if (DESKTOP_APP && !filesOnly) {
           // What was copied before connecting can be pasted on the host right away
           pollClipboard();
           clipTimer = setInterval(pollClipboard, CLIPBOARD_POLL_MS);
@@ -421,6 +424,19 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             ? 'Mouse e tastiera del PC remoto bloccati: chi è lì può sbloccarli con Ctrl+Alt+Canc'
             : 'Mouse e tastiera del PC remoto sbloccati', 'info');
           return;
+        }
+        if (msg?.type === 'auth_result' && msg.success && filesOnly) {
+          // Older hosts ignore the request and would start capturing the screen
+          if (msg.mode !== 'files') {
+            authFailed = true;
+            closedByUs = true;
+            ws.close();
+            onToastRef.current('Il PC remoto ha una versione di NovaDesk senza il solo trasferimento file: aggiornala, o collegati normalmente', 'warning');
+            onDisconnectRef.current();
+            return;
+          }
+          firstFrame = false;
+          setPhase('live');
         }
         if (msg?.type === 'auth_result' && msg.success) {
           setHostInfo({
@@ -470,6 +486,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         ws.close();
       },
     }, credential);
+    channel.filesOnly = filesOnly;
     channelRef.current = channel;
     transfers = new TransferClient(channel, () => ws.bufferedAmount);
     setTransferClient(transfers);
@@ -595,7 +612,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       }
     };
     // `credential` is read once per connection, like the password
-  }, [host, port, password, socketUrl]);
+  }, [host, port, password, socketUrl, filesOnly]);
 
   useEffect(() => {
     const handleFsChange = () => setIsFullscreen(!!document.fullscreenElement);
@@ -960,8 +977,34 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     approval: approvalCode
       ? `In attesa che qualcuno sul PC remoto accetti la richiesta. Codice di verifica: ${approvalCode} (deve essere uguale a quello sul PC remoto)`
       : 'In attesa che qualcuno sul PC remoto accetti il collegamento…',
-    waiting: 'In attesa del primo fotogramma…',
+    waiting: filesOnly ? 'Collegamento in corso…' : 'In attesa del primo fotogramma…',
   };
+
+  if (filesOnly) {
+    return (
+      <div className="viewer files-only">
+        {phase === 'live' ? (
+          transferClient && <FileManager
+            client={transferClient}
+            hasLocal={DESKTOP_APP}
+            onClose={onDisconnect}
+            onToast={onToast}
+            onRemoteDir={setRemoteDir}
+            remoteLabel={port === INTERNET_PORT ? hostLabel : host}
+          />
+        ) : (
+          <div className="viewer-overlay">
+            <div className="overlay-box">
+              <LoaderCircle size={28} className="spin" />
+              <h2>{phaseText[phase]}</h2>
+              <span className="mono">{port === INTERNET_PORT ? hostLabel : `${host}:${port}`}</span>
+              <button className="btn btn-secondary btn-sm" onClick={onDisconnect}>Annulla</button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div

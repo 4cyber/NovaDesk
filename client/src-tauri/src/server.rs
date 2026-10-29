@@ -178,6 +178,7 @@ const HOST_FEATURES: &[&str] = &[
     "monitors",
     "files_sha256",
     "access_request",
+    "files_only",
     #[cfg(windows)]
     "block_input",
     #[cfg(windows)]
@@ -740,6 +741,8 @@ pub async fn handle_session(
         "protocol": secure::PROTOCOL_VERSION,
         "sid": B64.encode(sid),
         "request": accepts_requests,
+        // Viewers asking for files only leave older hosts before authenticating
+        "files_only": true,
         "unattended": unattended.as_ref().map(|u| serde_json::json!({
             "salt": u.salt_b64,
             "m": u.m_cost,
@@ -765,6 +768,8 @@ pub async fn handle_session(
     let input_blocked = Arc::new(AtomicBool::new(false));
     // Authenticated with the temporary password (not the fixed one)
     let mut used_temporary_password = false;
+    // Viewer asked for file transfer only: no screen capture, no input
+    let mut files_only = false;
     // Entry of this session in the access log, and the host's request to close it
     let mut log_id: Option<u64> = None;
     let mut kicked: Option<watch::Receiver<bool>> = None;
@@ -825,6 +830,8 @@ pub async fn handle_session(
                 let msg_type = val["type"].as_str().unwrap_or("");
                 if msg_type == "ping" {
                     viewer_pings = true;
+                } else if files_only && !Transfers::handles(msg_type) {
+                    // Screen, mouse and keyboard are not part of this session
                 } else if msg_type == "block_input" {
                     let enabled = val["enabled"].as_bool().unwrap_or(false);
                     let error = if !enabled {
@@ -922,6 +929,7 @@ pub async fn handle_session(
                     let _ = out_tx.send(fail("Troppi tentativi errati: riprova tra un minuto")).await;
                     break;
                 }
+                files_only = str_field("mode") == Some("files");
                 let mut list = Vec::new();
                 let mut reply = serde_json::json!({ "type": "pake_reply", "session": null, "unattended": null, "request": null });
                 let mut invalid = false;
@@ -984,6 +992,13 @@ pub async fn handle_session(
                     break;
                 };
                 let is_request = kind == CredentialKind::Request;
+                if files_only && !state.config.read().unwrap().allow_file_transfer {
+                    if !is_request {
+                        state.auth_succeeded(peer);
+                    }
+                    let _ = out_tx.send(fail("Il PC remoto non permette il trasferimento file")).await;
+                    break;
+                }
                 // A request is not a right password: the failure count stays until it is accepted
                 if !is_request {
                     state.auth_succeeded(peer);
@@ -1000,8 +1015,9 @@ pub async fn handle_session(
                         "kind": kind.field(),
                     });
                     let _ = out_tx.send(Outgoing::Plain(wait.to_string())).await;
+                    let who = if files_only { format!("{} · solo file", peer_text) } else { peer_text.clone() };
                     let decision = tokio::select! {
-                        decision = state.approvals.ask(&peer_text, code, APPROVAL_TIMEOUT) => decision,
+                        decision = state.approvals.ask(&who, code, APPROVAL_TIMEOUT) => decision,
                         // The viewer gave up: the request disappears from the host's screen
                         _ = ws_receiver.next() => Decision::Rejected,
                     };
@@ -1027,7 +1043,7 @@ pub async fn handle_session(
                     CredentialKind::Unattended => Credential::Fixed,
                     CredentialKind::Request => Credential::Request,
                 };
-                let (id, kick) = state.access_log.session_started(&peer_text, credential);
+                let (id, kick) = state.access_log.session_started(&peer_text, credential, files_only);
                 log_id = Some(id);
                 kicked = Some(kick);
                 monitors = tokio::task::spawn_blocking(list_monitors).await.unwrap_or_default();
@@ -1057,10 +1073,13 @@ pub async fn handle_session(
                     "internet_id": internet_id,
                     // Viewers explain a missing feature instead of a button doing nothing
                     "features": HOST_FEATURES,
+                    "mode": if files_only { "files" } else { "full" },
                 });
                 let _ = out_tx.send(Outgoing::Json(res.to_string())).await;
 
-                let clip = {
+                let clip = if files_only {
+                    None
+                } else {
                     let state = state.clone();
                     tokio::task::spawn_blocking(move || Arc::new(ClipboardSync::new(&state.clipboard))).await.ok()
                 };
@@ -1071,7 +1090,9 @@ pub async fn handle_session(
                 transfers = Some(Transfers::new(out_tx.clone(), state.clone(), clipboard.clone()));
                 tokio::spawn(send_heartbeats(state.clone(), out_tx.clone(), stop_rx.clone(), input_blocked.clone()));
 
-                streamer = Some(spawn_streamer(&state, &out_tx, &settings, &flow, &monitors[monitor_index]));
+                if !files_only {
+                    streamer = Some(spawn_streamer(&state, &out_tx, &settings, &flow, &monitors[monitor_index]));
+                }
             }
             _ => {}
         }

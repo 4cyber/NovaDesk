@@ -247,9 +247,11 @@ interface FileManagerProps {
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
   /** Current remote folder: files dropped on the window go there. */
   onRemoteDir(path: string | null): void;
+  /** Connection for files only: the header names the PC and closing disconnects. */
+  remoteLabel?: string;
 }
 
-export const FileManager: FC<FileManagerProps> = ({ client, hasLocal, onClose, onToast, onRemoteDir }) => {
+export const FileManager: FC<FileManagerProps> = ({ client, hasLocal, onClose, onToast, onRemoteDir, remoteLabel }) => {
   const remoteBackend = useMemo<Backend>(() => ({ list: p => client.list(p), mkdir: p => client.mkdir(p) }), [client]);
   const localBackend = useMemo<Backend>(() => ({ list: localList, mkdir: localMkdir }), []);
   const remote = usePane(remoteBackend);
@@ -322,8 +324,12 @@ export const FileManager: FC<FileManagerProps> = ({ client, hasLocal, onClose, o
   return (
     <div className="fm">
       <header className="fm-head">
-        <h2>Trasferimento file</h2>
-        <button className="icon-btn" title="Chiudi" aria-label="Chiudi" onClick={onClose}><X size={18} /></button>
+        <h2>Trasferimento file{remoteLabel && <span className="fm-head-host mono"> · {remoteLabel}</span>}</h2>
+        {remoteLabel ? (
+          <button className="btn btn-secondary btn-sm" onClick={onClose}>Disconnetti</button>
+        ) : (
+          <button className="icon-btn" title="Chiudi" aria-label="Chiudi" onClick={onClose}><X size={18} /></button>
+        )}
       </header>
 
       <div className={`fm-body${hasLocal ? '' : ' single'}`}>
