@@ -183,6 +183,17 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 2. **Blocco di mouse e tastiera su Windows**: non funziona affatto. Il codice (`inputblock.rs`) sembra corretto; da capire il sintomo: il pulsante si attiva? compare la scritta in alto sul PC remoto? arriva un errore? Va verificato anche che l'host avesse davvero la versione con il blocco: l'aggiornamento automatico non funziona finché il repo è privato, e un host 1.0.5 ignora la richiesta in silenzio.
 3. **Massimo ~40 fps in modalità Bilanciata (Windows ↔ Windows)**: causa trovata e corretta il 28/10, vedi `pre-commit.md`.
 
+### ✅ Versione 1.0.8 (28-29/10/2026, Release dal ramo `aggiornamento-29-10`)
+- **Accesso via Internet con iroh** (facoltativo, spento di default): P2P diretto, relay n0 gratuiti o personale, nessun server del progetto; ID Internet lungo (chiave pubblica) con copia, link `novadesk:<ID>` e QR. Il viewer passa da un proxy WebSocket locale verso iroh. I PC salvati ricordano l'ID: "Connetti" usa la LAN se il PC c'è, altrimenti Internet. Android e client web: non disponibile.
+- **Richieste di accesso senza password**: scambio `request` nel PAKE, codice di verifica di 4 cifre uguale sui due schermi, riquadro Accetta/Rifiuta con 30 s; opzione "Chiedi conferma per ogni connessione".
+- **Solo trasferimento file**: pulsante "File" accanto a "Connetti"; l'host non cattura e ignora l'input; segnato nel registro accessi.
+- **Sicurezza**: `/ws` solo da origini fidate, CSP nell'app e intestazioni sul client web, cartella appunti privata su Linux, appunti del viewer solo con file ricevuti, API HTTP della password solo in debug, limiti ai parametri Argon2.
+- **Android**: contenuto fuori dalle barre di sistema e dalla tastiera, linguetta della barra del viewer toccabile.
+- **Altro**: Novità nelle impostazioni (`changelog.ts`) con banner dopo un aggiornamento; errore chiaro per file spariti dal PC remoto; nuova icona; CI di soli test (`test.yml`) sui rami diversi da `main`.
+- **Misurato** su PC Windows reale in LAN: 45-54 fps in tutti i profili; file (30 MB, nomi accentati, cartelle vuote) inviati e ricevuti correttamente.
+- **Da provare**: Internet tra due reti davvero diverse (anche Windows) e relay personale; richieste di accesso con l'app nella tray su Windows, dal telefono e dal client web; CSP su WebView2 e Android; incolla file; Android (barre, tastiera, linguetta, pulsante File); banner Novità dopo un aggiornamento vero; icona nuova su Windows, Linux e Android.
+- **Limiti noti**: client web su `http://`; il limite globale di 30 errori/min si può esaurire da Internet; `settings.json` rubato vale come la password fissa.
+
 ### 🔴 Prima di rendere pubblico il repo (bloccanti)
 Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. Fino ad allora l'aggiornamento automatico non funziona (vedi sezione 3).
 1. **Test reale su Windows** (mai fatto):
