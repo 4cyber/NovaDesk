@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings, Axis};
 
 #[cfg(target_os = "linux")]
@@ -99,6 +100,9 @@ impl MutterSession {
     }
 }
 
+/// How long after a viewer's move the reported pointer may still lag behind it.
+const POINTER_SETTLE: Duration = Duration::from_millis(150);
+
 pub struct InputController {
     #[cfg(target_os = "linux")]
     mutter: Mutex<Option<MutterSession>>,
@@ -109,11 +113,29 @@ pub struct InputController {
     uinput: Mutex<Option<VirtualDevice>>,
     enigo: Mutex<Option<Enigo>>,
     last_abs_pos: Mutex<(i32, i32)>,
+    /// Where the viewer last put the pointer, and when (`None`: moved by deltas).
+    viewer_pointer: Mutex<Option<((i32, i32), Instant)>>,
     /// Desktop agent of the system service: when it runs, input goes through
     /// it and also reaches the UAC prompt, the lock screen and admin windows.
     #[cfg(windows)]
     agent: crate::agent::AgentLink,
+    /// Modifiers held by the viewer (`MOD_*`): they decide whether a printable key is
+    /// typed as text or pressed as a shortcut key.
+    #[cfg(windows)]
+    held_mods: Mutex<u8>,
+    /// Virtual keys of printable keys pressed as shortcuts and not yet released.
+    #[cfg(windows)]
+    shortcut_keys: Mutex<Vec<u32>>,
 }
+
+#[cfg(windows)]
+const MOD_CTRL: u8 = 1;
+#[cfg(windows)]
+const MOD_ALT: u8 = 2;
+#[cfg(windows)]
+const MOD_META: u8 = 4;
+#[cfg(windows)]
+const MOD_ALTGR: u8 = 8;
 
 impl InputController {
     pub fn new() -> Self {
@@ -144,8 +166,13 @@ impl InputController {
             uinput: Mutex::new(uinput),
             enigo: Mutex::new(enigo),
             last_abs_pos: Mutex::new((960, 540)),
+            viewer_pointer: Mutex::new(None),
             #[cfg(windows)]
             agent: crate::agent::AgentLink::new(),
+            #[cfg(windows)]
+            held_mods: Mutex::new(0),
+            #[cfg(windows)]
+            shortcut_keys: Mutex::new(Vec::new()),
         }
     }
 
@@ -278,6 +305,7 @@ impl InputController {
         }
         let x = origin.0 + (norm_x.clamp(0.0, 1.0) * size.0 as f64) as i32;
         let y = origin.1 + (norm_y.clamp(0.0, 1.0) * size.1 as f64) as i32;
+        *self.viewer_pointer.lock().unwrap() = Some(((x, y), Instant::now()));
         self.move_mouse(x, y);
     }
 
@@ -316,7 +344,20 @@ impl InputController {
         });
     }
 
+    /// The pointer at `pos` was moved by someone at this computer, not by the
+    /// viewer: then the frames show it even when the viewer hides it.
+    pub fn moved_on_host(&self, pos: (i32, i32)) -> bool {
+        match *self.viewer_pointer.lock().unwrap() {
+            // Right after a move the system may still report the old position
+            Some(((x, y), at)) => {
+                at.elapsed() > POINTER_SETTLE && ((pos.0 - x).abs() > 2 || (pos.1 - y).abs() > 2)
+            }
+            None => true,
+        }
+    }
+
     pub fn move_mouse_relative(&self, dx: i32, dy: i32) {
+        *self.viewer_pointer.lock().unwrap() = None;
         #[cfg(target_os = "linux")]
         {
             if self.with_mutter(|m| m.move_mouse_relative(dx as f64, dy as f64)).is_some() {
@@ -456,16 +497,96 @@ impl InputController {
             return;
         }
 
-        if let Some(k) = Self::map_key(code, key) {
-            let direction = if pressed { Direction::Press } else { Direction::Release };
-            #[cfg(windows)]
-            if self.via_agent(crate::agent::InputOp::Key { key: k, direction }) {
-                return;
-            }
-            self.with_enigo(|e| {
-                let _ = e.key(k, direction);
-            });
+        #[cfg(windows)]
+        if self.windows_char_key(key, pressed) {
+            return;
         }
+
+        if let Some(k) = Self::map_key(code, key) {
+            self.press_key(k, pressed);
+        }
+    }
+
+    fn press_key(&self, k: Key, pressed: bool) {
+        let direction = if pressed { Direction::Press } else { Direction::Release };
+        #[cfg(windows)]
+        if self.via_agent(crate::agent::InputOp::Key { key: k, direction }) {
+            return;
+        }
+        self.with_enigo(|e| {
+            let _ = e.key(k, direction);
+        });
+    }
+
+    /// Windows: a key that produces a character. Without Ctrl/Alt/Win it is typed as
+    /// text, so Shift, Caps Lock and AltGr give exactly what the viewer's keyboard
+    /// wrote, whatever the layout of this PC. With them it is a shortcut (Ctrl+C) and
+    /// goes as the virtual key of this PC's layout. enigo's own Key::Unicode keeps
+    /// VkKeyScan's shift-state byte in the virtual key, so 'A', '!' or '@' came out
+    /// as an invalid key and nothing was typed.
+    #[cfg(windows)]
+    fn windows_char_key(&self, key: &str, pressed: bool) -> bool {
+        let mut chars = key.chars();
+        let c = match (chars.next(), chars.next()) {
+            (Some(c), None) if c != ' ' && !c.is_control() => c,
+            _ => {
+                let bit = match key {
+                    "Control" => MOD_CTRL,
+                    "Alt" => MOD_ALT,
+                    "Meta" | "OS" => MOD_META,
+                    "AltGraph" => MOD_ALTGR,
+                    _ => return false,
+                };
+                let mut mods = self.held_mods.lock().unwrap();
+                if pressed { *mods |= bit } else { *mods &= !bit }
+                // AltGr has no enigo key: right Alt is AltGr on the layouts that have it
+                if bit == MOD_ALTGR {
+                    drop(mods);
+                    self.press_key(Key::Other(0xA5), pressed); // VK_RMENU
+                    return true;
+                }
+                return false;
+            }
+        };
+        let mods = *self.held_mods.lock().unwrap();
+        if pressed && (mods & MOD_ALTGR != 0 || mods & (MOD_CTRL | MOD_ALT | MOD_META) == 0) {
+            self.text_input(&c.to_string());
+            return true;
+        }
+        let Some(vk) = Self::layout_vk(c) else { return true };
+        // Released only if it went down as a shortcut key: Ctrl may be let go first
+        let mut down = self.shortcut_keys.lock().unwrap();
+        if pressed {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
+        } else if let Some(i) = down.iter().position(|&k| k == vk) {
+            down.swap_remove(i);
+        } else {
+            return true;
+        }
+        drop(down);
+        self.press_key(Key::Other(vk), pressed);
+        true
+    }
+
+    /// Virtual key of this PC's layout for a character, without the modifiers it needs
+    /// (the viewer sends its own Shift).
+    #[cfg(windows)]
+    fn layout_vk(c: char) -> Option<u32> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, VkKeyScanExW};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let mut buf = [0u16; 2];
+        let utf16 = c.encode_utf16(&mut buf);
+        if utf16.len() != 1 {
+            return None;
+        }
+        // Low byte: virtual key; high byte: Shift/Ctrl/Alt needed. -1 when there is no key.
+        let scan = unsafe {
+            let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+            VkKeyScanExW(utf16[0], GetKeyboardLayout(thread))
+        };
+        (scan != -1).then_some((scan as u16 & 0xff) as u32)
     }
 
     pub fn key_down(&self, code: &str, key: &str) {

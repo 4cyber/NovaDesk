@@ -183,6 +183,13 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 2. **Blocco di mouse e tastiera su Windows**: non funziona affatto. Il codice (`inputblock.rs`) sembra corretto; da capire il sintomo: il pulsante si attiva? compare la scritta in alto sul PC remoto? arriva un errore? Va verificato anche che l'host avesse davvero la versione con il blocco: l'aggiornamento automatico non funziona finché il repo è privato, e un host 1.0.5 ignora la richiesta in silenzio.
 3. **Massimo ~40 fps in modalità Bilanciata (Windows ↔ Windows)**: causa trovata e corretta il 28/10, vedi `pre-commit.md`.
 
+### ✅ Versione 1.0.9 (29/10/2026, ramo di test rinominato `beta`)
+- **Tastiera su host Windows**: con Maiusc/Bloc Maiusc non scriveva nulla (enigo teneva il byte di Maiusc di `VkKeyScanExW` nel tasto virtuale, 0x141 non valido). Ora i tasti che producono un carattere, senza Ctrl/Alt/Win, vanno come testo Unicode; con Ctrl/Alt/Win come tasto virtuale del layout dell'host. AltGr preme Alt destro.
+- **Mouse con scaling 120-150% su Windows**: l'agente del servizio di sistema ora è DPI-aware (prima enigo e GetCursorPos lavoravano in unità logiche).
+- **Un solo puntatore**: `set_quality` con `cursor: false` e l'host non disegna il suo puntatore; ricompare quando lo muove chi è al PC remoto (`moved_on_host`). Automatico con mouse/trackpad, pulsante nella barra. Non su GNOME Wayland (cursore incorporato da PipeWire).
+- **Internet**: misurato che i relay gratuiti di n0 portano ~1 MB/s con latenza fino a 500 ms (5-7 fps). Il viewer mostra "diretta"/"relay" e la latenza (`internet_link`) e su relay passa da solo a "Veloce".
+- **Da provare**: Maiusc, Bloc Maiusc, AltGr e scorciatoie su host Windows; mouse a 125% con il servizio attivo; puntatore unico; indicatore diretta/relay tra due reti diverse.
+
 ### ✅ Versione 1.0.8 (28-29/10/2026, Release dal ramo `aggiornamento-29-10`)
 - **Accesso via Internet con iroh** (facoltativo, spento di default): P2P diretto, relay n0 gratuiti o personale, nessun server del progetto; ID Internet lungo (chiave pubblica) con copia, link `novadesk:<ID>` e QR. Il viewer passa da un proxy WebSocket locale verso iroh. I PC salvati ricordano l'ID: "Connetti" usa la LAN se il PC c'è, altrimenti Internet. Android e client web: non disponibile.
 - **Richieste di accesso senza password**: scambio `request` nel PAKE, codice di verifica di 4 cifre uguale sui due schermi, riquadro Accetta/Rifiuta con 30 s; opzione "Chiedi conferma per ogni connessione".

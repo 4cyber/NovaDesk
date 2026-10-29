@@ -496,6 +496,10 @@ impl FlowControl {
 struct StreamSettings {
     quality: AtomicU8,
     scale_permille: AtomicU32,
+    /// Draw the host's pointer in the frames. Viewers that show their own
+    /// pointer turn it off: a drawn one trails behind it by a frame or more.
+    /// It still appears while someone at the host moves it.
+    cursor: AtomicBool,
     version: AtomicU32,
 }
 
@@ -504,6 +508,7 @@ impl StreamSettings {
         Self {
             quality: AtomicU8::new(quality),
             scale_permille: AtomicU32::new((scale * 1000.0) as u32),
+            cursor: AtomicBool::new(true),
             version: AtomicU32::new(0),
         }
     }
@@ -515,12 +520,19 @@ impl StreamSettings {
         )
     }
 
-    fn update(&self, quality: Option<u8>, scale: Option<f32>) {
+    fn cursor(&self) -> bool {
+        self.cursor.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, quality: Option<u8>, scale: Option<f32>, cursor: Option<bool>) {
         if let Some(q) = quality {
             self.quality.store(q.clamp(10, 100), Ordering::Relaxed);
         }
         if let Some(s) = scale {
             self.scale_permille.store((s.clamp(0.1, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+        }
+        if let Some(c) = cursor {
+            self.cursor.store(c, Ordering::Relaxed);
         }
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -1164,7 +1176,8 @@ fn handle_viewer_command(
         "set_quality" => {
             let quality = val.get("quality").and_then(|v| v.as_u64()).map(|q| q.min(100) as u8);
             let scale = val.get("scale").and_then(|v| v.as_f64()).map(|s| s as f32);
-            settings.update(quality, scale);
+            let cursor = val.get("cursor").and_then(|v| v.as_bool());
+            settings.update(quality, scale, cursor);
         }
         _ => {
             if !state.config.read().unwrap().allow_mouse_keyboard {
@@ -1400,12 +1413,15 @@ async fn run_streamer(
                     last_sent = Instant::now();
                 }
                 let (q, s) = settings.get();
+                let show_cursor = settings.cursor();
                 let input_state = state.clone();
 
                 // The capture state (DXGI duplication on Windows) travels with the task
                 let captured = tokio::task::spawn_blocking(move || {
-                    let cursor = input_state.input.cursor_position();
-                    let result = src.capture(geometry, cursor);
+                    // Hidden for the viewer, but shown once someone over there moves it
+                    let visible = |pos: (i32, i32)| show_cursor || input_state.input.moved_on_host(pos);
+                    let cursor = input_state.input.cursor_position().filter(|&pos| visible(pos));
+                    let result = src.capture(geometry, cursor, &visible);
                     (src, result)
                 }).await.map(|(src, result)| {
                     source = Some(src);
@@ -1709,13 +1725,16 @@ impl FrameSource {
         &mut self,
         geometry: ScreenGeometry,
         cursor: Option<(i32, i32)>,
+        show_cursor: &dyn Fn((i32, i32)) -> bool,
     ) -> Result<Option<RawFrame>, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(not(windows))]
+        let _ = show_cursor;
         #[cfg(windows)]
         if protected_desktop_active() {
             // UAC prompt or lock screen: neither DXGI nor GDI can grab it,
             // only the system service's agent (if it is running)
             self.dxgi = None;
-            if let Some(frame) = self.capture_agent(geometry) {
+            if let Some(frame) = self.capture_agent(geometry, show_cursor) {
                 return Ok(frame);
             }
             self.refresh();
@@ -1785,11 +1804,11 @@ impl FrameSource {
     /// Frame of the protected desktop from the system service's agent; `None`
     /// if the agent is not running.
     #[cfg(windows)]
-    fn capture_agent(&mut self, geometry: ScreenGeometry) -> Option<Option<RawFrame>> {
+    fn capture_agent(&mut self, geometry: ScreenGeometry, show_cursor: &dyn Fn((i32, i32)) -> bool) -> Option<Option<RawFrame>> {
         let agent = self.agent.get_or_insert_with(crate::agent::AgentLink::new);
         match agent.capture(geometry.x, geometry.y, AGENT_CAPTURE_WAIT_MS)? {
             Ok(Some(px)) => {
-                let cursor = cursor_in_frame(px.cursor, geometry, px.width, px.height);
+                let cursor = cursor_in_frame(px.cursor.filter(|&pos| show_cursor(pos)), geometry, px.width, px.height);
                 self.last_hash = 1;
                 self.last_pointer = cursor.map(|(x, y, _)| (x, y));
                 Some(Some(RawFrame {
@@ -1901,7 +1920,7 @@ mod tests {
     fn test_screen_capture() {
         let monitors = Monitor::all().expect("Monitor::all() failed");
         if !monitors.is_empty() {
-            let frame = FrameSource::default().capture(monitor_geometry(), Some((100, 100)));
+            let frame = FrameSource::default().capture(monitor_geometry(), Some((100, 100)), &|_| true);
             let frame = frame.expect("Capture failed").expect("First frame is never skipped");
             assert!(frame.encode(70, 0.75).is_ok(), "Encoding failed");
         }

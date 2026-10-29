@@ -36,6 +36,7 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::core::{HSTRING, PWSTR};
 
@@ -51,6 +52,12 @@ const MAX_CAPTURE_WAIT_MS: u32 = 200;
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(3);
 
 pub fn run() -> i32 {
+    // Physical pixels like the app: with display scaling (125%) enigo's absolute
+    // moves (GetSystemMetrics) and GetCursorPos were in logical units, so the
+    // pointer landed off the point clicked in the viewer.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let Some(app) = install_dir().map(|dir| dir.join("novadesk.exe")) else { return EXIT_FAILED };
     let mut session = 0u32;
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.is_err() {

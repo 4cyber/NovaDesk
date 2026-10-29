@@ -260,6 +260,12 @@ async fn internet_proxy() -> Result<crate::internet::ProxyInfo, String> {
     crate::internet::proxy().await
 }
 
+/// Direct or relayed path of the viewer's connection to an Internet host.
+#[tauri::command]
+fn internet_link(id: String) -> Option<crate::internet::LinkInfo> {
+    crate::internet::link_info(&id)
+}
+
 /// Access requests waiting for an answer (also those whose event the window missed).
 #[tauri::command]
 fn get_access_requests(state: State<Arc<AppState>>) -> Vec<crate::approval::AccessRequest> {
@@ -608,6 +614,7 @@ fn run_gui() {
             get_internet,
             set_internet,
             internet_proxy,
+            internet_link,
             internet_qr,
             clear_access_log,
             disconnect_session,

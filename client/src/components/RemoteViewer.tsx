@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import type { DragEvent, FC, FormEvent, MouseEvent, WheelEvent, TouchEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Maximize2, Minimize2, X, MousePointer2, Hand, ShieldAlert, Command,
-  Pin, PinOff, LoaderCircle, Keyboard, FolderOpen, ClipboardCopy, Lock, Monitor, EyeOff
+  Pin, PinOff, LoaderCircle, Keyboard, FolderOpen, ClipboardCopy, Lock, Monitor, EyeOff, MousePointer
 } from 'lucide-react';
 
 /** A screen of the host (`auth_result.monitors`). */
@@ -71,6 +71,8 @@ interface RemoteCopy {
 
 const copyLabel = (c: RemoteCopy) => (c.files.length === 1 ? c.files[0].name : `${c.files.length} elementi`);
 
+/** A mouse or trackpad shows the local pointer, so the host's one is not drawn in the frames. */
+const FINE_POINTER = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: fine)').matches;
 const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 
 /** Keys of the on-screen keyboard sent as key presses (text and Backspace go through the field). */
@@ -129,6 +131,14 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
   const [quality, setQuality] = useState<Quality>('balanced');
+  /** Picked by hand: a relayed connection no longer lowers it. */
+  const qualityChosenRef = useRef(false);
+  /** Host's pointer drawn in the frames (it trails behind the local one). */
+  const [remoteCursor, setRemoteCursor] = useState(!FINE_POINTER);
+  const remoteCursorRef = useRef(remoteCursor);
+  remoteCursorRef.current = remoteCursor;
+  /** Internet hosts: direct or relayed path and its round-trip time (internet.rs). */
+  const [link, setLink] = useState<{ direct: boolean; rtt_ms: number } | null>(null);
   const [fps, setFps] = useState(0);
   /** UAC prompt or lock screen on the remote PC: the image is frozen until someone answers there. */
   const [protectedDesktop, setProtectedDesktop] = useState(false);
@@ -284,12 +294,38 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     };
   };
 
-  const changeQuality = (profile: Quality) => {
+  const changeQuality = (profile: Quality, byHand = true) => {
+    if (byHand) qualityChosenRef.current = true;
     if (profile === quality) return;
     setQuality(profile);
     const { scale, quality: q } = QUALITY[profile];
     sendWs({ type: 'set_quality', scale, quality: q });
   };
+
+  const toggleRemoteCursor = () => {
+    const show = !remoteCursor;
+    setRemoteCursor(show);
+    sendWs({ type: 'set_quality', cursor: show });
+  };
+
+  // Internet hosts: which path the connection takes. n0's free relays carry about
+  // 1 MB/s, so over a relay the quality drops to "Veloce" unless picked by hand.
+  const isInternet = port === INTERNET_PORT;
+  const relayed = !!link && !link.direct;
+  useEffect(() => {
+    if (!DESKTOP_APP || !isInternet || phase !== 'live') return;
+    const poll = () => {
+      invoke<{ direct: boolean; rtt_ms: number } | null>('internet_link', { id: host }).then(setLink, () => {});
+    };
+    poll();
+    const timer = setInterval(poll, 2000);
+    return () => clearInterval(timer);
+  }, [isInternet, phase, host]);
+  useEffect(() => {
+    if (!relayed || qualityChosenRef.current || quality === 'fast') return;
+    changeQuality('fast', false);
+    onToast('Connessione tramite relay (banda limitata): qualità ridotta per avere più fluidità', 'info');
+  }, [relayed]);
 
   const sendSpecialKey = (key: string, label: string) => {
     sendWs({ type: 'special_key', key });
@@ -447,6 +483,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           // Hosts before 28/10 do not send it: nothing to change then
           if ('internet_id' in msg) onInternetIdRef.current?.(typeof msg.internet_id === 'string' ? msg.internet_id : null);
           if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
+          // Older hosts ignore it and keep drawing their pointer
+          if (!remoteCursorRef.current) channel.sendJson({ type: 'set_quality', cursor: false });
         }
         if (msg?.type === 'privacy') {
           setPrivacyOn(!!msg.enabled);
@@ -1084,6 +1122,12 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
         <div className="hud-stats">
           <b>{fps}</b> fps{frameSize && <> · {frameSize.w}×{frameSize.h}</>}
+          {link && (
+            <span title={link.direct
+              ? 'Collegamento diretto tra i due computer'
+              : 'Collegamento tramite relay: la banda è limitata. Un relay personale nelle impostazioni la aumenta'}
+            > · {link.direct ? 'diretta' : 'relay'} {link.rtt_ms} ms</span>
+          )}
           {hostInfo && <> · {hostInfo.version ? `v${hostInfo.version}` : 'versione vecchia'}</>}
         </div>
 
@@ -1140,6 +1184,15 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
               {touchMode === 'trackpad' ? <MousePointer2 size={16} /> : <Hand size={16} />}
             </button>
           )}
+          <button
+            className={`hud-btn${remoteCursor ? ' active' : ''}`}
+            title={remoteCursor ? 'Un solo puntatore: quello remoto compare solo quando lo muove chi è lì' : 'Mostra sempre anche il puntatore del PC remoto'}
+            aria-label="Puntatore del PC remoto"
+            aria-pressed={remoteCursor}
+            onClick={toggleRemoteCursor}
+          >
+            <MousePointer size={16} />
+          </button>
           <button className="hud-btn" title="Trasferimento file" aria-label="Trasferimento file" onClick={() => setFilesOpen(true)}>
             <FolderOpen size={16} />
           </button>

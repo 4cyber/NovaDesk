@@ -222,6 +222,27 @@ async fn serve_incoming(incoming: iroh::endpoint::Incoming, state: Arc<AppState>
 /// The viewer's endpoint (no fixed key: a viewer needs no identity).
 static CLIENT: OnceCell<Endpoint> = OnceCell::const_new();
 static PROXY: OnceCell<ProxyInfo> = OnceCell::const_new();
+/// Open connections of the viewer, by host: the viewer shows which path they take.
+static LINKS: std::sync::Mutex<Vec<(EndpointId, iroh::endpoint::Connection)>> = std::sync::Mutex::new(Vec::new());
+
+/// Path of a viewer's connection to an Internet host.
+#[derive(Serialize)]
+pub struct LinkInfo {
+    /// Straight between the two computers; `false`: through a relay, whose
+    /// bandwidth is limited (n0's free ones give about 1 MB/s).
+    pub direct: bool,
+    pub rtt_ms: u32,
+}
+
+/// Path of the newest open connection to the host `id`.
+pub fn link_info(id: &str) -> Option<LinkInfo> {
+    let id = id.trim().parse::<EndpointId>().ok()?;
+    let links = LINKS.lock().unwrap();
+    let (_, conn) = links.iter().rev().find(|(host, _)| *host == id)?;
+    let paths = conn.paths();
+    let path = paths.iter().find(|p| p.is_selected())?;
+    Some(LinkInfo { direct: path.is_ip(), rtt_ms: path.rtt().as_millis().min(u32::MAX as u128) as u32 })
+}
 
 #[derive(Serialize, Clone)]
 pub struct ProxyInfo {
@@ -306,6 +327,7 @@ async fn bridge(socket: WebSocket, id: String) {
     if write_frame(&mut send, FRAME_OPEN, OPEN_PAYLOAD).await.is_err() {
         return refuse(socket, "Connessione interrotta".into()).await;
     }
+    LINKS.lock().unwrap().push((id, conn.clone()));
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let to_host = async move {
@@ -343,6 +365,7 @@ async fn bridge(socket: WebSocket, id: String) {
         _ = to_host => {}
         _ = to_viewer => {}
     }
+    LINKS.lock().unwrap().retain(|(_, c)| c.stable_id() != conn.stable_id());
     conn.close(0u32.into(), b"fine");
 }
 

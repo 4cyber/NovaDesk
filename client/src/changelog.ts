@@ -10,6 +10,16 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.0.9',
+    date: '2026-10-29',
+    items: [
+      'Tastiera su PC remoti Windows: con Maiusc o Bloc Maiusc ora scrive (prima non usciva nulla), e AltGr funziona (@, #, €).',
+      'Mouse nel punto giusto sui PC Windows con lo schermo ingrandito (120-150%) quando è attivo il servizio di sistema.',
+      'Un solo puntatore: con mouse o trackpad quello del PC remoto non insegue più il tuo. Ricompare quando lo muove chi è lì; dalla barra si può tenere sempre visibile.',
+      'Via Internet la barra mostra se il collegamento è diretto o passa da un relay, con la latenza. Sui relay, che hanno poca banda, la qualità scende da sola a "Veloce" per restare fluida.',
+    ],
+  },
+  {
     version: '1.0.8',
     date: '2026-10-29',
     items: [
