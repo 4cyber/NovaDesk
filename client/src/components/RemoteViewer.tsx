@@ -635,7 +635,12 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         if (asked) onToastRef.current(t.error ?? 'Copia non riuscita', 'warning');
         return;
       }
-      const local = copy.files.map(f => joinPath(dir, f.name));
+      // Names come from the host: only a plain name inside `dir`, like the files written there
+      const local = copy.files
+        .map(f => baseName(String(f.name ?? '')))
+        .filter(name => name !== '' && name !== '.' && name !== '..')
+        .map(name => joinPath(dir, name));
+      if (local.length === 0) return;
       await invoke('clipboard_set_files', { paths: local });
       fetchedLocalRef.current = local;
       setRemoteCopy(null);

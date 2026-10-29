@@ -158,6 +158,17 @@ class CipherState {
   }
 }
 
+/**
+ * The host picks the Argon2id parameters: a fake host could ask for gigabytes
+ * of memory and freeze this device. Limits well above what the host uses
+ * (`Argon2::default()`: 19 MiB, t = 2, p = 1, 32 bytes).
+ */
+function argon2ParamsOk(u: any): boolean {
+  const int = (v: unknown, min: number, max: number) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
+  return typeof u.salt === 'string' && u.salt.length <= 128
+    && int(u.m, 8, 256 * 1024) && int(u.t, 1, 10) && int(u.p, 1, 4) && int(u.len, 16, 64);
+}
+
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -282,6 +293,10 @@ export class SecureChannel {
         this.handlers.onCredential?.(null);
       }
       if (u) {
+        if (!argon2ParamsOk(u)) {
+          this.fail('Parametri della password del PC remoto non validi');
+          return;
+        }
         // Same Argon2id computation that produced the hash stored on the host
         const prs = useSaved && this.saved!.salt === u.salt
           ? fromB64(this.saved!.key)

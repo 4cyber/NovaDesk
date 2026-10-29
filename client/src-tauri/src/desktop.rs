@@ -45,7 +45,12 @@ async fn clipboard_files(state: State<'_, Arc<AppState>>) -> Result<Vec<String>,
 async fn clipboard_set_files(state: State<'_, Arc<AppState>>, paths: Vec<String>) -> Result<(), String> {
     let state = state.inner().clone();
     let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
-    let ok = tauri::async_runtime::spawn_blocking(move || state.clipboard.set_files(&paths)).await.unwrap_or(false);
+    let ok = tauri::async_runtime::spawn_blocking(move || {
+        // Only files received from the remote PC (clipboard_paste_dir)
+        paths.iter().all(|p| crate::clipboard::in_paste_area(p)) && state.clipboard.set_files(&paths)
+    })
+    .await
+    .unwrap_or(false);
     if ok { Ok(()) } else { Err("Impossibile mettere i file negli appunti".into()) }
 }
 

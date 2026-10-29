@@ -214,6 +214,11 @@ test('file: invio al PC remoto e ricezione con SHA-256', async () => {
   const all = Buffer.concat(received);
   assert.equal(sha256(all), sha256(content));
   assert.equal(hostHash, sha256(content));
+
+  // Picked item removed meanwhile: an error, not an empty success
+  const missing = await s.transfers.download('prova', [join(dir, 'sparito.bin')], sink);
+  assert.equal(missing.status, 'error');
+  assert.match(missing.error ?? '', /Non trovato sul PC remoto/);
   s.ws.close();
   await s.closed;
 });

@@ -1095,6 +1095,26 @@ button {
   padding: 0;
 }
 
+/* A 6 px handle cannot be hit with a finger: a larger invisible target, same visible bar */
+@media (hover: none) {
+  .hud-handle {
+    width: 120px;
+    height: 32px;
+    background: transparent;
+  }
+  .hud-handle::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 72px;
+    height: 8px;
+    border-radius: 0 0 8px 8px;
+    background: rgba(255, 255, 255, 0.35);
+  }
+}
+
 .hud-group {
   display: flex;
   align-items: center;

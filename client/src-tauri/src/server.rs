@@ -191,19 +191,32 @@ const MAX_CLIENT_MESSAGE: usize = 2 * 1024 * 1024;
 /// Largest handshake message (the real ones are a few hundred bytes).
 const MAX_HANDSHAKE_MESSAGE: usize = 4096;
 
+/// `host[:port]` names this machine's loopback interface.
+fn loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, port)| if port.chars().all(|c| c.is_ascii_digit()) { h } else { host })
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Origins of the NovaDesk app's own webview (desktop and Android).
+fn is_app_origin(origin: &str) -> bool {
+    matches!(origin, "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost")
+}
+
+/// `host[:port]` of an `http(s)://` origin.
+fn origin_authority(origin: &str) -> Option<&str> {
+    let (scheme, rest) = origin.split_once("://")?;
+    (scheme == "http" || scheme == "https").then(|| rest.trim_end_matches('/'))
+}
+
 /// A request from a program on this machine, not from a web page of another
 /// site: loopback peer, loopback Host (blocks DNS rebinding, where an attacker's
 /// domain resolves to 127.0.0.1) and no foreign Origin (blocks cross-site requests).
 fn is_local_request(addr: &SocketAddr, headers: &HeaderMap) -> bool {
-    fn loopback_host(host: &str) -> bool {
-        let host = host.trim();
-        let name = if let Some(rest) = host.strip_prefix('[') {
-            rest.split(']').next().unwrap_or("")
-        } else {
-            host.rsplit_once(':').map_or(host, |(h, port)| if port.chars().all(|c| c.is_ascii_digit()) { h } else { host })
-        };
-        name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-    }
     if !addr.ip().is_loopback() {
         return false;
     }
@@ -213,12 +226,23 @@ fn is_local_request(addr: &SocketAddr, headers: &HeaderMap) -> bool {
     }
     match header(header::ORIGIN) {
         None => true,
-        // The desktop app's own webview
-        Some("tauri://localhost") | Some("http://tauri.localhost") | Some("https://tauri.localhost") => true,
-        Some(origin) => origin
-            .split_once("://")
-            .is_some_and(|(scheme, rest)| (scheme == "http" || scheme == "https") && loopback_host(rest.trim_end_matches('/'))),
+        Some(origin) => is_app_origin(origin) || origin_authority(origin).is_some_and(loopback_host),
     }
+}
+
+/// Who may open a viewer WebSocket: the NovaDesk apps, programs that send no
+/// Origin, the browser client served by this host (same origin) and pages
+/// served on this machine. Any other web page is refused: otherwise a site
+/// opened in a browser on the LAN, or on this PC, could send access requests
+/// that look like they come from a known computer.
+fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
+    let header = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let Some(origin) = header(header::ORIGIN) else { return true };
+    if is_app_origin(origin) {
+        return true;
+    }
+    let Some(authority) = origin_authority(origin) else { return false };
+    loopback_host(authority) || header(header::HOST).is_some_and(|host| host.trim().eq_ignore_ascii_case(authority))
 }
 
 pub fn get_local_ip() -> String {
@@ -294,6 +318,28 @@ pub(crate) fn state_with_settings(settings: Settings) -> Arc<AppState> {
     })
 }
 
+/// Password and permissions over HTTP, to this machine only, are for the
+/// dashboard opened in a browser during development (`npm run dev`). Released
+/// apps use Tauri commands: "this machine" includes the other users logged on
+/// to it, and any program of theirs could otherwise take the password and connect.
+const LOCAL_HTTP_API: bool = cfg!(debug_assertions);
+
+/// Rules for the pages this host serves (the browser client): only its own
+/// scripts and styles, connections back to this host, and no other site may
+/// show it inside a frame to trick someone into typing the password there.
+const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: blob:; connect-src 'self' ws: wss:; worker-src 'self' blob:; child-src 'self' blob:; \
+    object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
+
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(WEB_CSP));
+    headers.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+    response
+}
+
 // HTTP Handlers
 async fn handle_index() -> impl IntoResponse {
     const HTML: &str = include_str!("../../../static/index.html");
@@ -324,7 +370,7 @@ async fn handle_get_config(
 ) -> impl IntoResponse {
     let mut cfg = state.config.read().unwrap().clone();
     cfg.host_ip = get_local_ip();
-    if !is_local_request(&addr, &headers) {
+    if !(LOCAL_HTTP_API && is_local_request(&addr, &headers)) {
         cfg.password.clear();
     }
     Json(cfg)
@@ -335,7 +381,7 @@ async fn handle_regen_password(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if !is_local_request(&addr, &headers) {
+    if !(LOCAL_HTTP_API && is_local_request(&addr, &headers)) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let new_pass = generate_password();
@@ -349,7 +395,7 @@ async fn handle_update_permissions(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<UpdatePermissionsPayload>,
 ) -> Response {
-    if !is_local_request(&addr, &headers) {
+    if !(LOCAL_HTTP_API && is_local_request(&addr, &headers)) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut cfg = state.config.write().unwrap();
@@ -369,11 +415,16 @@ async fn handle_update_permissions(
 async fn handle_ws(
     ws: WebSocketUpgrade,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+) -> Response {
+    if !is_allowed_ws_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE)
         .on_upgrade(move |socket| handle_ws_session(socket, state, addr.ip()))
+        .into_response()
 }
 
 
@@ -1800,6 +1851,7 @@ pub async fn start_server(state: Arc<AppState>) {
         .route("/ws", get(handle_ws))
         .route("/ws/", get(handle_ws))
         .route("/ws/session", get(handle_ws))
+        .layer(axum::middleware::map_response(security_headers))
         .with_state(state);
 
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
@@ -1856,6 +1908,31 @@ mod tests {
         assert!(!is_local_request(&local, &req("127.0.0.1:7860", Some("https://evil.example"))));
         assert!(!is_local_request(&local, &req("127.0.0.1:7860", Some("http://127.0.0.1.evil.example"))));
         assert!(!is_local_request(&lan, &req("127.0.0.1:7860", None)));
+    }
+
+    #[test]
+    fn viewer_websocket_refuses_other_sites() {
+        let req = |host: &str, origin: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, host.parse().unwrap());
+            if let Some(o) = origin {
+                h.insert(header::ORIGIN, o.parse().unwrap());
+            }
+            h
+        };
+        // Native viewers and Node send no Origin; the apps' webviews
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", None)));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("tauri://localhost"))));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://tauri.localhost"))));
+        // Browser client served by this host, also by name; the dev server
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:7860"))));
+        assert!(is_allowed_ws_origin(&req("Ufficio.local:7860", Some("http://ufficio.local:7860"))));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://localhost:1420"))));
+        // Any other site, and opaque origins
+        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("https://evil.example"))));
+        assert!(!is_allowed_ws_origin(&req("127.0.0.1:7860", Some("http://evil.example"))));
+        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:8080"))));
+        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("null"))));
     }
 
     #[test]

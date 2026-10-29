@@ -120,11 +120,43 @@ impl ClipboardSync {
     }
 }
 
+/// Parent of the paste folders, private to this user. On Linux /tmp is shared
+/// by every user: whoever created `/tmp/novadesk-appunti` first would own it and
+/// could read or swap the files, so it lives in the user's cache folder instead.
+fn paste_base() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let cache = dirs::cache_dir().ok_or_else(|| std::io::Error::other("cartella cache non trovata"))?;
+        let base = cache.join("novadesk").join("appunti");
+        std::fs::create_dir_all(&base)?;
+        let meta = std::fs::symlink_metadata(&base)?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::other(format!("{} non appartiene a questo utente", base.display())));
+        }
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
+        Ok(base)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // %TEMP% is already per user on Windows
+        let base = std::env::temp_dir().join("novadesk-appunti");
+        std::fs::create_dir_all(&base)?;
+        Ok(base)
+    }
+}
+
+/// True if `path` is inside the paste folders (after resolving links): files
+/// put on the clipboard on behalf of the other side must come from there.
+pub fn in_paste_area(path: &std::path::Path) -> bool {
+    let (Ok(base), Ok(path)) = (paste_base().and_then(|b| b.canonicalize()), path.canonicalize()) else { return false };
+    path != base && path.starts_with(&base)
+}
+
 /// Fresh folder for files received to be pasted. They stay there after the
 /// session (the clipboard still points at them); folders older than a day are removed.
 pub fn paste_dir() -> std::io::Result<PathBuf> {
-    let base = std::env::temp_dir().join("novadesk-appunti");
-    std::fs::create_dir_all(&base)?;
+    let base = paste_base()?;
     if let Ok(read) = std::fs::read_dir(&base) {
         for entry in read.flatten() {
             let old = entry
@@ -144,4 +176,28 @@ pub fn paste_dir() -> std::io::Result<PathBuf> {
     let dir = base.join(format!("{:x}", stamp));
     std::fs::create_dir(&dir)?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_received_files_go_on_the_clipboard() {
+        let dir = paste_dir().unwrap();
+        let file = dir.join("nota.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(in_paste_area(&file));
+        assert!(in_paste_area(&dir));
+        // Outside, or climbing out with `..`
+        assert!(!in_paste_area(&std::env::current_exe().unwrap()));
+        assert!(!in_paste_area(&dir.join("..").join("..")));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.parent().unwrap()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

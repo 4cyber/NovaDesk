@@ -461,7 +461,15 @@ async fn send_files(id: u32, paths: Vec<PathBuf>, out_tx: mpsc::Sender<Outgoing>
         let out_tx = out_tx.clone();
         async move { out_tx.send(Outgoing::Json(msg.to_string())).await.is_ok() }
     };
-    let Ok((files, dirs)) = tokio::task::spawn_blocking(move || collect(&paths)).await else { return };
+    // Items picked in a listing that is no longer current: say so instead of an empty success
+    let Ok(((files, dirs), missing)) = tokio::task::spawn_blocking(move || {
+        let missing: Vec<String> = paths.iter().filter(|p| std::fs::symlink_metadata(p).is_err()).map(|p| path_string(p)).collect();
+        (collect(&paths), missing)
+    })
+    .await
+    else {
+        return;
+    };
     let total: u64 = files.iter().map(|f| f.2).sum();
     let list: Vec<Value> = files.iter().map(|(rel, _, size)| json!({ "rel": rel, "size": size })).collect();
     if !send(json!({ "type": "download_list", "id": id, "files": list, "dirs": dirs, "total": total })).await {
@@ -506,7 +514,12 @@ async fn send_files(id: u32, paths: Vec<PathBuf>, out_tx: mpsc::Sender<Outgoing>
             }
         }
     }
-    let _ = send(json!({ "type": "download_end", "id": id })).await;
+    let end = if missing.is_empty() {
+        json!({ "type": "download_end", "id": id })
+    } else {
+        json!({ "type": "download_end", "id": id, "error": format!("Non trovato sul PC remoto: {}", missing.join(", ")) })
+    };
+    let _ = send(end).await;
 }
 
 #[cfg(test)]
