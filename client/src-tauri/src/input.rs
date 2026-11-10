@@ -100,6 +100,9 @@ impl MutterSession {
     }
 }
 
+/// Keys remembered as held down: more than any hand presses at once.
+const MAX_HELD_KEYS: usize = 32;
+
 /// How long after a viewer's move the reported pointer may still lag behind it.
 const POINTER_SETTLE: Duration = Duration::from_millis(150);
 
@@ -112,6 +115,9 @@ pub struct InputController {
     #[cfg(target_os = "linux")]
     uinput: Mutex<Option<VirtualDevice>>,
     enigo: Mutex<Option<Enigo>>,
+    /// Keys the viewers hold down (`code`, `key`): released when a viewer leaves or
+    /// loses the focus, or a modifier whose release got lost would stay pressed here.
+    held_keys: Mutex<Vec<(String, String)>>,
     last_abs_pos: Mutex<(i32, i32)>,
     /// Where the viewer last put the pointer, and when (`None`: moved by deltas).
     viewer_pointer: Mutex<Option<((i32, i32), Instant)>>,
@@ -165,6 +171,7 @@ impl InputController {
             #[cfg(target_os = "linux")]
             uinput: Mutex::new(uinput),
             enigo: Mutex::new(enigo),
+            held_keys: Mutex::new(Vec::new()),
             last_abs_pos: Mutex::new((960, 540)),
             viewer_pointer: Mutex::new(None),
             #[cfg(windows)]
@@ -490,6 +497,39 @@ impl InputController {
     }
 
     fn key_event(&self, code: &str, key: &str, pressed: bool) {
+        {
+            // Same key: same `code`, or same `key` on keyboards that send no code
+            let same = |held: &(String, String)| if code.is_empty() { held.1 == key } else { held.0 == code };
+            let mut held = self.held_keys.lock().unwrap();
+            let at = held.iter().position(same);
+            match (pressed, at) {
+                (true, None) if held.len() < MAX_HELD_KEYS => held.push((code.to_string(), key.to_string())),
+                (false, Some(i)) => {
+                    held.swap_remove(i);
+                }
+                _ => {}
+            }
+        }
+        self.inject_key(code, key, pressed);
+    }
+
+    /// Releases every key the viewers still hold down.
+    pub fn release_all_keys(&self) {
+        let held = std::mem::take(&mut *self.held_keys.lock().unwrap());
+        for (code, key) in held.iter().rev() {
+            self.inject_key(code, key, false);
+        }
+        #[cfg(windows)]
+        {
+            *self.held_mods.lock().unwrap() = 0;
+            let shortcuts = std::mem::take(&mut *self.shortcut_keys.lock().unwrap());
+            for vk in shortcuts {
+                self.press_key(Key::Other(vk), false);
+            }
+        }
+    }
+
+    fn inject_key(&self, code: &str, key: &str, pressed: bool) {
         #[cfg(target_os = "linux")]
         if let Some(sym) = Self::map_keysym(code, key)
             && self.with_mutter(|m| m.keysym(sym, pressed)).is_some()

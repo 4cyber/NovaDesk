@@ -50,6 +50,11 @@ export function App() {
       try {
         socketUrl = await internetSocketUrl(host);
       } catch {
+        // A saved LAN PC that was being reached through its Internet ID: try its address
+        if (record && record.port !== INTERNET_PORT) {
+          setActiveSession({ host: record.host, port: record.port, password, credential, filesOnly });
+          return;
+        }
         showToast('La connessione via Internet non è disponibile su questo dispositivo', 'warning');
         return;
       }
@@ -81,7 +86,9 @@ export function App() {
           }}
           onInternetId={id => {
             // Only a LAN connection tells which ID to use from outside
-            if (activeSession.port !== INTERNET_PORT) rememberInternetId(activeSession.host, activeSession.port, id);
+            if (activeSession.port !== INTERNET_PORT && rememberInternetId(activeSession.host, activeSession.port, id)) {
+              showToast('ID Internet di questo PC salvato: fuori dalla rete locale NovaDesk si collegherà da solo via Internet', 'info');
+            }
           }}
           onDisconnect={handleDisconnect}
           onToast={showToast}

@@ -61,6 +61,8 @@ const AUTO_FETCH_BYTES = 20 * 1024 * 1024;
 const WATCH_INTERVAL_MS = 2000;
 /** Hosts send `host_status` every 2 s: this long without any message, the link is dead. */
 const HOST_SILENCE_MS = 10000;
+/** The same over the Internet, where frames crossing a relay arrive far apart. */
+const INTERNET_SILENCE_MS = 30000;
 
 /** Files copied on the remote PC (`clipboard_files` message). */
 interface RemoteCopy {
@@ -73,6 +75,9 @@ const copyLabel = (c: RemoteCopy) => (c.files.length === 1 ? c.files[0].name : `
 
 /** A mouse or trackpad shows the local pointer, so the host's one is not drawn in the frames. */
 const FINE_POINTER = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: fine)').matches;
+/** `KeyboardEvent.metaKey` follows the Win key (not on Linux desktops' WebKitGTK). */
+const META_STATE_RELIABLE = typeof navigator !== 'undefined'
+  && (/Android/.test(navigator.userAgent) || !/Linux/.test(navigator.userAgent));
 const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 
 /** Keys of the on-screen keyboard sent as key presses (text and Backspace go through the field). */
@@ -397,6 +402,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     // Hosts that send `host_status` can be timed out; older ones stay quiet on a still screen
     let hostBeats = false;
     let lastMessageAt = performance.now();
+    // Over the Internet a single frame can take seconds to cross a relay, and nothing
+    // else arrives meanwhile: a short silence there is not a dead host
+    const silenceMs = port === INTERNET_PORT ? INTERNET_SILENCE_MS : HOST_SILENCE_MS;
 
     // Up to two frames decode at once (the host keeps at most two in flight);
     // a frame arriving while all decoders are busy waits, replacing any older
@@ -592,13 +600,13 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         lastFpsUpdateRef.current = now;
       }
       if (channel.ready && ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'ping' });
-      if (hostBeats && now - lastMessageAt > HOST_SILENCE_MS) {
+      if (hostBeats && now - lastMessageAt > silenceMs) {
         // On a dead link the socket can stay "closing" for minutes: leave now
         closedByUs = true;
         clearInterval(watchTimer);
         stopClipboard();
         ws.close();
-        onToastRef.current(`Il PC remoto non risponde da ${HOST_SILENCE_MS / 1000} secondi: connessione chiusa`, 'warning');
+        onToastRef.current(`Il PC remoto non risponde da ${silenceMs / 1000} secondi: connessione chiusa`, 'warning');
         onDisconnectRef.current();
       }
     }, WATCH_INTERVAL_MS);
@@ -789,12 +797,47 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
   // Keyboard
   useEffect(() => {
+    /** Keys sent as pressed and not yet released, by `code` (or `key` without one). */
+    const pressed = new Map<string, { code: string; key: string }>();
+    const idOf = (e: KeyboardEvent) => e.code || e.key;
+    const release = (id: string) => {
+      const k = pressed.get(id);
+      if (!k) return;
+      pressed.delete(id);
+      sendWs({ type: 'key_up', code: k.code, key: k.key });
+    };
+    // The window lost the focus (Alt+Tab, the Win key opening the local menu...):
+    // the releases never get here, and the remote PC would keep Win, Ctrl or Alt
+    // pressed, turning every letter into a shortcut.
+    const releaseAll = () => {
+      for (const id of [...pressed.keys()].reverse()) release(id);
+      ctrlHeldRef.current = false;
+      // Hosts before 1.0.10 ignore it: the key_up messages above are enough for them
+      sendWs({ type: 'release_keys' });
+    };
+    /** Modifiers this event says are up but were never seen released. */
+    const dropStaleModifiers = (e: KeyboardEvent) => {
+      for (const [id, k] of [...pressed]) {
+        if (id === idOf(e)) continue;
+        const down =
+          k.key === 'Control' ? e.ctrlKey || e.getModifierState('AltGraph')
+          : k.key === 'Shift' ? e.shiftKey
+          : k.key === 'Alt' ? e.altKey
+          // WebKitGTK does not report Super as `metaKey`: there only the lost focus tells
+          : k.key === 'Meta' || k.key === 'OS' ? e.metaKey || !META_STATE_RELIABLE
+          // AltGr: its state is not reported the same way everywhere
+          : true;
+        if (!down) release(id);
+      }
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       // Typing on the on-screen keyboard is sent by its own handler
       if (e.target === softKeyboardRef.current) return;
       // The file manager is local: its keys stay here
       if (filesOpenRef.current) return;
+      dropStaleModifiers(e);
       if (e.key === 'Control') ctrlHeldRef.current = true;
       if (DESKTOP_APP && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
         e.preventDefault();
@@ -817,24 +860,37 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       if (['Tab', 'Alt', 'Meta', 'F5', 'F11', 'Backspace'].includes(e.key) || e.ctrlKey || e.altKey) {
         e.preventDefault();
       }
+      pressed.set(idOf(e), { code: e.code, key: e.key });
       sendWs({ type: 'key_down', code: e.code, key: e.key });
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
       if (e.target === softKeyboardRef.current) return;
-      if (filesOpenRef.current) return;
       if (e.key === 'Control') ctrlHeldRef.current = false;
+      // A key pressed before the file manager opened is still released over there
+      if (filesOpenRef.current && !pressed.has(idOf(e))) return;
       // Ctrl+V is sent as a whole once its files are on the remote PC
       if (DESKTOP_APP && e.key.toLowerCase() === 'v' && (e.ctrlKey || e.metaKey || pasteRef.current)) return;
+      pressed.delete(idOf(e));
       sendWs({ type: 'key_up', code: e.code, key: e.key });
+      dropStaleModifiers(e);
+    };
+
+    const handleHidden = () => {
+      if (document.hidden) releaseAll();
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', releaseAll);
+    document.addEventListener('visibilitychange', handleHidden);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', releaseAll);
+      document.removeEventListener('visibilitychange', handleHidden);
+      releaseAll();
     };
   }, [sendWs]);
 

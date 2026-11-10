@@ -100,8 +100,19 @@ fn relay_mode(relay: Option<&str>) -> Result<RelayMode, String> {
     match relay.map(str::trim).filter(|r| !r.is_empty()) {
         None => Ok(presets_relay()),
         Some(url) => {
-            let url: RelayUrl = url.parse().map_err(|_| format!("Indirizzo del relay non valido: {}", url))?;
-            Ok(RelayMode::custom([url]))
+            let parsed: RelayUrl = url.parse().map_err(|_| format!("Indirizzo del relay non valido: {}", url))?;
+            if parsed.scheme() != "https" && parsed.scheme() != "http" {
+                return Err("L'indirizzo del relay deve iniziare con https://".into());
+            }
+            // iroh always asks the relay for /relay and /ping at the root of the host
+            if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() {
+                return Err(format!(
+                    "Il relay deve rispondere alla radice dell'indirizzo, senza percorso: usa https://{} (un sottodominio o una porta dedicati), non una sottocartella come {}",
+                    parsed.host_str().unwrap_or("relay.esempio.it"),
+                    parsed.path(),
+                ));
+            }
+            Ok(RelayMode::custom([parsed]))
         }
     }
 }
@@ -446,7 +457,10 @@ mod tests {
         assert_eq!(crate::transfer::hex(&key.to_bytes()), hex);
         assert!(secret_from_hex("zz").is_none());
         assert!(validate_relay("https://relay.example.org").is_ok());
+        assert!(validate_relay("https://relay.example.org:8443/").is_ok());
         assert!(validate_relay("non un url").is_err());
+        assert!(validate_relay("https://example.org/iroh").is_err());
+        assert!(validate_relay("ftp://example.org").is_err());
         let svg = qr_svg(&"ab".repeat(32)).unwrap();
         assert!(svg.starts_with("<?xml") && svg.contains("<svg"));
         assert_eq!(link("abc"), "novadesk:abc");

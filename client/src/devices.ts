@@ -24,14 +24,42 @@ export function storeDevices(devices: SavedDevice[]) {
   }
 }
 
-/** Remembers the Internet ID a LAN host announced (`null`: it has Internet access off). */
-export function rememberInternetId(host: string, port: number, internetId: string | null) {
+/** Remembers the Internet ID a LAN host announced (`null`: it has Internet access off).
+ *  True if the device had no ID, or another one, until now. */
+export function rememberInternetId(host: string, port: number, internetId: string | null): boolean {
   const id = `${host}:${port}`;
+  let learned = false;
   storeDevices(loadDevices().map(d => {
     if (d.id !== id) return d;
-    const { internetId: _old, ...rest } = d;
+    const { internetId: old, ...rest } = d;
+    learned = !!internetId && old !== internetId;
     return internetId ? { ...rest, internetId } : rest;
   }));
+  return learned;
+}
+
+/** True if a NovaDesk host answers at this LAN address within `timeoutMs`. */
+export function lanReachable(host: string, port: number, timeoutMs = 2000): Promise<boolean> {
+  return new Promise(resolve => {
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(`ws://${host}:${port}/ws`);
+    } catch {
+      resolve(false);
+      return;
+    }
+    const done = (ok: boolean) => {
+      clearTimeout(timer);
+      ws.onopen = ws.onerror = ws.onclose = null;
+      try {
+        ws.close();
+      } catch {}
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    ws.onopen = () => done(true);
+    ws.onerror = ws.onclose = () => done(false);
+  });
 }
 
 /** Remembers (or with `null` forgets) the fixed password of a recent device. */

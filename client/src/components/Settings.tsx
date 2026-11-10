@@ -100,6 +100,8 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
   const [internetBusy, setInternetBusy] = useState(false);
   const [relayDraft, setRelayDraft] = useState('');
   const [relayOpen, setRelayOpen] = useState(false);
+  /** Checks made while waiting for the relay: after a few, a relay of one's own is not answering. */
+  const [onlineTries, setOnlineTries] = useState(0);
   /** QR code of the Internet link (SVG made by the app itself), when shown. */
   const [qrSvg, setQrSvg] = useState<string | null>(null);
   const [showAllLog, setShowAllLog] = useState(false);
@@ -204,8 +206,12 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
 
   // While going online, ask again until the relay is known
   useEffect(() => {
-    if (!internet?.enabled || internet.relay) return;
+    if (!internet?.enabled || internet.relay) {
+      setOnlineTries(0);
+      return;
+    }
     const timer = setTimeout(() => {
+      setOnlineTries(n => n + 1);
       invoke<InternetView>('get_internet').then(setInternet).catch(() => {});
     }, 2000);
     return () => clearTimeout(timer);
@@ -391,7 +397,9 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                     <p className="form-hint">
                       {internet.relay
                         ? `In linea (relay ${new URL(internet.relay).hostname.replace(/\.$/, '')}). Comunica l'ID insieme alla password; chi si collega lo incolla nel campo dell'indirizzo.`
-                        : 'Collegamento a Internet in corso…'}
+                        : internet.relay_url && onlineTries >= 5
+                          ? `Il relay personale ${internet.relay_url} non risponde: questo PC non è raggiungibile via Internet. Controlla che sia un iroh-relay raggiungibile in https alla radice dell'indirizzo (percorsi /relay e /ping, WebSocket abilitati sul proxy), oppure svuota il campo per tornare ai relay pubblici.`
+                          : 'Collegamento a Internet in corso…'}
                     </p>
                   </div>
                 )}
@@ -416,6 +424,9 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                       </div>
                       <p className="form-hint">
                         Vuoto: relay pubblici e gratuiti di n0. Il relay serve solo quando i due PC non riescono a collegarsi direttamente.
+                        Si imposta solo sul PC da raggiungere (chi si collega lo scopre da solo dall'ID). Deve essere un server
+                        {' '}<code>iroh-relay</code> in https su un nome o una porta tutti suoi, ad esempio <code>https://relay.esempio.it</code>:
+                        un indirizzo con sottocartella (<code>https://esempio.it/iroh</code>) non funziona.
                       </p>
                       <div className="form-actions">
                         <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRelayOpen(false)}>Annulla</button>

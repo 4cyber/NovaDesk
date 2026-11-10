@@ -183,6 +183,15 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 2. **Blocco di mouse e tastiera su Windows**: non funziona affatto. Il codice (`inputblock.rs`) sembra corretto; da capire il sintomo: il pulsante si attiva? compare la scritta in alto sul PC remoto? arriva un errore? Va verificato anche che l'host avesse davvero la versione con il blocco: l'aggiornamento automatico non funziona finché il repo è privato, e un host 1.0.5 ignora la richiesta in silenzio.
 3. **Massimo ~40 fps in modalità Bilanciata (Windows ↔ Windows)**: causa trovata e corretta il 28/10, vedi `pre-commit.md`.
 
+### ✅ Versione 1.0.10 (10/11/2026)
+- **Tasti che restavano premuti sull'host** (numeri che non scrivevano, lettere che aprivano scorciatoie di Windows): se il viewer perdeva il fuoco con un modificatore premuto il rilascio non arrivava mai. Il viewer tiene l'elenco dei tasti premuti e li rilascia a fuoco perso, in secondo piano e a fine sessione (`key_up` + `release_keys`); l'host ricorda i tasti tenuti e li rilascia con `release_keys` e alla fine di ogni sessione autenticata, azzerando su Windows `held_mods` e `shortcut_keys` (`input.rs`).
+- **Internet lento che cadeva**: `ACK_TIMEOUT` di 500 ms faceva accumulare fotogrammi nella connessione sui collegamenti lenti. `FlowControl`/`LinkState` (`server.rs`) misurano il tempo invio→ack: finestra di 3/2/1 fotogrammi e immagine più leggera a gradini (`LINK_STEPS`), che risale dopo 8 s buoni; `ACK_TIMEOUT` a 4 s; il viewer via Internet tollera 30 s di silenzio.
+- **LAN prima di Internet**: un PC salvato con ID Internet si prova prima al suo indirizzo (`lanReachable`, 2 s); avviso quando l'ID viene salvato.
+- **Android**: la deviazione su Internet è solo desktop (prima i PC salvati non partivano); decoder con ripiego sul thread principale.
+- **Relay personale**: iroh chiama sempre `/relay` e `/ping` alla radice, quindi gli indirizzi con percorso vengono rifiutati; testo esplicativo e avviso se non risponde.
+- **Da provare** (nulla di questo è stato provato dal vivo): Alt+Tab e tasto Win sul viewer verso host Windows; Internet tra due reti diverse con entrambi aggiornati (fluidità, disconnessioni, diretta/relay); PC salvato da telefono Android; relay personale alla radice di un host.
+- **Idea per dopo**: codec video (H.264) al posto dei JPEG, l'unico modo per ridurre davvero la banda via relay.
+
 ### ✅ Versione 1.0.9 (29/10/2026, ramo di test rinominato `beta`)
 - **Tastiera su host Windows**: con Maiusc/Bloc Maiusc non scriveva nulla (enigo teneva il byte di Maiusc di `VkKeyScanExW` nel tasto virtuale, 0x141 non valido). Ora i tasti che producono un carattere, senza Ctrl/Alt/Win, vanno come testo Unicode; con Ctrl/Alt/Win come tasto virtuale del layout dell'host. AltGr preme Alt destro.
 - **Mouse con scaling 120-150% su Windows**: l'agente del servizio di sistema ora è DPI-aware (prima enigo e GetCursorPos lavoravano in unità logiche).

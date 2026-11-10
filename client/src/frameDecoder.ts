@@ -25,8 +25,21 @@ self.onmessage = async (e) => {
 
 let workerUrl: string | null = null;
 
+class MainThreadDecoder implements FrameDecoder {
+  async decode(data: ArrayBuffer): Promise<ImageBitmap | null> {
+    try {
+      return await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
+    } catch {
+      return null;
+    }
+  }
+
+  dispose() {}
+}
+
 class WorkerDecoder implements FrameDecoder {
   private worker: Worker;
+  private fallback: FrameDecoder | null = null;
   private nextId = 0;
   private waiting = new Map<number, (b: ImageBitmap | null) => void>();
 
@@ -38,9 +51,18 @@ class WorkerDecoder implements FrameDecoder {
       this.waiting.delete(e.data.id);
       resolve?.(e.data.bitmap);
     };
+    // The worker could not start (a webview that refuses blob: workers reports it
+    // here, not as an exception): the frames it took are lost, the next ones are
+    // decoded on the main thread. Without this the stream never started.
+    this.worker.onerror = () => {
+      this.fallback = new MainThreadDecoder();
+      this.waiting.forEach(resolve => resolve(null));
+      this.waiting.clear();
+    };
   }
 
   decode(data: ArrayBuffer): Promise<ImageBitmap | null> {
+    if (this.fallback) return this.fallback.decode(data);
     const id = this.nextId++;
     return new Promise(resolve => {
       this.waiting.set(id, resolve);
@@ -53,18 +75,6 @@ class WorkerDecoder implements FrameDecoder {
     this.waiting.forEach(resolve => resolve(null));
     this.waiting.clear();
   }
-}
-
-class MainThreadDecoder implements FrameDecoder {
-  async decode(data: ArrayBuffer): Promise<ImageBitmap | null> {
-    try {
-      return await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
-    } catch {
-      return null;
-    }
-  }
-
-  dispose() {}
 }
 
 export function createDecoders(count: number): FrameDecoder[] {

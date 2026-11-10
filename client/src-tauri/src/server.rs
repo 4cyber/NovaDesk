@@ -436,7 +436,10 @@ async fn handle_ws(
 /// Linux with the ack delayed 30 ms: 29 fps with two, 45 with three.
 const MAX_IN_FLIGHT: usize = 3;
 /// Viewers that stop acknowledging (or never do) get frames again after this long.
-const ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// Long enough for a frame to cross a slow relay: sending more before it arrives
+/// only piles frames up in the connection (it was 500 ms, and over the Internet the
+/// picture ran many seconds late until the viewer gave the host up for dead).
+const ACK_TIMEOUT: Duration = Duration::from_secs(4);
 /// Minimum interval between two screen grabs in the fallback capture loop (~60 FPS cap).
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
 /// With nothing sent for this long the fallback loop resends the screen and,
@@ -454,19 +457,116 @@ const VIEWER_TIMEOUT: Duration = Duration::from_secs(60);
 /// there must not stay locked out by a viewer that vanished.
 const BLOCKED_VIEWER_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Ack-based flow control between the streaming task and the viewer.
+/// A frame that takes longer than this to be acknowledged means the link cannot
+/// carry the stream as it is (a relay, a slow uplink): the picture gets lighter.
+const SLOW_FRAME: Duration = Duration::from_millis(500);
+/// Smoothed acknowledge time under which the link is doing well.
+const FAST_FRAME_MS: f32 = 120.0;
+/// Above this smoothed time only two frames travel at once, above twice this only one:
+/// frames queued on a slow link are just delay, and everything else waits behind them.
+const BUSY_FRAME_MS: f32 = 120.0;
+/// Shortest time between two steps towards a lighter picture.
+const LIGHTER_EVERY: Duration = Duration::from_secs(1);
+/// The link must do well this long before the picture gets heavier again (doubled,
+/// up to `MAX_HEAVIER_AFTER`, each time that turned out to be too much).
+const HEAVIER_AFTER: Duration = Duration::from_secs(8);
+const MAX_HEAVIER_AFTER: Duration = Duration::from_secs(120);
+/// Quality and scale factors of each step, from the viewer's profile down.
+const LINK_STEPS: [(f32, f32); 5] = [(1.0, 1.0), (0.85, 0.85), (0.7, 0.7), (0.55, 0.55), (0.45, 0.42)];
+
+/// What the acknowledge times say about the link to the viewer.
+struct LinkState {
+    /// When each unacknowledged frame was handed to the connection.
+    sent: std::collections::VecDeque<Instant>,
+    /// Smoothed time from handing a frame over to its acknowledge.
+    delay_ms: f32,
+    /// Index in `LINK_STEPS`.
+    step: usize,
+    changed: Instant,
+    /// The last change was towards a heavier picture.
+    got_heavier: bool,
+    good_since: Option<Instant>,
+    heavier_after: Duration,
+}
+
+impl LinkState {
+    fn new(now: Instant) -> Self {
+        Self {
+            sent: Default::default(),
+            delay_ms: 0.0,
+            step: 0,
+            changed: now,
+            got_heavier: false,
+            good_since: None,
+            heavier_after: HEAVIER_AFTER,
+        }
+    }
+
+    /// One frame was acknowledged `sample` after it was sent.
+    fn record(&mut self, sample: Duration, now: Instant) {
+        let ms = sample.as_secs_f32() * 1000.0;
+        self.delay_ms = if self.delay_ms == 0.0 { ms } else { self.delay_ms * 0.7 + ms * 0.3 };
+        if sample > SLOW_FRAME {
+            self.lighter(now);
+        } else if self.delay_ms < FAST_FRAME_MS {
+            let since = *self.good_since.get_or_insert(now);
+            if self.step > 0 && now.duration_since(since) >= self.heavier_after {
+                self.step -= 1;
+                self.got_heavier = true;
+                self.changed = now;
+                self.good_since = None;
+            }
+        } else {
+            self.good_since = None;
+        }
+    }
+
+    fn lighter(&mut self, now: Instant) {
+        self.good_since = None;
+        let since = now.duration_since(self.changed);
+        if since < LIGHTER_EVERY && self.step > 0 {
+            return;
+        }
+        // Right after getting heavier: that step is too much for this link, wait longer next time
+        if self.got_heavier && since < Duration::from_secs(4) {
+            self.heavier_after = (self.heavier_after * 2).min(MAX_HEAVIER_AFTER);
+        }
+        self.got_heavier = false;
+        self.step = (self.step + 1).min(LINK_STEPS.len() - 1);
+        self.changed = now;
+    }
+
+    /// Frames that may travel at once.
+    fn window(&self) -> usize {
+        if self.delay_ms > BUSY_FRAME_MS * 2.0 {
+            1
+        } else if self.delay_ms > BUSY_FRAME_MS {
+            2
+        } else {
+            MAX_IN_FLIGHT
+        }
+    }
+}
+
+/// Ack-based flow control between the streaming task and the viewer. It also
+/// measures the link: on a slow one fewer frames travel at once and they get lighter.
 struct FlowControl {
     in_flight: AtomicUsize,
     notify: Notify,
+    link: Mutex<LinkState>,
 }
 
 impl FlowControl {
     fn new() -> Self {
-        Self { in_flight: AtomicUsize::new(0), notify: Notify::new() }
+        Self { in_flight: AtomicUsize::new(0), notify: Notify::new(), link: Mutex::new(LinkState::new(Instant::now())) }
     }
 
     fn sent(&self) {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let mut link = self.link.lock().unwrap();
+        if link.sent.len() < 16 {
+            link.sent.push_back(Instant::now());
+        }
     }
 
     fn ack(&self) {
@@ -477,16 +577,45 @@ impl FlowControl {
                 Err(actual) => current = actual,
             }
         }
+        {
+            let mut link = self.link.lock().unwrap();
+            if let Some(at) = link.sent.pop_front() {
+                let now = Instant::now();
+                link.record(now.duration_since(at), now);
+            }
+        }
         self.notify.notify_one();
+    }
+
+    /// Step of the link (changes when the picture must get lighter or may get heavier).
+    fn step(&self) -> usize {
+        self.link.lock().unwrap().step
+    }
+
+    /// The viewer's quality and scale, lowered as much as the link needs.
+    fn tuned(&self, (quality, scale): (u8, f32)) -> (u8, f32) {
+        let (q, s) = LINK_STEPS[self.step()];
+        if q == 1.0 {
+            return (quality, scale);
+        }
+        (((quality as f32 * q) as u8).max(20).min(quality), (scale * s).max(0.2).min(scale))
     }
 
     /// Waits until a frame can be sent, counting `reserved` frames that are
     /// still being encoded as already in flight.
     async fn wait_slot(&self, reserved: usize) {
-        let reserved = reserved.min(MAX_IN_FLIGHT - 1);
-        while self.in_flight.load(Ordering::Acquire) + reserved >= MAX_IN_FLIGHT {
+        loop {
+            let window = self.link.lock().unwrap().window();
+            if self.in_flight.load(Ordering::Acquire) + reserved.min(window - 1) < window {
+                return;
+            }
             if tokio::time::timeout(ACK_TIMEOUT, self.notify.notified()).await.is_err() {
+                // Nothing came back: the acknowledges are lost or the link is stuck
                 self.in_flight.store(0, Ordering::Release);
+                let mut link = self.link.lock().unwrap();
+                link.sent.clear();
+                link.delay_ms = link.delay_ms.max(ACK_TIMEOUT.as_secs_f32() * 1000.0);
+                link.lighter(Instant::now());
             }
         }
     }
@@ -1113,6 +1242,10 @@ pub async fn handle_session(
     if let Some(id) = log_id {
         state.access_log.session_ended(id);
     }
+    // A key held when the viewer left would stay pressed
+    if authenticated.load(Ordering::Relaxed) {
+        state.input.release_all_keys();
+    }
     // Mouse, keyboard and screen back to whoever sits at the host
     let _ = input_block.take();
     let _ = privacy.take();
@@ -1213,6 +1346,8 @@ fn handle_viewer_command(
                 "key_up" => input.key_up(str_field("code"), str_field("key")),
                 "text_input" => input.text_input(str_field("text")),
                 "special_key" => input.special_key(str_field("key")),
+                // The viewer lost the focus: releases it could not see would never come
+                "release_keys" => input.release_all_keys(),
                 _ => {}
             }
         }
@@ -1412,7 +1547,7 @@ async fn run_streamer(
                     // Once per period, also while capture keeps failing
                     last_sent = Instant::now();
                 }
-                let (q, s) = settings.get();
+                let (q, s) = flow.tuned(settings.get());
                 let show_cursor = settings.cursor();
                 let input_state = state.clone();
 
@@ -1479,17 +1614,18 @@ async fn run_wayland_stream(
     });
     let _ = out_tx.send(Outgoing::Json(screen_info.to_string())).await;
 
-    let mut seen_version = settings.version();
+    // The viewer's profile and how much the link lowers it
+    let mut seen = (settings.version(), flow.step());
     loop {
         tokio::select! {
             _ = flow.wait_slot(0) => {}
             _ = stopped(stop_rx) => break,
         }
 
-        let version = settings.version();
-        if version != seen_version {
-            seen_version = version;
-            let (q, s) = settings.get();
+        let current = (settings.version(), flow.step());
+        if current != seen {
+            seen = current;
+            let (q, s) = flow.tuned(settings.get());
             stream.reconfigure(q, s);
         }
 
@@ -1913,6 +2049,56 @@ pub async fn start_server(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_link_gets_lighter_and_recovers_slowly() {
+        let start = Instant::now();
+        let mut link = LinkState::new(start);
+        let ms = Duration::from_millis;
+        // A LAN: nothing changes, three frames at once
+        for i in 0..50 {
+            link.record(ms(30), start + ms(i * 20));
+        }
+        assert_eq!((link.step, link.window()), (0, MAX_IN_FLIGHT));
+
+        // A relay: every frame takes 2 s, one step per second down to the lightest
+        let mut now = start + ms(1000);
+        for _ in 0..10 {
+            now += ms(1100);
+            link.record(ms(2000), now);
+        }
+        assert_eq!((link.step, link.window()), (LINK_STEPS.len() - 1, 1));
+
+        // Lighter frames get through quickly: heavier again only after a while
+        for _ in 0..20 {
+            now += ms(100);
+            link.record(ms(40), now);
+        }
+        assert_eq!(link.step, LINK_STEPS.len() - 1);
+        for _ in 0..100 {
+            now += ms(100);
+            link.record(ms(40), now);
+        }
+        assert_eq!(link.step, LINK_STEPS.len() - 2);
+        assert_eq!(link.window(), MAX_IN_FLIGHT);
+
+        // Too much for the link: back down, and the next try waits twice as long
+        now += ms(600);
+        link.record(ms(900), now);
+        assert_eq!(link.step, LINK_STEPS.len() - 1);
+        assert_eq!(link.heavier_after, HEAVIER_AFTER * 2);
+    }
+
+    #[test]
+    fn link_step_lowers_quality_and_scale() {
+        let flow = FlowControl::new();
+        assert_eq!(flow.tuned((65, 0.75)), (65, 0.75));
+        flow.link.lock().unwrap().step = LINK_STEPS.len() - 1;
+        let (q, s) = flow.tuned((65, 0.75));
+        assert!((20..35).contains(&q) && (0.2..0.35).contains(&s), "{q} {s}");
+        // Never above what the viewer asked for
+        assert_eq!(flow.tuned((10, 0.1)), (10, 0.1));
+    }
 
     /// Captures the real screen (needs a desktop session): run by hand with `--ignored`.
     #[test]

@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
 import type { SavedCredential } from '../secure/channel';
-import { loadDevices, storeDevices } from '../devices';
+import { lanReachable, loadDevices, storeDevices } from '../devices';
 import { Header } from './Header';
 import { Settings } from './Settings';
 import { ActiveSessions } from './ActiveSessions';
@@ -293,14 +293,17 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   };
 
   /** Uses the typed password, or the fixed one remembered for this device. */
-  const connectTo = (host: string, port: number, filesOnly = false) => {
+  const connectTo = async (host: string, port: number, filesOnly = false) => {
     const lan = lanDevices.find(d => d.host === host && d.port === port);
     const saved = recentDevices.find(d => d.id === `${host}:${port}`);
     const credential = saved?.credential;
     // Without a password the viewer asks whoever sits at that PC to accept
     saveDevice(host, port, lan?.name);
-    // Not on this network: reach it through the Internet ID it announced over the LAN
-    if (saved?.internetId && port !== INTERNET_PORT && !lan) {
+    // Its Internet ID (announced over the LAN) is only for when the address does not
+    // answer: discovery alone missed PCs that were there, and they went the slow way.
+    // Desktop only: the phone app has no Internet access.
+    if (DESKTOP_APP && saved?.internetId && port !== INTERNET_PORT && !lan && !(await lanReachable(host, port))) {
+      onToast('Non risponde nella rete locale: collegamento via Internet', 'info');
       onConnect(saved.internetId, INTERNET_PORT, targetPassword, credential, { host, port }, filesOnly);
       return;
     }

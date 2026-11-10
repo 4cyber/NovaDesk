@@ -10,6 +10,18 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.0.10',
+    date: '2026-11-10',
+    items: [
+      'Tasti che restavano premuti sul PC remoto (numeri che non scrivevano, lettere che aprivano scorciatoie di Windows): ora vengono rilasciati quando la finestra perde il fuoco o la sessione si chiude.',
+      'Via Internet su collegamenti lenti: il PC remoto manda meno fotogrammi alla volta e alleggerisce da solo l\'immagine, invece di accumulare ritardo fino a far cadere la connessione. Serve aggiornare anche il PC remoto.',
+      'Un PC salvato si collega dalla rete locale ogni volta che risponde, e passa da Internet solo se non risponde (prima bastava che non venisse rilevato).',
+      'Android: i PC salvati che hanno anche un ID Internet si collegano di nuovo.',
+      'Relay personale: spiegato com\'è fatto un indirizzo valido, rifiutati quelli con sottocartella, avviso se il relay non risponde.',
+      'Un avviso dice quando l\'ID Internet di un PC viene salvato.',
+    ],
+  },
+  {
     version: '1.0.9',
     date: '2026-10-29',
     items: [
