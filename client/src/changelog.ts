@@ -10,6 +10,13 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.0.11',
+    date: '2026-11-10',
+    items: [
+      'Viene inviato solo ciò che cambia sullo schermo: scrivendo o muovendo il mouse passa una piccola parte dell\'immagine invece di tutta. Molta meno banda e più fluidità, soprattutto via Internet. Servono entrambi i PC aggiornati; non ancora attivo quando il PC remoto è Linux con GNOME su Wayland.',
+    ],
+  },
+  {
     version: '1.0.10',
     date: '2026-11-10',
     items: [

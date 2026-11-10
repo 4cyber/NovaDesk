@@ -406,14 +406,17 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     // else arrives meanwhile: a short silence there is not a dead host
     const silenceMs = port === INTERNET_PORT ? INTERNET_SILENCE_MS : HOST_SILENCE_MS;
 
-    // Up to two frames decode at once (the host keeps at most two in flight);
-    // a frame arriving while all decoders are busy waits, replacing any older
-    // waiting one, and frames that finish after a newer one are discarded.
+    // Up to two pictures decode at once (the host keeps at most three in flight) and
+    // are drawn in the order they came: a patch only makes sense over the picture
+    // before it. A whole frame replaces whatever is still waiting to be decoded.
     const decoders = createDecoders(2);
     const idle = [...decoders];
-    let pendingFrame: ArrayBuffer | null = null;
+    type Job = { whole: ArrayBuffer } | { patches: { x: number; y: number; data: ArrayBuffer }[] };
+    type Drawn = { whole: ImageBitmap | null } | { patches: { x: number; y: number; bitmap: ImageBitmap | null }[] };
+    const waiting: Job[] = [];
+    const decoded = new Map<number, Drawn>();
     let nextSeq = 0;
-    let drawnSeq = -1;
+    let nextDraw = 0;
 
     // Shared clipboard: text copied here goes to the host and vice versa.
     // The local clipboard is polled; `clipLast` keeps received text from echoing back.
@@ -491,8 +494,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           // Hosts before 28/10 do not send it: nothing to change then
           if ('internet_id' in msg) onInternetIdRef.current?.(typeof msg.internet_id === 'string' ? msg.internet_id : null);
           if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
-          // Older hosts ignore it and keep drawing their pointer
-          if (!remoteCursorRef.current) channel.sendJson({ type: 'set_quality', cursor: false });
+          // Only what changes on the screen, drawn over the picture already here.
+          // Older hosts ignore both and keep sending whole frames with their pointer.
+          channel.sendJson({ type: 'set_quality', patches: true, ...(remoteCursorRef.current ? {} : { cursor: false }) });
         }
         if (msg?.type === 'privacy') {
           setPrivacyOn(!!msg.enabled);
@@ -521,6 +525,18 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       },
       onCredential: c => onCredentialRef.current?.(c),
       onFrame: jpeg => onFrame(jpeg.slice().buffer),
+      onPatch: payload => {
+        // See `pack_patches` in server.rs: count, then x, y, length and JPEG of each
+        const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const patches: { x: number; y: number; data: ArrayBuffer }[] = [];
+        let at = 1;
+        for (let i = 0; i < payload[0] && at + 8 <= payload.length; i++) {
+          const len = view.getUint32(at + 4, true);
+          patches.push({ x: view.getUint16(at, true), y: view.getUint16(at + 2, true), data: payload.slice(at + 8, at + 8 + len).buffer });
+          at += 8 + len;
+        }
+        onFrame({ patches });
+      },
       onFile: (id, data) => transfers?.handleFile(id, data),
       onWaitingApproval: (_timeout, code) => {
         setApprovalCode(code);
@@ -555,29 +571,42 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         setPhase('live');
       }
     };
-    const decodeFrame = (data: ArrayBuffer) => {
-      const decoder = idle.pop()!;
-      const seq = nextSeq++;
-      decoder.decode(data).then(bitmap => {
-        if (closedByUs) {
-          bitmap?.close();
-          return;
-        }
-        if (bitmap) {
-          if (seq > drawnSeq) {
-            drawnSeq = seq;
-            draw(bitmap);
+    /** A changed area, drawn over the picture already there. */
+    const drawPatch = (bitmap: ImageBitmap, x: number, y: number) => {
+      canvasRef.current?.getContext('2d', { alpha: false })?.drawImage(bitmap, x, y);
+    };
+    const show = (result: Drawn) => {
+      if ('whole' in result) {
+        if (result.whole && !closedByUs) draw(result.whole);
+        result.whole?.close();
+        return;
+      }
+      for (const p of result.patches) {
+        if (p.bitmap && !closedByUs) drawPatch(p.bitmap, p.x, p.y);
+        p.bitmap?.close();
+      }
+    };
+    const decodeNext = () => {
+      while (idle.length > 0 && waiting.length > 0) {
+        const job = waiting.shift()!;
+        const decoder = idle.pop()!;
+        const seq = nextSeq++;
+        const work: Promise<Drawn> = 'whole' in job
+          ? decoder.decode(job.whole).then(whole => ({ whole }))
+          : Promise.all(job.patches.map(p => decoder.decode(p.data).then(bitmap => ({ x: p.x, y: p.y, bitmap }))))
+            .then(patches => ({ patches }));
+        work.then(result => {
+          decoded.set(seq, result);
+          idle.push(decoder);
+          // In order, each one acknowledged once it is on screen
+          for (let next = decoded.get(nextDraw); next; next = decoded.get(nextDraw)) {
+            decoded.delete(nextDraw++);
+            show(next);
+            if (!closedByUs) ack();
           }
-          bitmap.close();
-        }
-        ack();
-        idle.push(decoder);
-        if (pendingFrame) {
-          const next = pendingFrame;
-          pendingFrame = null;
-          decodeFrame(next);
-        }
-      });
+          decodeNext();
+        });
+      }
     };
 
     // The host starts the key exchange (hello) as soon as the socket opens
@@ -611,7 +640,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       }
     }, WATCH_INTERVAL_MS);
 
-    function onFrame(data: ArrayBuffer) {
+    function onFrame(data: ArrayBuffer | Extract<Job, { patches: unknown }>) {
       {
         frameCountRef.current++;
         const now = performance.now();
@@ -621,13 +650,15 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           lastFpsUpdateRef.current = now;
         }
 
-        if (idle.length > 0) {
-          decodeFrame(data);
+        if (typeof data === 'object' && 'patches' in data) {
+          waiting.push(data);
         } else {
-          // Superseded frame: acknowledge it so the host keeps streaming
-          if (pendingFrame) ack();
-          pendingFrame = data;
+          // Superseded pictures: acknowledged so the host keeps streaming
+          waiting.forEach(ack);
+          waiting.length = 0;
+          waiting.push({ whole: data });
         }
+        decodeNext();
       }
     }
 

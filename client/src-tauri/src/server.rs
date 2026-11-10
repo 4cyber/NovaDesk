@@ -83,6 +83,8 @@ pub enum Outgoing {
     Json(String),
     /// JPEG frame (dropped if the channel is not encrypted yet).
     Frame(Vec<u8>),
+    /// Changed areas of the screen (see `pack_patches`; dropped like a frame).
+    Patch(Vec<u8>),
     /// File content: transfer id + bytes (see transfer.rs).
     File(Vec<u8>),
 }
@@ -629,6 +631,9 @@ struct StreamSettings {
     /// pointer turn it off: a drawn one trails behind it by a frame or more.
     /// It still appears while someone at the host moves it.
     cursor: AtomicBool,
+    /// The viewer can draw changed areas over the picture it has (`KIND_PATCH`):
+    /// then only what changed on the screen is sent. Older viewers get whole frames.
+    patches: AtomicBool,
     version: AtomicU32,
 }
 
@@ -638,6 +643,7 @@ impl StreamSettings {
             quality: AtomicU8::new(quality),
             scale_permille: AtomicU32::new((scale * 1000.0) as u32),
             cursor: AtomicBool::new(true),
+            patches: AtomicBool::new(false),
             version: AtomicU32::new(0),
         }
     }
@@ -653,7 +659,14 @@ impl StreamSettings {
         self.cursor.load(Ordering::Relaxed)
     }
 
-    fn update(&self, quality: Option<u8>, scale: Option<f32>, cursor: Option<bool>) {
+    fn patches(&self) -> bool {
+        self.patches.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, quality: Option<u8>, scale: Option<f32>, cursor: Option<bool>, patches: Option<bool>) {
+        if let Some(p) = patches {
+            self.patches.store(p, Ordering::Relaxed);
+        }
         if let Some(q) = quality {
             self.quality.store(q.clamp(10, 100), Ordering::Relaxed);
         }
@@ -846,6 +859,10 @@ pub async fn handle_session(
                 },
                 Outgoing::Frame(frame) => match cipher.as_mut() {
                     Some(c) => Message::Binary(c.seal(secure::KIND_FRAME, &frame).into()),
+                    None => continue,
+                },
+                Outgoing::Patch(patches) => match cipher.as_mut() {
+                    Some(c) => Message::Binary(c.seal(secure::KIND_PATCH, &patches).into()),
                     None => continue,
                 },
                 Outgoing::File(payload) => match cipher.as_mut() {
@@ -1310,7 +1327,8 @@ fn handle_viewer_command(
             let quality = val.get("quality").and_then(|v| v.as_u64()).map(|q| q.min(100) as u8);
             let scale = val.get("scale").and_then(|v| v.as_f64()).map(|s| s as f32);
             let cursor = val.get("cursor").and_then(|v| v.as_bool());
-            settings.update(quality, scale, cursor);
+            let patches = val.get("patches").and_then(|v| v.as_bool());
+            settings.update(quality, scale, cursor, patches);
         }
         _ => {
             if !state.config.read().unwrap().allow_mouse_keyboard {
@@ -1500,6 +1518,8 @@ async fn run_streamer(
 
     let mut source = Some(FrameSource::default());
     let mut seen_version = settings.version();
+    let mut seen_params = flow.tuned(settings.get());
+    let mut lost_frame = false;
     let mut last_capture = Instant::now() - MIN_CAPTURE_INTERVAL;
     let mut last_sent = Instant::now();
     // Frames being encoded, in capture order. JPEG encoding is the slowest step
@@ -1513,15 +1533,26 @@ async fn run_streamer(
             biased;
             _ = stopped(&mut stop_rx) => break,
             Some(encoded) = encoding.next() => match encoded {
-                Ok(Ok(bytes)) => {
+                // Nothing visible changed (the capture reported a change that is not in the pixels)
+                Ok(Ok(Encoded::Unchanged)) => {}
+                Ok(Ok(encoded)) => {
+                    let out = match encoded {
+                        Encoded::Patches(bytes) => Outgoing::Patch(bytes),
+                        Encoded::Full(bytes) => Outgoing::Frame(bytes),
+                        Encoded::Unchanged => unreachable!(),
+                    };
                     // Counted before sending: the ack may come back before send() returns
                     flow.sent();
-                    if out_tx.send(Outgoing::Frame(bytes)).await.is_err() {
+                    if out_tx.send(out).await.is_err() {
                         break;
                     }
                     last_sent = Instant::now();
                 }
-                Ok(Err(e)) => eprintln!("⚠️ [NovaDesk Stream] Errore codifica frame: {}", e),
+                Ok(Err(e)) => {
+                    eprintln!("⚠️ [NovaDesk Stream] Errore codifica frame: {}", e);
+                    // The viewer misses this frame: the next one cannot be a difference from it
+                    lost_frame = true;
+                }
                 Err(e) => {
                     eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
                     break;
@@ -1537,17 +1568,19 @@ async fn run_streamer(
 
                 let mut src = source.take().unwrap_or_default();
                 let version = settings.version();
-                if version != seen_version {
-                    // New quality: force a frame even if the screen did not change
+                let (q, s) = flow.tuned(settings.get());
+                if version != seen_version || (q, s) != seen_params || std::mem::take(&mut lost_frame) {
+                    // New quality or size: a whole frame, even if the screen did not change
                     seen_version = version;
-                    src.last_hash = 0;
+                    seen_params = (q, s);
+                    src.whole_frame();
                 }
                 if last_sent.elapsed() >= IDLE_REFRESH {
                     src.refresh();
                     // Once per period, also while capture keeps failing
                     last_sent = Instant::now();
                 }
-                let (q, s) = flow.tuned(settings.get());
+                src.patches = settings.patches();
                 let show_cursor = settings.cursor();
                 let input_state = state.clone();
 
@@ -1750,16 +1783,20 @@ fn cursor_in_frame(cursor: Option<(i32, i32)>, geometry: ScreenGeometry, width: 
     Some((px, py, sx.max(1.0)))
 }
 
-/// Downscales a captured frame, draws the cursor and encodes a JPEG.
-fn compose_and_encode(
+/// Pixels, width and height of the picture, and the scale actually used.
+type Composed = (Vec<u8>, u32, u32, f32);
+/// Pointer position in captured pixels and the sprite magnification.
+type Pointer = (i32, i32, f32);
+
+/// Downscales a captured frame and draws the cursor: the picture the viewer shows,
+/// with its size and the scale actually used.
+fn compose(
     data: &[u8],
     width: u32,
     height: u32,
-    order: PixelOrder,
     cursor: Option<(i32, i32, f32)>,
-    quality: u8,
     scale: f32,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Composed, Box<dyn std::error::Error + Send + Sync>> {
     use fast_image_resize::{images::{Image, ImageRef}, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
     let scale = if scale > 0.05 && scale < 0.98 { scale } else { 1.0 };
@@ -1785,7 +1822,129 @@ fn compose_and_encode(
         draw_cursor(&mut out, out_w, out_h, x, y, (dpi.round() as u32).max(1));
     }
 
-    encode_jpeg(&out, out_w, out_h, quality, order)
+    Ok((out, out_w, out_h, scale))
+}
+
+/// A rectangle of pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// Side of the squares two frames are compared by.
+const DIFF_TILE: u32 = 64;
+/// More separate areas than this are sent as the rectangle that holds them all.
+const MAX_PATCHES: usize = 12;
+/// Changed areas covering more than this share of the picture go as a whole frame.
+const MAX_PATCH_SHARE: f32 = 0.6;
+/// Patches start and end on multiples of this (the JPEG block of 4:2:0 images), so
+/// their blocks fall where those of a whole frame would.
+const PATCH_ALIGN: u32 = 16;
+
+/// Areas where two frames of the same size differ (4 bytes per pixel), as rectangles
+/// of whole `DIFF_TILE` squares. Empty: the frames are identical.
+fn changed_areas(old: &[u8], new: &[u8], width: u32, height: u32) -> Vec<Rect> {
+    let stride = width as usize * 4;
+    if stride == 0 || old.len() != new.len() || new.len() < stride * height as usize {
+        return vec![Rect { x: 0, y: 0, w: width, h: height }];
+    }
+    let cols = width.div_ceil(DIFF_TILE) as usize;
+    let tile_bytes = DIFF_TILE as usize * 4;
+    let mut rects: Vec<Rect> = Vec::new();
+    let mut dirty = vec![false; cols];
+    for band_y in (0..height).step_by(DIFF_TILE as usize) {
+        let band_h = DIFF_TILE.min(height - band_y);
+        dirty.fill(false);
+        for y in band_y..band_y + band_h {
+            let at = y as usize * stride;
+            let (a, b) = (&old[at..at + stride], &new[at..at + stride]);
+            // Most rows are equal: one comparison settles them
+            if a == b {
+                continue;
+            }
+            for (col, flag) in dirty.iter_mut().enumerate() {
+                let from = col * tile_bytes;
+                let to = (from + tile_bytes).min(stride);
+                if !*flag && a[from..to] != b[from..to] {
+                    *flag = true;
+                }
+            }
+        }
+        // Runs of changed squares in this band, joined to the same run of the band above
+        let mut col = 0;
+        while col < cols {
+            if !dirty[col] {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < cols && dirty[col] {
+                col += 1;
+            }
+            let x = start as u32 * DIFF_TILE;
+            let w = (col as u32 * DIFF_TILE).min(width) - x;
+            match rects.iter_mut().find(|r| r.x == x && r.w == w && r.y + r.h == band_y) {
+                Some(above) => above.h += band_h,
+                None => rects.push(Rect { x, y: band_y, w, h: band_h }),
+            }
+        }
+    }
+    if rects.len() > MAX_PATCHES {
+        let x0 = rects.iter().map(|r| r.x).min().unwrap_or(0);
+        let y0 = rects.iter().map(|r| r.y).min().unwrap_or(0);
+        let x1 = rects.iter().map(|r| r.x + r.w).max().unwrap_or(width);
+        let y1 = rects.iter().map(|r| r.y + r.h).max().unwrap_or(height);
+        return vec![Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }];
+    }
+    rects
+}
+
+/// The area of the scaled picture that the pixels `r` of the captured one reach:
+/// a little more than their share (the resize blends neighbours), on `PATCH_ALIGN`.
+fn scaled_area(r: Rect, sx: f32, sy: f32, out_w: u32, out_h: u32) -> Option<Rect> {
+    let floor = |v: f32| ((v.floor() as i64 - 2).max(0) as u32) / PATCH_ALIGN * PATCH_ALIGN;
+    let ceil = |v: f32, max: u32| ((v.ceil() as i64 + 2).max(0) as u32).div_ceil(PATCH_ALIGN).saturating_mul(PATCH_ALIGN).min(max);
+    let (x0, y0) = (floor(r.x as f32 * sx), floor(r.y as f32 * sy));
+    let (x1, y1) = (ceil((r.x + r.w) as f32 * sx, out_w), ceil((r.y + r.h) as f32 * sy, out_h));
+    (x1 > x0 && y1 > y0).then(|| Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// Where `draw_cursor` paints the pointer at (`x`, `y`) of the scaled picture.
+fn cursor_area(x: i32, y: i32, factor: u32, out_w: u32, out_h: u32) -> Option<Rect> {
+    let f = factor.max(1) as i32;
+    let (w, h) = (CURSOR_SPRITE[0].len() as i32 * f, CURSOR_SPRITE.len() as i32 * f);
+    let (x0, y0) = (x.clamp(0, out_w as i32), y.clamp(0, out_h as i32));
+    let (x1, y1) = ((x + w).clamp(0, out_w as i32), (y + h).clamp(0, out_h as i32));
+    let r = Rect { x: x0 as u32, y: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 };
+    // Already in scaled pixels: only the alignment is added
+    scaled_area(r, 1.0, 1.0, out_w, out_h)
+}
+
+/// `KIND_PATCH` payload: number of patches (u8), then for each one x and y in the
+/// viewer's picture (u16 LE), the length of its JPEG (u32 LE) and the JPEG.
+fn pack_patches(patches: &[(Rect, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + patches.iter().map(|(_, jpeg)| 8 + jpeg.len()).sum::<usize>());
+    out.push(patches.len() as u8);
+    for (r, jpeg) in patches {
+        out.extend_from_slice(&(r.x as u16).to_le_bytes());
+        out.extend_from_slice(&(r.y as u16).to_le_bytes());
+        out.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        out.extend_from_slice(jpeg);
+    }
+    out
+}
+
+/// What goes to the viewer for one captured frame.
+enum Encoded {
+    /// JPEG of the whole picture.
+    Full(Vec<u8>),
+    /// `pack_patches` of the areas that changed since the previous frame.
+    Patches(Vec<u8>),
+    /// Nothing the viewer would see changed.
+    Unchanged,
 }
 
 /// A captured screen image waiting to be encoded.
@@ -1795,11 +1954,44 @@ struct RawFrame {
     height: u32,
     order: PixelOrder,
     cursor: Option<(i32, i32, f32)>,
+    /// Areas that differ from the frame captured before, which the viewer has
+    /// (`None`: it gets the whole picture), and where the pointer was drawn on that one.
+    changed: Option<(Vec<Rect>, Option<Pointer>)>,
 }
 
 impl RawFrame {
-    fn encode(&self, quality: u8, scale: f32) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        compose_and_encode(&self.data, self.width, self.height, self.order, self.cursor, quality, scale)
+    fn encode(&self, quality: u8, scale: f32) -> Result<Encoded, Box<dyn std::error::Error + Send + Sync>> {
+        let (out, out_w, out_h, scale) = compose(&self.data, self.width, self.height, self.cursor, scale)?;
+        let Some((changed, old_cursor)) = &self.changed else {
+            return Ok(Encoded::Full(encode_jpeg(&out, out_w, out_h, quality, self.order)?));
+        };
+        let (sx, sy) = (out_w as f32 / self.width.max(1) as f32, out_h as f32 / self.height.max(1) as f32);
+        let mut areas: Vec<Rect> = changed.iter().filter_map(|&r| scaled_area(r, sx, sy, out_w, out_h)).collect();
+        if self.cursor != *old_cursor {
+            // The pointer is painted on the scaled picture: where it was and where it is now
+            for (px, py, dpi) in [*old_cursor, self.cursor].into_iter().flatten() {
+                let (x, y) = ((px as f32 * scale) as i32, (py as f32 * scale) as i32);
+                areas.extend(cursor_area(x, y, (dpi.round() as u32).max(1), out_w, out_h));
+            }
+        }
+        if areas.is_empty() {
+            return Ok(Encoded::Unchanged);
+        }
+        let covered: u64 = areas.iter().map(|r| r.w as u64 * r.h as u64).sum();
+        if areas.len() > u8::MAX as usize || covered as f32 > MAX_PATCH_SHARE * (out_w as f32 * out_h as f32) {
+            return Ok(Encoded::Full(encode_jpeg(&out, out_w, out_h, quality, self.order)?));
+        }
+        let stride = out_w as usize * 4;
+        let mut patches = Vec::with_capacity(areas.len());
+        for r in areas {
+            let mut crop = Vec::with_capacity(r.w as usize * r.h as usize * 4);
+            for y in r.y..r.y + r.h {
+                let at = y as usize * stride + r.x as usize * 4;
+                crop.extend_from_slice(&out[at..at + r.w as usize * 4]);
+            }
+            patches.push((r, encode_jpeg(&crop, r.w, r.h, quality, self.order)?));
+        }
+        Ok(Encoded::Patches(pack_patches(&patches)))
     }
 }
 
@@ -1821,7 +2013,7 @@ fn capture_xcap(
     }
 
     let (width, height) = img.dimensions();
-    let frame = RawFrame { data: Arc::new(img.into_raw()), width, height, order: PixelOrder::Rgba, cursor };
+    let frame = RawFrame { data: Arc::new(img.into_raw()), width, height, order: PixelOrder::Rgba, cursor, changed: None };
     Ok(Some((frame, hash)))
 }
 
@@ -1830,6 +2022,10 @@ fn capture_xcap(
 struct FrameSource {
     /// Identifies the last frame captured; 0 forces the next one out.
     last_hash: u64,
+    /// The viewer draws changed areas: frames carry their difference from `previous`.
+    patches: bool,
+    /// The frame captured before this one, which the viewer has (or is about to get).
+    previous: Option<RawFrame>,
     #[cfg(windows)]
     dxgi: Option<crate::dxgi::DxgiCapture>,
     #[cfg(windows)]
@@ -1848,7 +2044,7 @@ struct FrameSource {
 impl FrameSource {
     /// Makes the next capture send the screen even if it did not change.
     fn refresh(&mut self) {
-        self.last_hash = 0;
+        self.whole_frame();
         // A new duplication starts with a full image: also recovers one that stopped delivering
         #[cfg(windows)]
         {
@@ -1856,8 +2052,40 @@ impl FrameSource {
         }
     }
 
-    /// Next frame to encode, or `None` if the screen did not change.
+    /// Makes the next capture send the whole picture, even if the screen did not change.
+    fn whole_frame(&mut self) {
+        self.last_hash = 0;
+        self.previous = None;
+    }
+
+    /// Next frame to encode, or `None` if the screen did not change. For viewers
+    /// that draw changed areas, the frame says where it differs from the one before.
     fn capture(
+        &mut self,
+        geometry: ScreenGeometry,
+        cursor: Option<(i32, i32)>,
+        show_cursor: &dyn Fn((i32, i32)) -> bool,
+    ) -> Result<Option<RawFrame>, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(mut frame) = self.capture_whole(geometry, cursor, show_cursor)? else {
+            return Ok(None);
+        };
+        if !self.patches {
+            self.previous = None;
+            return Ok(Some(frame));
+        }
+        let same_shape = |p: &RawFrame| p.width == frame.width && p.height == frame.height && p.data.len() == frame.data.len();
+        if let Some(previous) = self.previous.as_ref().filter(|p| same_shape(p)) {
+            let areas = changed_areas(&previous.data, &frame.data, frame.width, frame.height);
+            if areas.is_empty() && previous.cursor == frame.cursor {
+                return Ok(None);
+            }
+            frame.changed = Some((areas, previous.cursor));
+        }
+        self.previous = Some(RawFrame { data: frame.data.clone(), changed: None, ..frame });
+        Ok(Some(frame))
+    }
+
+    fn capture_whole(
         &mut self,
         geometry: ScreenGeometry,
         cursor: Option<(i32, i32)>,
@@ -1934,7 +2162,7 @@ impl FrameSource {
         // Any non-zero value: the GDI path never matches it, so switching back sends a frame
         self.last_hash = 1;
         self.last_pointer = pointer;
-        Some(Some(RawFrame { data, width, height, order: PixelOrder::Bgra, cursor }))
+        Some(Some(RawFrame { data, width, height, order: PixelOrder::Bgra, cursor, changed: None }))
     }
 
     /// Frame of the protected desktop from the system service's agent; `None`
@@ -1953,6 +2181,7 @@ impl FrameSource {
                     height: px.height,
                     order: PixelOrder::Bgra,
                     cursor,
+                    changed: None,
                 }))
             }
             Ok(None) => Some(None),
@@ -2049,6 +2278,98 @@ pub async fn start_server(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame of `w`x`h` with a soft gradient and a few "windows" drawn on it.
+    fn test_picture(w: u32, h: u32, boxes: &[(u32, u32, u32, u32, u8)]) -> Vec<u8> {
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                data[i..i + 4].copy_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 90, 255]);
+            }
+        }
+        for &(bx, by, bw, bh, shade) in boxes {
+            for y in by..(by + bh).min(h) {
+                for x in bx..(bx + bw).min(w) {
+                    let i = ((y * w + x) * 4) as usize;
+                    data[i..i + 4].copy_from_slice(&[shade, 255 - shade, shade / 2, 255]);
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn changed_areas_follow_what_changed() {
+        let (w, h) = (500, 300);
+        let a = test_picture(w, h, &[]);
+        assert!(changed_areas(&a, &a, w, h).is_empty());
+
+        // One pixel: its square only
+        let mut b = a.clone();
+        b[((130 * w + 70) * 4) as usize] ^= 0xff;
+        assert_eq!(changed_areas(&a, &b, w, h), vec![Rect { x: 64, y: 128, w: 64, h: 64 }]);
+
+        // A window over several squares is one rectangle, clipped to the picture
+        let c = test_picture(w, h, &[(300, 100, 200, 200, 10)]);
+        assert_eq!(changed_areas(&a, &c, w, h), vec![Rect { x: 256, y: 64, w: 244, h: 236 }]);
+
+        // Two far apart: two rectangles
+        let d = test_picture(w, h, &[(0, 0, 10, 10, 10), (450, 280, 10, 10, 200)]);
+        assert_eq!(changed_areas(&a, &d, w, h).len(), 2);
+
+        // Another size cannot be compared: everything
+        assert_eq!(changed_areas(&a[..4], &a, w, h), vec![Rect { x: 0, y: 0, w, h }]);
+    }
+
+    /// A viewer that draws the patches over the previous frame ends up with the same
+    /// picture as one that got the whole frame.
+    #[test]
+    fn patches_rebuild_the_whole_frame() {
+        fn decode(jpeg: &[u8]) -> image::RgbImage {
+            image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).unwrap().to_rgb8()
+        }
+        let (w, h) = (1280, 720);
+        for scale in [1.0, 0.75, 0.42] {
+            let raw = |boxes: &[(u32, u32, u32, u32, u8)], cursor| RawFrame {
+                data: Arc::new(test_picture(w, h, boxes)),
+                width: w,
+                height: h,
+                order: PixelOrder::Rgba,
+                cursor,
+                changed: None,
+            };
+            let first = raw(&[(100, 100, 300, 200, 40)], Some((50, 60, 1.0)));
+            let mut second = raw(&[(100, 100, 300, 200, 40), (700, 333, 211, 97, 220)], Some((900, 500, 1.0)));
+            second.changed = Some((changed_areas(&first.data, &second.data, w, h), first.cursor));
+
+            let Encoded::Full(base) = first.encode(80, scale).unwrap() else { panic!("first frame must be whole") };
+            let Encoded::Patches(packed) = second.encode(80, scale).unwrap() else { panic!("expected patches") };
+            let whole = RawFrame { changed: None, data: second.data.clone(), ..second };
+            let Encoded::Full(expected) = whole.encode(80, scale).unwrap() else { unreachable!() };
+            assert!(packed.len() < expected.len() / 3, "patches {} vs whole {}", packed.len(), expected.len());
+
+            // What the viewer does
+            let mut canvas = decode(&base);
+            let mut at = 1;
+            for _ in 0..packed[0] {
+                let x = u16::from_le_bytes([packed[at], packed[at + 1]]) as u32;
+                let y = u16::from_le_bytes([packed[at + 2], packed[at + 3]]) as u32;
+                let len = u32::from_le_bytes(packed[at + 4..at + 8].try_into().unwrap()) as usize;
+                let patch = decode(&packed[at + 8..at + 8 + len]);
+                assert!(x.is_multiple_of(PATCH_ALIGN) && y.is_multiple_of(PATCH_ALIGN));
+                image::imageops::replace(&mut canvas, &patch, x as i64, y as i64);
+                at += 8 + len;
+            }
+            assert_eq!(at, packed.len());
+
+            let expected = decode(&expected);
+            assert_eq!(canvas.dimensions(), expected.dimensions());
+            let worst = canvas.as_raw().iter().zip(expected.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            // Only what JPEG does differently at the edge of a patch
+            assert!(worst <= 24, "scale {scale}: pixel off by {worst}");
+        }
+    }
 
     #[test]
     fn slow_link_gets_lighter_and_recovers_slowly() {

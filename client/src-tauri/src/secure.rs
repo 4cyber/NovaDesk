@@ -43,6 +43,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const KIND_JSON: u8 = 0;
 pub const KIND_FRAME: u8 = 1;
 pub const KIND_FILE: u8 = 2;
+/// Changed areas of the screen, for viewers that asked for them (server.rs, `pack_patches`).
+pub const KIND_PATCH: u8 = 3;
 
 /// Which password a credential is: they derive different generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
