@@ -85,6 +85,8 @@ pub enum Outgoing {
     Frame(Vec<u8>),
     /// Changed areas of the screen (see `pack_patches`; dropped like a frame).
     Patch(Vec<u8>),
+    /// Changed areas to stretch over the picture (see `pack_stretched`; dropped like a frame).
+    Stretched(Vec<u8>),
     /// File content: transfer id + bytes (see transfer.rs).
     File(Vec<u8>),
 }
@@ -181,6 +183,8 @@ const HOST_FEATURES: &[&str] = &[
     "files_sha256",
     "access_request",
     "files_only",
+    // Lighter picture while a lot moves on a slow link, sharp again as soon as it stops
+    "adaptive",
     #[cfg(windows)]
     "block_input",
     #[cfg(windows)]
@@ -475,11 +479,32 @@ const HEAVIER_AFTER: Duration = Duration::from_secs(8);
 const MAX_HEAVIER_AFTER: Duration = Duration::from_secs(120);
 /// Quality and scale factors of each step, from the viewer's profile down.
 const LINK_STEPS: [(f32, f32); 5] = [(1.0, 1.0), (0.85, 0.85), (0.7, 0.7), (0.55, 0.55), (0.45, 0.42)];
+/// Deepest step for a profile the viewer picked by hand: it stays close to what was
+/// asked for. Only "Auto" (`adaptive`) goes all the way down.
+const MANUAL_STEPS: usize = 2;
+/// The picture gets sharp again once nothing large has moved on the screen for this long.
+const REFINE_AFTER: Duration = Duration::from_millis(400);
+/// Changes over more than this share of the screen are what a slow link cannot carry:
+/// they go lighter. Smaller ones (typing, a menu) cost little and stay sharp.
+const LIGHT_SHARE: f32 = 0.1;
+
+/// Quality (JPEG, 1-100) and scale of a picture.
+type Picture = (u8, f32);
+
+/// `picture` lowered by a step of `LINK_STEPS`, never above what was asked for.
+fn lowered(step: usize, (quality, scale): Picture) -> Picture {
+    let (q, s) = LINK_STEPS[step.min(LINK_STEPS.len() - 1)];
+    if q == 1.0 {
+        return (quality, scale);
+    }
+    (((quality as f32 * q) as u8).max(20).min(quality), (scale * s).max(0.2).min(scale))
+}
 
 /// What the acknowledge times say about the link to the viewer.
 struct LinkState {
-    /// When each unacknowledged frame was handed to the connection.
-    sent: std::collections::VecDeque<Instant>,
+    /// When each unacknowledged frame was handed to the connection (`None`: a frame
+    /// that says nothing about the link, see `FlowControl::sent`).
+    sent: std::collections::VecDeque<Option<Instant>>,
     /// Smoothed time from handing a frame over to its acknowledge.
     delay_ms: f32,
     /// Index in `LINK_STEPS`.
@@ -563,11 +588,14 @@ impl FlowControl {
         Self { in_flight: AtomicUsize::new(0), notify: Notify::new(), link: Mutex::new(LinkState::new(Instant::now())) }
     }
 
-    fn sent(&self) {
+    /// A frame was handed to the connection. `measured`: its acknowledge time tells
+    /// how the link is doing (not for the whole sharp pictures sent on purpose, which
+    /// are heavy by design and would make a slow link look worse than it is).
+    fn sent(&self, measured: bool) {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let mut link = self.link.lock().unwrap();
         if link.sent.len() < 16 {
-            link.sent.push_back(Instant::now());
+            link.sent.push_back(measured.then(Instant::now));
         }
     }
 
@@ -581,7 +609,7 @@ impl FlowControl {
         }
         {
             let mut link = self.link.lock().unwrap();
-            if let Some(at) = link.sent.pop_front() {
+            if let Some(Some(at)) = link.sent.pop_front() {
                 let now = Instant::now();
                 link.record(now.duration_since(at), now);
             }
@@ -594,13 +622,17 @@ impl FlowControl {
         self.link.lock().unwrap().step
     }
 
-    /// The viewer's quality and scale, lowered as much as the link needs.
-    fn tuned(&self, (quality, scale): (u8, f32)) -> (u8, f32) {
-        let (q, s) = LINK_STEPS[self.step()];
-        if q == 1.0 {
-            return (quality, scale);
-        }
-        (((quality as f32 * q) as u8).max(20).min(quality), (scale * s).max(0.2).min(scale))
+    /// The viewer's quality and scale, lowered as much as the link needs: for viewers
+    /// that cannot stretch lighter areas over their picture, everything is sent like this.
+    fn tuned(&self, picture: Picture) -> Picture {
+        lowered(self.step(), picture)
+    }
+
+    /// For viewers that stretch (`KIND_STRETCH`): how large changes are sent while the
+    /// link is slow. `None`: the link carries the viewer's profile as it is.
+    fn light(&self, picture: Picture, adaptive: bool) -> Option<Picture> {
+        let step = if adaptive { self.step() } else { self.step().min(MANUAL_STEPS) };
+        (step > 0).then(|| lowered(step, picture)).filter(|&light| light != picture)
     }
 
     /// Waits until a frame can be sent, counting `reserved` frames that are
@@ -634,7 +666,23 @@ struct StreamSettings {
     /// The viewer can draw changed areas over the picture it has (`KIND_PATCH`):
     /// then only what changed on the screen is sent. Older viewers get whole frames.
     patches: AtomicBool,
+    /// The viewer can also stretch areas sent smaller than its picture (`KIND_STRETCH`):
+    /// on a slow link what moves a lot goes lighter and the rest stays sharp.
+    stretch: AtomicBool,
+    /// "Auto" profile: the link may lower the picture as much as it needs.
+    adaptive: AtomicBool,
     version: AtomicU32,
+}
+
+/// Fields of a `set_quality` message (`None`: unchanged).
+#[derive(Default)]
+struct QualityUpdate {
+    quality: Option<u8>,
+    scale: Option<f32>,
+    cursor: Option<bool>,
+    patches: Option<bool>,
+    stretch: Option<bool>,
+    adaptive: Option<bool>,
 }
 
 impl StreamSettings {
@@ -644,6 +692,8 @@ impl StreamSettings {
             scale_permille: AtomicU32::new((scale * 1000.0) as u32),
             cursor: AtomicBool::new(true),
             patches: AtomicBool::new(false),
+            stretch: AtomicBool::new(false),
+            adaptive: AtomicBool::new(false),
             version: AtomicU32::new(0),
         }
     }
@@ -663,9 +713,24 @@ impl StreamSettings {
         self.patches.load(Ordering::Relaxed)
     }
 
-    fn update(&self, quality: Option<u8>, scale: Option<f32>, cursor: Option<bool>, patches: Option<bool>) {
+    /// Stretched areas are differences too: only with `patches`.
+    fn stretch(&self) -> bool {
+        self.patches() && self.stretch.load(Ordering::Relaxed)
+    }
+
+    fn adaptive(&self) -> bool {
+        self.adaptive.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, QualityUpdate { quality, scale, cursor, patches, stretch, adaptive }: QualityUpdate) {
         if let Some(p) = patches {
             self.patches.store(p, Ordering::Relaxed);
+        }
+        if let Some(s) = stretch {
+            self.stretch.store(s, Ordering::Relaxed);
+        }
+        if let Some(a) = adaptive {
+            self.adaptive.store(a, Ordering::Relaxed);
         }
         if let Some(q) = quality {
             self.quality.store(q.clamp(10, 100), Ordering::Relaxed);
@@ -863,6 +928,10 @@ pub async fn handle_session(
                 },
                 Outgoing::Patch(patches) => match cipher.as_mut() {
                     Some(c) => Message::Binary(c.seal(secure::KIND_PATCH, &patches).into()),
+                    None => continue,
+                },
+                Outgoing::Stretched(patches) => match cipher.as_mut() {
+                    Some(c) => Message::Binary(c.seal(secure::KIND_STRETCH, &patches).into()),
                     None => continue,
                 },
                 Outgoing::File(payload) => match cipher.as_mut() {
@@ -1326,9 +1395,15 @@ fn handle_viewer_command(
         "set_quality" => {
             let quality = val.get("quality").and_then(|v| v.as_u64()).map(|q| q.min(100) as u8);
             let scale = val.get("scale").and_then(|v| v.as_f64()).map(|s| s as f32);
-            let cursor = val.get("cursor").and_then(|v| v.as_bool());
-            let patches = val.get("patches").and_then(|v| v.as_bool());
-            settings.update(quality, scale, cursor, patches);
+            let flag = |name: &str| val.get(name).and_then(|v| v.as_bool());
+            settings.update(QualityUpdate {
+                quality,
+                scale,
+                cursor: flag("cursor"),
+                patches: flag("patches"),
+                stretch: flag("stretch"),
+                adaptive: flag("adaptive"),
+            });
         }
         _ => {
             if !state.config.read().unwrap().allow_mouse_keyboard {
@@ -1518,12 +1593,17 @@ async fn run_streamer(
 
     let mut source = Some(FrameSource::default());
     let mut seen_version = settings.version();
-    let mut seen_params = flow.tuned(settings.get());
+    let mut seen_sharp = flow.tuned(settings.get());
     let mut lost_frame = false;
     let mut last_capture = Instant::now() - MIN_CAPTURE_INTERVAL;
     let mut last_sent = Instant::now();
+    // Area of the viewer's picture sent lighter than its profile (slow link), and when
+    // the screen last moved a lot: once it is calm that area is sent again, sharp
+    let mut left_light: Option<Rect> = None;
+    let mut last_busy = Instant::now();
     // Frames being encoded, in capture order. JPEG encoding is the slowest step
     // (20-35 ms per 1080p frame on one core), so several frames encode in parallel.
+    // Each with whether its acknowledge time measures the link.
     let mut encoding = FuturesOrdered::new();
     let max_encoders = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 3));
 
@@ -1534,21 +1614,29 @@ async fn run_streamer(
             _ = stopped(&mut stop_rx) => break,
             Some(encoded) = encoding.next() => match encoded {
                 // Nothing visible changed (the capture reported a change that is not in the pixels)
-                Ok(Ok(Encoded::Unchanged)) => {}
-                Ok(Ok(encoded)) => {
+                Ok((Ok((Encoded::Unchanged, _)), _)) => {}
+                Ok((Ok((encoded, light_area)), measured)) => {
+                    if let Some(area) = light_area {
+                        left_light = Some(left_light.map_or(area, |l: Rect| l.union(area)));
+                    }
                     let out = match encoded {
                         Encoded::Patches(bytes) => Outgoing::Patch(bytes),
-                        Encoded::Full(bytes) => Outgoing::Frame(bytes),
+                        Encoded::Stretched(bytes) => Outgoing::Stretched(bytes),
+                        Encoded::Full(bytes) => {
+                            // The whole picture, sharp
+                            left_light = None;
+                            Outgoing::Frame(bytes)
+                        }
                         Encoded::Unchanged => unreachable!(),
                     };
                     // Counted before sending: the ack may come back before send() returns
-                    flow.sent();
+                    flow.sent(measured);
                     if out_tx.send(out).await.is_err() {
                         break;
                     }
                     last_sent = Instant::now();
                 }
-                Ok(Err(e)) => {
+                Ok((Err(e), _)) => {
                     eprintln!("⚠️ [NovaDesk Stream] Errore codifica frame: {}", e);
                     // The viewer misses this frame: the next one cannot be a difference from it
                     lost_frame = true;
@@ -1568,19 +1656,27 @@ async fn run_streamer(
 
                 let mut src = source.take().unwrap_or_default();
                 let version = settings.version();
-                let (q, s) = flow.tuned(settings.get());
-                if version != seen_version || (q, s) != seen_params || std::mem::take(&mut lost_frame) {
+                // Viewers that stretch keep their profile's picture and get only large
+                // changes lighter; for the others the link lowers the whole picture
+                let stretch = settings.stretch();
+                let (sharp, light) = if stretch {
+                    (settings.get(), flow.light(settings.get(), settings.adaptive()))
+                } else {
+                    (flow.tuned(settings.get()), None)
+                };
+                if version != seen_version || sharp != seen_sharp || std::mem::take(&mut lost_frame) {
                     // New quality or size: a whole frame, even if the screen did not change
                     seen_version = version;
-                    seen_params = (q, s);
+                    seen_sharp = sharp;
                     src.whole_frame();
+                    left_light = None;
                 }
+                src.patches = settings.patches();
                 if last_sent.elapsed() >= IDLE_REFRESH {
                     src.refresh();
                     // Once per period, also while capture keeps failing
                     last_sent = Instant::now();
                 }
-                src.patches = settings.patches();
                 let show_cursor = settings.cursor();
                 let input_state = state.clone();
 
@@ -1597,11 +1693,27 @@ async fn run_streamer(
                 });
 
                 match captured {
-                    Ok(Ok(Some(frame))) => {
-                        encoding.push_back(tokio::task::spawn_blocking(move || frame.encode(q, s)));
+                    Ok(Ok(frame)) => {
+                        // Asked of the screen as it is now: waiting for a slow link to take
+                        // the last frame says nothing about what happened meanwhile
+                        let busy = frame.as_ref().is_some_and(|f| f.moves_a_lot());
+                        if busy {
+                            last_busy = Instant::now();
+                        }
+                        // Screen unchanged since the last frame: nothing to send
+                        if let Some(frame) = frame {
+                            // Whole pictures sent on purpose are heavy by design: they do not measure the link
+                            let measured = !stretch || frame.changed.is_some();
+                            encoding.push_back(tokio::task::spawn_blocking(move || (frame.encode(sharp, light), measured)));
+                        }
+                        if let Some(area) = left_light.filter(|_| !busy && pending == 0 && last_busy.elapsed() >= REFINE_AFTER)
+                            && let Some(frame) = source.as_ref().and_then(|src| src.previous.clone())
+                        {
+                            // Calm again: what went lighter, sharp, from the frame the viewer has
+                            left_light = None;
+                            encoding.push_back(tokio::task::spawn_blocking(move || (frame.encode_area(sharp, area), false)));
+                        }
                     }
-                    // Screen unchanged since the last frame: nothing to send
-                    Ok(Ok(None)) => {}
                     Ok(Err(e)) => {
                         eprintln!("⚠️ [NovaDesk Stream] Errore cattura frame: {}", e);
                         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1672,7 +1784,7 @@ async fn run_wayland_stream(
         match frame {
             Ok(frame) => {
                 // Counted before sending: the ack may come back before send() returns
-                flow.sent();
+                flow.sent(true);
                 if out_tx.send(Outgoing::Frame(frame)).await.is_err() {
                     break;
                 }
@@ -1788,6 +1900,15 @@ type Composed = (Vec<u8>, u32, u32, f32);
 /// Pointer position in captured pixels and the sprite magnification.
 type Pointer = (i32, i32, f32);
 
+/// Size of a `width` x `height` capture sent at `scale`, and the scale actually used.
+fn scaled_size(width: u32, height: u32, scale: f32) -> (u32, u32, f32) {
+    if scale > 0.05 && scale < 0.98 {
+        (((width as f32 * scale).round() as u32).max(1), ((height as f32 * scale).round() as u32).max(1), scale)
+    } else {
+        (width, height, 1.0)
+    }
+}
+
 /// Downscales a captured frame and draws the cursor: the picture the viewer shows,
 /// with its size and the scale actually used.
 fn compose(
@@ -1799,11 +1920,9 @@ fn compose(
 ) -> Result<Composed, Box<dyn std::error::Error + Send + Sync>> {
     use fast_image_resize::{images::{Image, ImageRef}, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
-    let scale = if scale > 0.05 && scale < 0.98 { scale } else { 1.0 };
+    let (target_w, target_h, scale) = scaled_size(width, height, scale);
     let (out_w, out_h, mut out) = if scale < 1.0 {
         // SIMD and multithreaded: image::imageops::resize took tens of ms per frame
-        let target_w = ((width as f32 * scale).round() as u32).max(1);
-        let target_h = ((height as f32 * scale).round() as u32).max(1);
         let src = ImageRef::new(width, height, data, PixelType::U8x4)?;
         let mut dst = Image::new(target_w, target_h, PixelType::U8x4);
         let options = ResizeOptions::new()
@@ -1832,6 +1951,15 @@ struct Rect {
     y: u32,
     w: u32,
     h: u32,
+}
+
+impl Rect {
+    /// Smallest rectangle holding both.
+    fn union(self, other: Rect) -> Rect {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let (x1, y1) = ((self.x + self.w).max(other.x + other.w), (self.y + self.h).max(other.y + other.h));
+        Rect { x, y, w: x1 - x, h: y1 - y }
+    }
 }
 
 /// Side of the squares two frames are compared by.
@@ -1937,17 +2065,49 @@ fn pack_patches(patches: &[(Rect, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/// `KIND_STRETCH` payload: like `pack_patches`, but each JPEG is smaller than the area
+/// it covers. Number of patches (u8), then for each one x, y, width and height of that
+/// area in the viewer's picture (u16 LE), the length of its JPEG (u32 LE) and the JPEG.
+fn pack_stretched(patches: &[(Rect, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + patches.iter().map(|(_, jpeg)| 12 + jpeg.len()).sum::<usize>());
+    out.push(patches.len() as u8);
+    for (r, jpeg) in patches {
+        for v in [r.x, r.y, r.w, r.h] {
+            out.extend_from_slice(&(v as u16).to_le_bytes());
+        }
+        out.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        out.extend_from_slice(jpeg);
+    }
+    out
+}
+
+/// The pixels of `r` cut out of a picture `out_w` wide (4 bytes per pixel).
+fn crop(out: &[u8], out_w: u32, r: Rect) -> Vec<u8> {
+    let stride = out_w as usize * 4;
+    let mut crop = Vec::with_capacity(r.w as usize * r.h as usize * 4);
+    for y in r.y..r.y + r.h {
+        let at = y as usize * stride + r.x as usize * 4;
+        crop.extend_from_slice(&out[at..at + r.w as usize * 4]);
+    }
+    crop
+}
+
 /// What goes to the viewer for one captured frame.
 enum Encoded {
     /// JPEG of the whole picture.
     Full(Vec<u8>),
     /// `pack_patches` of the areas that changed since the previous frame.
     Patches(Vec<u8>),
+    /// `pack_stretched` of the areas that changed, sent lighter than the viewer's picture.
+    Stretched(Vec<u8>),
     /// Nothing the viewer would see changed.
     Unchanged,
 }
 
+type EncodeError = Box<dyn std::error::Error + Send + Sync>;
+
 /// A captured screen image waiting to be encoded.
+#[derive(Clone)]
 struct RawFrame {
     data: Arc<Vec<u8>>,
     width: u32,
@@ -1960,11 +2120,43 @@ struct RawFrame {
 }
 
 impl RawFrame {
-    fn encode(&self, quality: u8, scale: f32) -> Result<Encoded, Box<dyn std::error::Error + Send + Sync>> {
+    /// What the viewer needs to show this frame at `sharp`, its profile. `light`: the
+    /// link is slow and the viewer can stretch, so large changes are sent like that
+    /// instead. Also returns the area of the viewer's picture left lighter than `sharp`.
+    fn encode(&self, sharp: Picture, light: Option<Picture>) -> Result<(Encoded, Option<Rect>), EncodeError> {
+        let (quality, scale) = sharp;
+        if let Some(light) = light.filter(|_| self.changed.is_some() && self.moves_a_lot()) {
+            return self.encode_light(sharp, light);
+        }
         let (out, out_w, out_h, scale) = compose(&self.data, self.width, self.height, self.cursor, scale)?;
-        let Some((changed, old_cursor)) = &self.changed else {
-            return Ok(Encoded::Full(encode_jpeg(&out, out_w, out_h, quality, self.order)?));
+        let Some(areas) = self.changed_in(out_w, out_h, scale) else {
+            return Ok((Encoded::Full(encode_jpeg(&out, out_w, out_h, quality, self.order)?), None));
         };
+        if areas.is_empty() {
+            return Ok((Encoded::Unchanged, None));
+        }
+        let covered: u64 = areas.iter().map(|r| r.w as u64 * r.h as u64).sum();
+        if areas.len() > u8::MAX as usize || covered as f32 > MAX_PATCH_SHARE * (out_w as f32 * out_h as f32) {
+            return Ok((Encoded::Full(encode_jpeg(&out, out_w, out_h, quality, self.order)?), None));
+        }
+        let mut patches = Vec::with_capacity(areas.len());
+        for r in areas {
+            patches.push((r, encode_jpeg(&crop(&out, out_w, r), r.w, r.h, quality, self.order)?));
+        }
+        Ok((Encoded::Patches(pack_patches(&patches)), None))
+    }
+
+    /// More of the screen changed than a slow link carries sharp (or all of it is sent).
+    fn moves_a_lot(&self) -> bool {
+        let Some((changed, _)) = &self.changed else { return true };
+        let moved: u64 = changed.iter().map(|r| r.w as u64 * r.h as u64).sum();
+        moved as f32 > LIGHT_SHARE * (self.width as f32 * self.height as f32)
+    }
+
+    /// Where a picture of this frame `out_w` x `out_h` large (`scale`, from `compose`) differs from the one of
+    /// the frame before, pointer included. `None`: the viewer gets the whole picture.
+    fn changed_in(&self, out_w: u32, out_h: u32, scale: f32) -> Option<Vec<Rect>> {
+        let (changed, old_cursor) = self.changed.as_ref()?;
         let (sx, sy) = (out_w as f32 / self.width.max(1) as f32, out_h as f32 / self.height.max(1) as f32);
         let mut areas: Vec<Rect> = changed.iter().filter_map(|&r| scaled_area(r, sx, sy, out_w, out_h)).collect();
         if self.cursor != *old_cursor {
@@ -1974,24 +2166,51 @@ impl RawFrame {
                 areas.extend(cursor_area(x, y, (dpi.round() as u32).max(1), out_w, out_h));
             }
         }
-        if areas.is_empty() {
-            return Ok(Encoded::Unchanged);
-        }
+        Some(areas)
+    }
+
+    /// The changed areas from a smaller, more compressed picture, each with the area
+    /// of the viewer's (`sharp`) picture it is stretched over.
+    fn encode_light(&self, sharp: Picture, (quality, scale): Picture) -> Result<(Encoded, Option<Rect>), EncodeError> {
+        let (full_w, full_h, _) = scaled_size(self.width, self.height, sharp.1);
+        let (out, out_w, out_h, scale) = compose(&self.data, self.width, self.height, self.cursor, scale)?;
+        let mut areas = self.changed_in(out_w, out_h, scale).unwrap_or_default();
         let covered: u64 = areas.iter().map(|r| r.w as u64 * r.h as u64).sum();
-        if areas.len() > u8::MAX as usize || covered as f32 > MAX_PATCH_SHARE * (out_w as f32 * out_h as f32) {
-            return Ok(Encoded::Full(encode_jpeg(&out, out_w, out_h, quality, self.order)?));
+        if areas.is_empty() || areas.len() > u8::MAX as usize || covered as f32 > MAX_PATCH_SHARE * (out_w as f32 * out_h as f32) {
+            areas = vec![Rect { x: 0, y: 0, w: out_w, h: out_h }];
         }
-        let stride = out_w as usize * 4;
+        let (fx, fy) = (full_w as f32 / out_w as f32, full_h as f32 / out_h as f32);
         let mut patches = Vec::with_capacity(areas.len());
+        let mut left_light: Option<Rect> = None;
         for r in areas {
-            let mut crop = Vec::with_capacity(r.w as usize * r.h as usize * 4);
-            for y in r.y..r.y + r.h {
-                let at = y as usize * stride + r.x as usize * 4;
-                crop.extend_from_slice(&out[at..at + r.w as usize * 4]);
+            let (x0, y0) = ((r.x as f32 * fx).floor() as u32, (r.y as f32 * fy).floor() as u32);
+            let x1 = (((r.x + r.w) as f32 * fx).ceil() as u32).min(full_w);
+            let y1 = (((r.y + r.h) as f32 * fy).ceil() as u32).min(full_h);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
             }
-            patches.push((r, encode_jpeg(&crop, r.w, r.h, quality, self.order)?));
+            let over = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+            left_light = Some(left_light.map_or(over, |l| l.union(over)));
+            patches.push((over, encode_jpeg(&crop(&out, out_w, r), r.w, r.h, quality, self.order)?));
         }
-        Ok(Encoded::Patches(pack_patches(&patches)))
+        if patches.is_empty() {
+            return Ok((Encoded::Unchanged, None));
+        }
+        Ok((Encoded::Stretched(pack_stretched(&patches)), left_light))
+    }
+
+    /// `area` of the viewer's picture again, as sharp as its profile asks: what
+    /// `encode_light` left lighter, once the screen is calm.
+    fn encode_area(&self, (quality, scale): Picture, area: Rect) -> Result<(Encoded, Option<Rect>), EncodeError> {
+        let (out, out_w, out_h, _) = compose(&self.data, self.width, self.height, self.cursor, scale)?;
+        let Some(r) = scaled_area(area, 1.0, 1.0, out_w, out_h) else {
+            return Ok((Encoded::Unchanged, None));
+        };
+        if (r.w as u64 * r.h as u64) as f32 > MAX_PATCH_SHARE * (out_w as f32 * out_h as f32) {
+            return Ok((Encoded::Full(encode_jpeg(&out, out_w, out_h, quality, self.order)?), None));
+        }
+        let jpeg = encode_jpeg(&crop(&out, out_w, r), r.w, r.h, quality, self.order)?;
+        Ok((Encoded::Patches(pack_patches(&[(r, jpeg)])), None))
     }
 }
 
@@ -2044,7 +2263,12 @@ struct FrameSource {
 impl FrameSource {
     /// Makes the next capture send the screen even if it did not change.
     fn refresh(&mut self) {
-        self.whole_frame();
+        self.last_hash = 0;
+        // Viewers that draw changed areas get what differs from the picture they have
+        // (on a still screen nothing: a whole picture every few seconds is a lot for a slow link)
+        if !self.patches {
+            self.previous = None;
+        }
         // A new duplication starts with a full image: also recovers one that stopped delivering
         #[cfg(windows)]
         {
@@ -2343,10 +2567,10 @@ mod tests {
             let mut second = raw(&[(100, 100, 300, 200, 40), (700, 333, 211, 97, 220)], Some((900, 500, 1.0)));
             second.changed = Some((changed_areas(&first.data, &second.data, w, h), first.cursor));
 
-            let Encoded::Full(base) = first.encode(80, scale).unwrap() else { panic!("first frame must be whole") };
-            let Encoded::Patches(packed) = second.encode(80, scale).unwrap() else { panic!("expected patches") };
+            let (Encoded::Full(base), _) = first.encode((80, scale), None).unwrap() else { panic!("first frame must be whole") };
+            let (Encoded::Patches(packed), _) = second.encode((80, scale), None).unwrap() else { panic!("expected patches") };
             let whole = RawFrame { changed: None, data: second.data.clone(), ..second };
-            let Encoded::Full(expected) = whole.encode(80, scale).unwrap() else { unreachable!() };
+            let (Encoded::Full(expected), _) = whole.encode((80, scale), None).unwrap() else { unreachable!() };
             assert!(packed.len() < expected.len() / 3, "patches {} vs whole {}", packed.len(), expected.len());
 
             // What the viewer does
@@ -2369,6 +2593,76 @@ mod tests {
             // Only what JPEG does differently at the edge of a patch
             assert!(worst <= 24, "scale {scale}: pixel off by {worst}");
         }
+    }
+
+    /// On a slow link a large change goes smaller and more compressed, stretched over
+    /// the viewer's picture; a small one stays sharp; then the light area is sent
+    /// again sharp and the viewer has the same picture as with a whole frame.
+    #[test]
+    fn large_changes_go_light_and_get_sharp_again() {
+        fn decode(jpeg: &[u8]) -> image::RgbImage {
+            image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).unwrap().to_rgb8()
+        }
+        let (w, h) = (1280, 720);
+        let raw = |boxes: &[(u32, u32, u32, u32, u8)]| RawFrame {
+            data: Arc::new(test_picture(w, h, boxes)),
+            width: w,
+            height: h,
+            order: PixelOrder::Rgba,
+            cursor: Some((50, 60, 1.0)),
+            changed: None,
+        };
+        let (sharp, light) = ((85, 1.0), (38, 0.42));
+        let first = raw(&[]);
+        let (Encoded::Full(base), None) = first.encode(sharp, Some(light)).unwrap() else { panic!("first frame must be whole and sharp") };
+        let mut canvas = decode(&base);
+
+        // A small change: sharp even on a slow link
+        let mut small = raw(&[(700, 333, 100, 60, 220)]);
+        small.changed = Some((changed_areas(&first.data, &small.data, w, h), first.cursor));
+        assert!(matches!(small.encode(sharp, Some(light)).unwrap(), (Encoded::Patches(_), None)));
+
+        // Half the screen: light, and much smaller than the same areas sent sharp
+        let mut big = raw(&[(100, 100, 800, 400, 40)]);
+        big.changed = Some((changed_areas(&first.data, &big.data, w, h), first.cursor));
+        let (Encoded::Stretched(packed), Some(area)) = big.encode(sharp, Some(light)).unwrap() else { panic!("expected stretched areas") };
+        let (Encoded::Patches(as_sharp), None) = big.encode(sharp, None).unwrap() else { panic!("expected patches") };
+        assert!(packed.len() < as_sharp.len() / 2, "light {} vs sharp {}", packed.len(), as_sharp.len());
+        assert!(area.x <= 100 && area.y <= 100 && area.x + area.w >= 900 && area.y + area.h >= 500, "{area:?}");
+
+        // What the viewer does: each one stretched over its area
+        let mut at = 1;
+        for _ in 0..packed[0] {
+            let v = |i: usize| u16::from_le_bytes([packed[at + i], packed[at + i + 1]]) as u32;
+            let (x, y, pw, ph) = (v(0), v(2), v(4), v(6));
+            let len = u32::from_le_bytes(packed[at + 8..at + 12].try_into().unwrap()) as usize;
+            let patch = decode(&packed[at + 12..at + 12 + len]);
+            assert!(patch.width() < pw && x + pw <= w && y + ph <= h);
+            let stretched = image::imageops::resize(&patch, pw, ph, image::imageops::FilterType::Triangle);
+            image::imageops::replace(&mut canvas, &stretched, x as i64, y as i64);
+            at += 12 + len;
+        }
+        assert_eq!(at, packed.len());
+
+        let whole = RawFrame { changed: None, ..big.clone() };
+        let (Encoded::Full(expected), _) = whole.encode(sharp, None).unwrap() else { unreachable!() };
+        let expected = decode(&expected);
+        let off = |canvas: &image::RgbImage| {
+            let far = canvas.as_raw().iter().zip(expected.as_raw()).filter(|(a, b)| a.abs_diff(**b) > 24).count();
+            far as f32 / expected.as_raw().len() as f32
+        };
+        // Right everywhere but blurred along the edges
+        let light_off = off(&canvas);
+        assert!(light_off > 0.0 && light_off < 0.03, "{light_off}");
+
+        // Calm again: that area sharp
+        let (Encoded::Patches(packed), None) = whole.encode_area(sharp, area).unwrap() else { panic!("expected a patch") };
+        assert_eq!(packed[0], 1);
+        let v = |i: usize| u16::from_le_bytes([packed[1 + i], packed[2 + i]]) as u32;
+        let patch = decode(&packed[9..]);
+        image::imageops::replace(&mut canvas, &patch, v(0) as i64, v(2) as i64);
+        let worst = canvas.as_raw().iter().zip(expected.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 24, "pixel off by {worst}");
     }
 
     #[test]
@@ -2421,6 +2715,32 @@ mod tests {
         assert_eq!(flow.tuned((10, 0.1)), (10, 0.1));
     }
 
+    #[test]
+    fn only_auto_goes_all_the_way_down() {
+        let flow = FlowControl::new();
+        // A good link: the profile as it is
+        assert_eq!(flow.light((85, 1.0), true), None);
+        assert_eq!(flow.light((85, 1.0), false), None);
+        flow.link.lock().unwrap().step = LINK_STEPS.len() - 1;
+        assert_eq!(flow.light((85, 1.0), true), Some(flow.tuned((85, 1.0))));
+        // A profile picked by hand stays close to itself
+        let (q, s) = flow.light((85, 1.0), false).unwrap();
+        assert!(q >= 55 && s >= 0.65, "{q} {s}");
+    }
+
+    #[test]
+    fn frames_sent_on_purpose_do_not_measure_the_link() {
+        let flow = FlowControl::new();
+        flow.sent(false);
+        std::thread::sleep(SLOW_FRAME + Duration::from_millis(50));
+        flow.ack();
+        assert_eq!((flow.step(), flow.in_flight.load(Ordering::Acquire)), (0, 0));
+        flow.sent(true);
+        std::thread::sleep(SLOW_FRAME + Duration::from_millis(50));
+        flow.ack();
+        assert_eq!(flow.step(), 1);
+    }
+
     /// Captures the real screen (needs a desktop session): run by hand with `--ignored`.
     #[test]
     #[ignore]
@@ -2429,7 +2749,7 @@ mod tests {
         if !monitors.is_empty() {
             let frame = FrameSource::default().capture(monitor_geometry(), Some((100, 100)), &|_| true);
             let frame = frame.expect("Capture failed").expect("First frame is never skipped");
-            assert!(frame.encode(70, 0.75).is_ok(), "Encoding failed");
+            assert!(frame.encode((70, 0.75), None).is_ok(), "Encoding failed");
         }
     }
 

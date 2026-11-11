@@ -10,6 +10,17 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.0.12',
+    date: '2026-11-11',
+    items: [
+      'Qualità "Auto", ora predefinita: immagine piena quando il collegamento regge; se è lento si alleggerisce solo ciò che si muove molto (video, scorrimento) e torna nitido appena lo schermo si ferma. Scrivere e leggere restano sempre nitidi.',
+      '"Alta" resta davvero alta anche via Internet: prima su un collegamento lento l\'immagine veniva rimpicciolita fino a meno di metà, qualunque profilo fosse scelto. Servono entrambi i PC aggiornati.',
+      'A schermo fermo non viene più rimandata l\'immagine intera ogni 3 secondi: meno banda sprecata sui relay.',
+      'Un PC salvato che non risponde al suo indirizzo passa da solo al suo ID Internet anche quando la connessione locale fallisce dopo il primo controllo; un indirizzo che non risponde viene abbandonato dopo 5 secondi invece di restare in attesa.',
+      'Se una schermata va in errore compare un messaggio con il motivo e il pulsante per tornare indietro, invece di una pagina bianca. Sul telefono la tastiera viene chiusa prima di aprire lo schermo remoto.',
+    ],
+  },
+  {
     version: '1.0.11',
     date: '2026-11-10',
     items: [

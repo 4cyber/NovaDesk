@@ -5,7 +5,7 @@ import { RemoteViewer } from './components/RemoteViewer';
 import { Toast, ToastProps } from './components/Toast';
 import { AccessRequestDialog } from './components/AccessRequestDialog';
 import type { SavedCredential } from './secure/channel';
-import { rememberCredential, rememberInternetId } from './devices';
+import { loadDevices, rememberCredential, rememberInternetId } from './devices';
 import { INTERNET_PORT, internetSocketUrl } from './internetId';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -24,6 +24,8 @@ interface ActiveSession {
   record?: { host: string; port: number };
   /** File transfer only, no screen. */
   filesOnly?: boolean;
+  /** The Internet route was tried and is not available here: only the address is left. */
+  lanOnly?: boolean;
 }
 
 export function App() {
@@ -44,15 +46,25 @@ export function App() {
     credential?: SavedCredential,
     record?: { host: string; port: number },
     filesOnly = false,
+    /** The address was already tried and did not answer. */
+    addressFailed = false,
   ) => {
+    // On phones the keyboard is still up after typing the password: closed before the
+    // remote screen opens, so the page is not resized under it while it starts
+    (document.activeElement as HTMLElement | null)?.blur?.();
     let socketUrl: string | undefined;
     if (port === INTERNET_PORT) {
       try {
         socketUrl = await internetSocketUrl(host);
       } catch {
+        if (record && addressFailed) {
+          setActiveSession(null);
+          showToast(`Impossibile connettersi a ${record.host}. Verifica l'indirizzo e che NovaDesk sia aperto.`, 'warning');
+          return;
+        }
         // A saved LAN PC that was being reached through its Internet ID: try its address
         if (record && record.port !== INTERNET_PORT) {
-          setActiveSession({ host: record.host, port: record.port, password, credential, filesOnly });
+          setActiveSession({ host: record.host, port: record.port, password, credential, filesOnly, lanOnly: true });
           return;
         }
         showToast('La connessione via Internet non è disponibile su questo dispositivo', 'warning');
@@ -89,6 +101,18 @@ export function App() {
             if (activeSession.port !== INTERNET_PORT && rememberInternetId(activeSession.host, activeSession.port, id)) {
               showToast('ID Internet di questo PC salvato: fuori dalla rete locale NovaDesk si collegherà da solo via Internet', 'info');
             }
+          }}
+          onUnreachable={() => {
+            // A saved PC that does not answer at its address: through its Internet ID, if
+            // it announced one (desktop only: the phone app has no Internet access)
+            const { host, port, password, credential, filesOnly, lanOnly } = activeSession;
+            const internetId = DESKTOP_APP && !lanOnly && port !== INTERNET_PORT
+              ? loadDevices().find(d => d.id === `${host}:${port}`)?.internetId
+              : undefined;
+            if (!internetId) return false;
+            showToast('Non risponde nella rete locale: collegamento via Internet', 'info');
+            void handleStartConnect(internetId, INTERNET_PORT, password ?? '', credential, { host, port }, filesOnly, true);
+            return true;
           }}
           onDisconnect={handleDisconnect}
           onToast={showToast}

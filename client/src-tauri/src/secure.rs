@@ -45,6 +45,9 @@ pub const KIND_FRAME: u8 = 1;
 pub const KIND_FILE: u8 = 2;
 /// Changed areas of the screen, for viewers that asked for them (server.rs, `pack_patches`).
 pub const KIND_PATCH: u8 = 3;
+/// Changed areas sent smaller than the viewer's picture and stretched over it
+/// (server.rs, `pack_stretched`), for viewers that asked for them.
+pub const KIND_STRETCH: u8 = 4;
 
 /// Which password a credential is: they derive different generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

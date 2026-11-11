@@ -36,6 +36,8 @@ interface RemoteViewerProps {
   onCredential?: (credential: SavedCredential | null) => void;
   /** The host's Internet ID (`null`: Internet access off), told after authentication. */
   onInternetId?: (id: string | null) => void;
+  /** Nothing answers at this address. True: the app is trying another route, say nothing. */
+  onUnreachable?: () => boolean;
   onDisconnect: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
   /** File transfer only: the host sends no screen and takes no input. */
@@ -43,13 +45,27 @@ interface RemoteViewerProps {
 }
 
 type Phase = 'connecting' | 'authenticating' | 'approval' | 'waiting' | 'live';
-type Quality = 'high' | 'balanced' | 'fast';
+type Quality = 'auto' | 'high' | 'balanced' | 'fast';
 
-const QUALITY: Record<Quality, { label: string; scale: number; quality: number }> = {
-  high: { label: 'Alta', scale: 1.0, quality: 85 },
-  balanced: { label: 'Bilanciata', scale: 0.75, quality: 65 },
-  fast: { label: 'Veloce', scale: 0.5, quality: 45 },
+/** `adaptive`: the host lowers the picture as much as the link needs while a lot moves
+ *  on the screen. The other profiles stay close to what they ask for. */
+const QUALITY: Record<Quality, { label: string; hint: string; scale: number; quality: number; adaptive: boolean }> = {
+  auto: {
+    label: 'Auto',
+    hint: 'Immagine piena quando il collegamento regge; se è lento si alleggerisce mentre lo schermo si muove e torna nitida appena si ferma',
+    scale: 1.0, quality: 85, adaptive: true,
+  },
+  high: { label: 'Alta', hint: 'Sempre vicina alla qualità piena, anche a costo di meno fluidità sui collegamenti lenti', scale: 1.0, quality: 85, adaptive: false },
+  balanced: { label: 'Bilanciata', hint: 'Immagine a tre quarti: meno banda e meno lavoro per il PC remoto', scale: 0.75, quality: 65, adaptive: false },
+  fast: { label: 'Veloce', hint: 'Immagine a metà: la più leggera', scale: 0.5, quality: 45, adaptive: false },
 };
+const qualityMessage = (profile: Quality) => {
+  const { scale, quality, adaptive } = QUALITY[profile];
+  return { type: 'set_quality', scale, quality, adaptive };
+};
+/** A LAN address that does not answer within this is not there (a wrong network drops
+ *  the packets and the socket would wait for a minute). */
+const LAN_CONNECT_MS = 5000;
 
 /** Desktop app: has the clipboard commands of the Rust side. */
 const DESKTOP_APP = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -112,6 +128,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   credential,
   onCredential,
   onInternetId,
+  onUnreachable,
   onDisconnect,
   onToast,
   filesOnly = false,
@@ -135,7 +152,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   phaseRef.current = phase;
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
-  const [quality, setQuality] = useState<Quality>('balanced');
+  const [quality, setQuality] = useState<Quality>('auto');
+  const qualityRef = useRef(quality);
+  qualityRef.current = quality;
   /** Picked by hand: a relayed connection no longer lowers it. */
   const qualityChosenRef = useRef(false);
   /** Host's pointer drawn in the frames (it trails behind the local one). */
@@ -193,6 +212,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const onToastRef = useRef(onToast);
   const onInternetIdRef = useRef(onInternetId);
   onInternetIdRef.current = onInternetId;
+  const onUnreachableRef = useRef(onUnreachable);
+  onUnreachableRef.current = onUnreachable;
   const onDisconnectRef = useRef(onDisconnect);
   const onCredentialRef = useRef(onCredential);
   onToastRef.current = onToast;
@@ -303,8 +324,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     if (byHand) qualityChosenRef.current = true;
     if (profile === quality) return;
     setQuality(profile);
-    const { scale, quality: q } = QUALITY[profile];
-    sendWs({ type: 'set_quality', scale, quality: q });
+    sendWs(qualityMessage(profile));
   };
 
   const toggleRemoteCursor = () => {
@@ -314,7 +334,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   };
 
   // Internet hosts: which path the connection takes. n0's free relays carry about
-  // 1 MB/s, so over a relay the quality drops to "Veloce" unless picked by hand.
+  // 1 MB/s. Hosts with `adaptive` lighten the picture by themselves; with older ones
+  // the quality drops to "Veloce" over a relay, unless picked by hand.
   const isInternet = port === INTERNET_PORT;
   const relayed = !!link && !link.direct;
   useEffect(() => {
@@ -327,10 +348,11 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     return () => clearInterval(timer);
   }, [isInternet, phase, host]);
   useEffect(() => {
-    if (!relayed || qualityChosenRef.current || quality === 'fast') return;
+    if (!relayed || !hostInfo || hostInfo.features?.includes('adaptive')) return;
+    if (qualityChosenRef.current || quality === 'fast') return;
     changeQuality('fast', false);
     onToast('Connessione tramite relay (banda limitata): qualità ridotta per avere più fluidità', 'info');
-  }, [relayed]);
+  }, [relayed, hostInfo]);
 
   const sendSpecialKey = (key: string, label: string) => {
     sendWs({ type: 'special_key', key });
@@ -399,6 +421,13 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     let closedByUs = false;
     let authFailed = false;
     let firstFrame = true;
+    // The socket opened: something answers at this address
+    let opened = false;
+    let failed = false;
+    // The local proxy of an Internet host answers at once: only LAN addresses can hang
+    const connectTimer = port === INTERNET_PORT ? null : setTimeout(() => {
+      if (!opened) ws.close();
+    }, LAN_CONNECT_MS);
     // Hosts that send `host_status` can be timed out; older ones stay quiet on a still screen
     let hostBeats = false;
     let lastMessageAt = performance.now();
@@ -411,8 +440,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     // before it. A whole frame replaces whatever is still waiting to be decoded.
     const decoders = createDecoders(2);
     const idle = [...decoders];
-    type Job = { whole: ArrayBuffer } | { patches: { x: number; y: number; data: ArrayBuffer }[] };
-    type Drawn = { whole: ImageBitmap | null } | { patches: { x: number; y: number; bitmap: ImageBitmap | null }[] };
+    // `w`, `h`: the area a smaller patch is stretched over (`KIND_STRETCH`)
+    type Area = { x: number; y: number; w?: number; h?: number };
+    type Job = { whole: ArrayBuffer } | { patches: (Area & { data: ArrayBuffer })[] };
+    type Drawn = { whole: ImageBitmap | null } | { patches: (Area & { bitmap: ImageBitmap | null })[] };
     const waiting: Job[] = [];
     const decoded = new Map<number, Drawn>();
     let nextSeq = 0;
@@ -494,9 +525,15 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           // Hosts before 28/10 do not send it: nothing to change then
           if ('internet_id' in msg) onInternetIdRef.current?.(typeof msg.internet_id === 'string' ? msg.internet_id : null);
           if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
-          // Only what changes on the screen, drawn over the picture already here.
-          // Older hosts ignore both and keep sending whole frames with their pointer.
-          channel.sendJson({ type: 'set_quality', patches: true, ...(remoteCursorRef.current ? {} : { cursor: false }) });
+          // Only what changes on the screen, drawn over the picture already here, lighter
+          // areas stretched over it. Older hosts ignore what they do not know and keep
+          // sending whole frames with their pointer.
+          channel.sendJson({
+            ...qualityMessage(qualityRef.current),
+            patches: true,
+            stretch: true,
+            ...(remoteCursorRef.current ? {} : { cursor: false }),
+          });
         }
         if (msg?.type === 'privacy') {
           setPrivacyOn(!!msg.enabled);
@@ -528,12 +565,30 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       onPatch: payload => {
         // See `pack_patches` in server.rs: count, then x, y, length and JPEG of each
         const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-        const patches: { x: number; y: number; data: ArrayBuffer }[] = [];
+        const patches: (Area & { data: ArrayBuffer })[] = [];
         let at = 1;
         for (let i = 0; i < payload[0] && at + 8 <= payload.length; i++) {
           const len = view.getUint32(at + 4, true);
           patches.push({ x: view.getUint16(at, true), y: view.getUint16(at + 2, true), data: payload.slice(at + 8, at + 8 + len).buffer });
           at += 8 + len;
+        }
+        onFrame({ patches });
+      },
+      onStretch: payload => {
+        // See `pack_stretched` in server.rs: count, then x, y, width, height, length and JPEG of each
+        const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const patches: (Area & { data: ArrayBuffer })[] = [];
+        let at = 1;
+        for (let i = 0; i < payload[0] && at + 12 <= payload.length; i++) {
+          const len = view.getUint32(at + 8, true);
+          patches.push({
+            x: view.getUint16(at, true),
+            y: view.getUint16(at + 2, true),
+            w: view.getUint16(at + 4, true),
+            h: view.getUint16(at + 6, true),
+            data: payload.slice(at + 12, at + 12 + len).buffer,
+          });
+          at += 12 + len;
         }
         onFrame({ patches });
       },
@@ -572,8 +627,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       }
     };
     /** A changed area, drawn over the picture already there. */
-    const drawPatch = (bitmap: ImageBitmap, x: number, y: number) => {
-      canvasRef.current?.getContext('2d', { alpha: false })?.drawImage(bitmap, x, y);
+    const drawPatch = (bitmap: ImageBitmap, { x, y, w, h }: Area) => {
+      const ctx = canvasRef.current?.getContext('2d', { alpha: false });
+      if (w && h) ctx?.drawImage(bitmap, x, y, w, h);
+      else ctx?.drawImage(bitmap, x, y);
     };
     const show = (result: Drawn) => {
       if ('whole' in result) {
@@ -582,7 +639,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         return;
       }
       for (const p of result.patches) {
-        if (p.bitmap && !closedByUs) drawPatch(p.bitmap, p.x, p.y);
+        if (p.bitmap && !closedByUs) drawPatch(p.bitmap, p);
         p.bitmap?.close();
       }
     };
@@ -593,7 +650,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         const seq = nextSeq++;
         const work: Promise<Drawn> = 'whole' in job
           ? decoder.decode(job.whole).then(whole => ({ whole }))
-          : Promise.all(job.patches.map(p => decoder.decode(p.data).then(bitmap => ({ x: p.x, y: p.y, bitmap }))))
+          : Promise.all(job.patches.map(({ data, ...area }) => decoder.decode(data).then(bitmap => ({ ...area, bitmap }))))
             .then(patches => ({ patches }));
         work.then(result => {
           decoded.set(seq, result);
@@ -610,7 +667,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     };
 
     // The host starts the key exchange (hello) as soon as the socket opens
-    ws.onopen = () => setPhase('authenticating');
+    ws.onopen = () => {
+      opened = true;
+      setPhase('authenticating');
+    };
     ws.onmessage = (event) => {
       lastMessageAt = performance.now();
       channel.receive(event.data);
@@ -663,15 +723,19 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     }
 
     ws.onerror = () => {
-      if (!closedByUs && firstFrame && !authFailed) {
-        onToastRef.current(`Impossibile connettersi a ${hostLabel}. Verifica l'indirizzo e che NovaDesk sia aperto.`, 'warning');
-      }
+      failed = true;
     };
 
     ws.onclose = () => {
       stopClipboard();
       clearInterval(watchTimer);
+      if (connectTimer) clearTimeout(connectTimer);
       if (closedByUs) return;
+      // Nothing at this address: the app may know another way to this PC (its Internet ID)
+      if (!opened && onUnreachableRef.current?.()) return;
+      if ((failed || !opened) && firstFrame && !authFailed) {
+        onToastRef.current(`Impossibile connettersi a ${hostLabel}. Verifica l'indirizzo e che NovaDesk sia aperto.`, 'warning');
+      }
       if (!firstFrame && !authFailed) {
         onToastRef.current('Sessione remota terminata', 'info');
       }
@@ -682,6 +746,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       closedByUs = true;
       stopClipboard();
       clearInterval(watchTimer);
+      if (connectTimer) clearTimeout(connectTimer);
       transfers?.dispose();
       decoders.forEach(d => d.dispose());
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -1252,6 +1317,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
               role="radio"
               aria-checked={quality === q}
               className={`hud-btn${quality === q ? ' active' : ''}`}
+              title={QUALITY[q].hint}
               onClick={() => changeQuality(q)}
             >
               {QUALITY[q].label}

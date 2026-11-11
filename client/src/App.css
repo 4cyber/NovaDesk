@@ -1288,6 +1288,23 @@ button {
   font-size: 13px;
 }
 
+/* Error screen (ErrorBoundary) */
+.viewer-overlay.crash {
+  position: fixed;
+  padding: 24px;
+}
+
+.crash .overlay-box {
+  max-width: 460px;
+}
+
+.crash pre {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .spin {
   animation: spin 0.9s linear infinite;
   color: #6a90ff;
