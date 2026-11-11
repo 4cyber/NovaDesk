@@ -235,7 +235,13 @@ Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. F
 2. **Test dell'APK su un telefono vero**: connessione, trackpad/tocco diretto, tastiera, rotazione.
 3. **Avvio automatico e tray su Linux** dopo un riavvio vero della sessione (GNOME con AppIndicator).
 4. **Aggiornamento automatico**: verificarlo end-to-end (si può fare prima con un repo pubblico di prova).
-5. ~~**Controllo della storia git**~~: fatto il 26/10. `main` non contiene chiavi, token, password, keystore né file di terzi (AnyDesk era solo nei primi commit, rimasti in un ramo locale ora cancellato). Nei commit c'è l'email personale dell'autore: lasciata per scelta.
+5. ~~**Controllo della storia git**~~: fatto il 26/10. `main` non contiene chiavi, token, password, keystore né file di terzi (AnyDesk era solo nei primi commit, rimasti in un ramo locale ora cancellato). Nei commit c'è l'email personale dell'autore: lasciata per scelta (vedi il punto 6).
+6. **Email personale nei commit** (deciso l'11/11 di toglierla, da fare più avanti): dal commit della licenza (`b72a5e9`) i nuovi commit usano l'indirizzo anonimo di GitHub `17654599+4cyber@users.noreply.github.com` (impostato in `git config` di questo repo, non globale). Restano da fare:
+   - riscrivere i commit vecchi con l'indirizzo anonimo (`git filter-repo --email-callback` o `--mailmap`): cambiano tutti gli hash e serve un push forzato su `main` e `beta`, quindi una volta sola e subito prima di rendere pubblico il repo; i cloni esistenti vanno rifatti;
+   - su GitHub, *Settings → Emails*: attivare "Keep my email addresses private" e "Block command line pushes that expose my email".
+7. **Licenza**: ~~scelta~~ GPL-3.0-or-later l'11/11 (`LICENSE`, campi nei `Cargo.toml` e `package.json`, sezione nel README).
+8. **Velocità da Android in LAN** (11/11): con l'APK 1.0.11 verso un host 1.0.12 l'accesso con password funziona, ma l'immagine era molto lenta. Probabile causa la prova stessa (host compilato in debug, cattura dentro Xephyr con un video a 30 fps): da rimisurare con la Release, telefono verso un PC Windows.
+9. **Strada alternativa per l'aggiornamento automatico** (se servisse prima di rendere pubblico il codice): un secondo repo pubblico con le sole Release, dove la CI pubblica e da cui l'app si aggiorna.
 
 ### ✅ Fatto il 28/10/2026 (da provare su Windows)
 - **Controlli di sicurezza prima del servizio, tutti fatti**: limite tentativi anche globale (30/min) e per prefisso IPv6 /64; massimo 32 handshake insieme, messaggi pre-autenticazione oltre 4 KB rifiutati, elenco schermi letto solo dopo l'autenticazione; fuzzing dell'handshake (1000 connessioni) senza problemi; `cargo audit` da 4 vulnerabilità a 0 (`zip` 9.1.3, `crossbeam-epoch` 0.9.21); prototipo Python rimosso (accettava `admin` come password); registro accessi.
