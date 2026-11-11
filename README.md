@@ -334,3 +334,10 @@ NovaDesk/
 - [ ] Encoder video (H.264) al posto del MJPEG
 
 Dettagli e note tecniche in [`PROJECT_STATUS.md`](PROJECT_STATUS.md).
+
+## 📄 Licenza
+
+NovaDesk è software libero: puoi usarlo, studiarlo, modificarlo e ridistribuirlo
+secondo i termini della [GNU General Public License](LICENSE), versione 3 o
+(a tua scelta) qualsiasi versione successiva. Chi distribuisce una versione
+modificata deve rilasciarne anche il codice sorgente con la stessa licenza.

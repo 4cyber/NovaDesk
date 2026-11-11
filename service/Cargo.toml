@@ -3,6 +3,7 @@ name = "novadesk-service"
 version = "1.0.0"
 description = "NovaDesk system service (Windows): lets the app see and control protected desktops"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 # Small on purpose: this code runs as SYSTEM. It never touches the network;
 # the NovaDesk app stays the only process that talks to viewers.
