@@ -41,6 +41,9 @@ pub struct Settings {
     pub allow_access_requests: bool,
     /// Someone at the host must accept every connection, also with a password.
     pub confirm_every_connection: bool,
+    /// Send the screen as H.264 video with Cisco's OpenH264, downloaded on first use
+    /// (video.rs). Cisco's license asks that users can turn it off and on again.
+    pub video_codec: bool,
 }
 
 impl Default for Settings {
@@ -57,12 +60,13 @@ impl Default for Settings {
             relay_url: None,
             allow_access_requests: true,
             confirm_every_connection: false,
+            video_codec: true,
         }
     }
 }
 
 fn settings_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("novadesk").join("settings.json"))
+    dirs::config_dir().map(|d| d.join(crate::channel::DIR_NAME).join("settings.json"))
 }
 
 impl Settings {

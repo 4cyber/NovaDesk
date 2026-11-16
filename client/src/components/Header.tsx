@@ -1,5 +1,6 @@
 import type { FC } from 'react';
 import { Settings as SettingsIcon } from 'lucide-react';
+import { BETA } from '../channel';
 
 interface HeaderProps {
   /** Omitted on devices that cannot be controlled (mobile app). */
@@ -14,7 +15,7 @@ export const Header: FC<HeaderProps> = ({ hostActive, controlledBy = 0, onOpenSe
   <header className="topbar">
     <div className="brand">
       <img className="brand-logo" src="/logo.png" alt="" width={30} height={30} />
-      <span>NovaDesk</span>
+      <span>{BETA ? 'NovaDesk Beta' : 'NovaDesk'}</span>
     </div>
 
     <div className="topbar-actions">

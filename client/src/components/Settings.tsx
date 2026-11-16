@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { FC, FormEvent, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi, ShieldCheck, History, Globe, Copy, Link2, QrCode } from 'lucide-react';
+import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi, ShieldCheck, History, Globe, Copy, Link2, QrCode, Film } from 'lucide-react';
+import openh264License from '../assets/openh264-license.txt?raw';
 import { Changelog } from './Changelog';
 import { AccessEntry, clearAccessLog, describeEntry, formatTime, getAccessLog } from '../accessLog';
 
@@ -25,6 +26,7 @@ interface SettingsView {
   unattended_strong: boolean;
   allow_access_requests: boolean;
   confirm_every_connection: boolean;
+  video_codec: boolean;
 }
 
 /** Internet access (src-tauri/src/internet.rs). */
@@ -144,6 +146,7 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
           lanVisible: patch.lan_visible,
           allowAccessRequests: patch.allow_access_requests,
           confirmEveryConnection: patch.confirm_every_connection,
+          videoCodec: patch.video_codec,
         });
       }
     } catch (e) {
@@ -323,6 +326,21 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
               >
                 <Switch label="Visibile nella rete" checked={settings.lan_visible} onChange={v => update({ lan_visible: v })} />
               </Row>
+            </section>
+
+            <section className="settings-section">
+              <h3 className="section-label">Video</h3>
+              <Row
+                icon={<Film size={18} />}
+                title="Codec video H.264"
+                description="Chi si collega a questo PC riceve lo schermo come video: molta meno banda, utile soprattutto via Internet. Al primo uso NovaDesk scarica il codec dal sito di Cisco (circa 1 MB). Spento: immagini JPEG come prima. OpenH264 Video Codec provided by Cisco Systems, Inc."
+              >
+                <Switch label="Codec video H.264" checked={settings.video_codec} onChange={v => update({ video_codec: v })} />
+              </Row>
+              <details className="settings-license">
+                <summary>Licenza del codec OpenH264</summary>
+                <pre>{openh264License}</pre>
+              </details>
             </section>
 
             <section className="settings-section">

@@ -20,7 +20,7 @@
 //!   viewer -> {"type":"pake_confirm","session":B64(tag),"unattended":B64(tag)|null}
 //!   host   -> {"type":"pake_ok","tag":B64} or {"type":"auth_result","success":false,...}
 //!   then each message is ChaCha20-Poly1305(kind byte + payload), kind 0 = JSON, 1 = JPEG frame,
-//!   2 = file content (see transfer.rs),
+//!   2 = file content (see transfer.rs), 3/4 = changed areas, 5 = H.264 (see video.rs),
 //!   nonce = 64-bit little-endian message counter + 4 zero bytes.
 //!
 //! The JavaScript side is `client/src/secure/channel.ts`; keep them in sync.
@@ -48,6 +48,8 @@ pub const KIND_PATCH: u8 = 3;
 /// Changed areas sent smaller than the viewer's picture and stretched over it
 /// (server.rs, `pack_stretched`), for viewers that asked for them.
 pub const KIND_STRETCH: u8 = 4;
+/// H.264 access unit, for viewers that can decode it (video.rs).
+pub const KIND_VIDEO: u8 = 5;
 
 /// Which password a credential is: they derive different generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

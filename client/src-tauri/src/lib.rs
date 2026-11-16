@@ -43,8 +43,11 @@ pub mod server;
 pub mod settings;
 #[cfg(windows)]
 mod sysservice;
+pub mod channel;
 #[cfg(desktop)]
 pub mod transfer;
+#[cfg(desktop)]
+pub mod video;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

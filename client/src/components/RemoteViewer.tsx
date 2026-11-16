@@ -16,6 +16,7 @@ import { TouchMode } from '../types';
 import { createDecoders } from '../frameDecoder';
 import { kbDiff, KB_SENTINEL } from '../softKeyboard';
 import { INTERNET_PORT, shortInternetId } from '../internetId';
+import { VideoStream, canDecodeVideo } from '../videoStream';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { SecureChannel } from '../secure/channel';
@@ -164,6 +165,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   /** Internet hosts: direct or relayed path and its round-trip time (internet.rs). */
   const [link, setLink] = useState<{ direct: boolean; rtt_ms: number } | null>(null);
   const [fps, setFps] = useState(0);
+  /** How the picture arrives: H.264 video or JPEG pictures (`null`: nothing yet). */
+  const [codec, setCodec] = useState<'video' | 'jpeg' | null>(null);
   /** UAC prompt or lock screen on the remote PC: the image is frozen until someone answers there. */
   const [protectedDesktop, setProtectedDesktop] = useState(false);
   /** Physical mouse and keyboard of the remote PC blocked (`block_input`). */
@@ -439,6 +442,25 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     // are drawn in the order they came: a patch only makes sense over the picture
     // before it. A whole frame replaces whatever is still waiting to be decoded.
     const decoders = createDecoders(2);
+    // Hosts that know H.264 send the screen as video to viewers that decode it
+    const videoSupport = canDecodeVideo();
+    let lastCodec: 'video' | 'jpeg' | null = null;
+    setCodec(null);
+    const video = new VideoStream({
+      onPicture: frame => {
+        if (!closedByUs) draw(frame);
+        frame.close();
+      },
+      onDone: () => {
+        if (!closedByUs) ack();
+      },
+      requestKeyframe: () => {
+        if (channel.ready && ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'keyframe' });
+      },
+      giveUp: () => {
+        if (channel.ready && ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'set_quality', video: [] });
+      },
+    });
     const idle = [...decoders];
     // `w`, `h`: the area a smaller patch is stretched over (`KIND_STRETCH`)
     type Area = { x: number; y: number; w?: number; h?: number };
@@ -526,13 +548,19 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           if ('internet_id' in msg) onInternetIdRef.current?.(typeof msg.internet_id === 'string' ? msg.internet_id : null);
           if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
           // Only what changes on the screen, drawn over the picture already here, lighter
-          // areas stretched over it. Older hosts ignore what they do not know and keep
-          // sending whole frames with their pointer.
-          channel.sendJson({
-            ...qualityMessage(qualityRef.current),
-            patches: true,
-            stretch: true,
-            ...(remoteCursorRef.current ? {} : { cursor: false }),
+          // areas stretched over it, or a video stream if this viewer decodes H.264. Older
+          // hosts ignore what they do not know and keep sending whole frames with their pointer.
+          // Video only over the Internet: it takes 10x less bandwidth, but on a LAN, where
+          // bandwidth is plenty, JPEG areas kept a few more frames per second at 2160x1440.
+          void videoSupport.then(supported => {
+            if (closedByUs) return;
+            channel.sendJson({
+              ...qualityMessage(qualityRef.current),
+              patches: true,
+              stretch: true,
+              video: supported && !video.failed && port === INTERNET_PORT ? ['h264'] : [],
+              ...(remoteCursorRef.current ? {} : { cursor: false }),
+            });
           });
         }
         if (msg?.type === 'privacy') {
@@ -592,6 +620,11 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         }
         onFrame({ patches });
       },
+      onVideo: payload => {
+        if (lastCodec !== 'video') setCodec(lastCodec = 'video');
+        countFrame();
+        video.push(payload);
+      },
       onFile: (id, data) => transfers?.handleFile(id, data),
       onWaitingApproval: (_timeout, code) => {
         setApprovalCode(code);
@@ -610,17 +643,20 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     const ack = () => {
       if (ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'ack' });
     };
-    const draw = (bitmap: ImageBitmap) => {
+    const draw = (picture: ImageBitmap | VideoFrame) => {
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext('2d', { alpha: false });
       if (!canvas || !ctx) return;
+      const [width, height] = 'displayWidth' in picture
+        ? [picture.displayWidth, picture.displayHeight]
+        : [picture.width, picture.height];
       // The frame size follows the host's quality profile
-      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
-        setFrameSize({ w: bitmap.width, h: bitmap.height });
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+        setFrameSize({ w: width, h: height });
       }
-      ctx.drawImage(bitmap, 0, 0);
+      ctx.drawImage(picture, 0, 0);
       if (firstFrame) {
         firstFrame = false;
         setPhase('live');
@@ -700,15 +736,20 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       }
     }, WATCH_INTERVAL_MS);
 
+    function countFrame() {
+      frameCountRef.current++;
+      const now = performance.now();
+      if (now - lastFpsUpdateRef.current >= 1000) {
+        setFps(Math.round((frameCountRef.current * 1000) / (now - lastFpsUpdateRef.current)));
+        frameCountRef.current = 0;
+        lastFpsUpdateRef.current = now;
+      }
+    }
+
     function onFrame(data: ArrayBuffer | Extract<Job, { patches: unknown }>) {
       {
-        frameCountRef.current++;
-        const now = performance.now();
-        if (now - lastFpsUpdateRef.current >= 1000) {
-          setFps(Math.round((frameCountRef.current * 1000) / (now - lastFpsUpdateRef.current)));
-          frameCountRef.current = 0;
-          lastFpsUpdateRef.current = now;
-        }
+        if (lastCodec !== 'jpeg') setCodec(lastCodec = 'jpeg');
+        countFrame();
 
         if (typeof data === 'object' && 'patches' in data) {
           waiting.push(data);
@@ -749,6 +790,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       if (connectTimer) clearTimeout(connectTimer);
       transfers?.dispose();
       decoders.forEach(d => d.dispose());
+      video.close();
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close();
       }
@@ -1274,6 +1316,14 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
         <div className="hud-stats">
           <b>{fps}</b> fps{frameSize && <> · {frameSize.w}×{frameSize.h}</>}
+          {codec && (
+            <span title={codec === 'video'
+              ? 'Lo schermo arriva come video H.264: molta meno banda quando qualcosa si muove'
+              : isInternet
+                ? 'Lo schermo arriva come immagini JPEG: il PC remoto ha una versione vecchia, il codec video è spento o non ancora scaricato'
+                : 'Lo schermo arriva come immagini JPEG: in rete locale la banda basta e sono un po\' più fluide'}
+            > · {codec === 'video' ? 'H.264' : 'JPEG'}</span>
+          )}
           {link && (
             <span title={link.direct
               ? 'Collegamento diretto tra i due computer'

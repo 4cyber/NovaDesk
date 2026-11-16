@@ -81,6 +81,7 @@ struct SettingsView {
     unattended_strong: bool,
     allow_access_requests: bool,
     confirm_every_connection: bool,
+    video_codec: bool,
 }
 
 /// Whether the tray icon exists (needs AppIndicator support on Linux).
@@ -99,6 +100,7 @@ fn get_settings(app: AppHandle, state: State<Arc<AppState>>, tray: State<TrayAva
         unattended_strong: s.unattended_password_strong,
         allow_access_requests: s.allow_access_requests,
         confirm_every_connection: s.confirm_every_connection,
+        video_codec: s.video_codec,
     }
 }
 
@@ -185,7 +187,11 @@ fn update_settings(
     lan_visible: Option<bool>,
     allow_access_requests: Option<bool>,
     confirm_every_connection: Option<bool>,
+    video_codec: Option<bool>,
 ) -> Result<(), String> {
+    if let Some(v) = video_codec {
+        crate::video::set_enabled(v);
+    }
     if let (Some(v), Some(d)) = (lan_visible, state.discovery.get()) {
         d.set_visible(v);
     }
@@ -204,6 +210,9 @@ fn update_settings(
     }
     if let Some(v) = confirm_every_connection {
         s.confirm_every_connection = v;
+    }
+    if let Some(v) = video_codec {
+        s.video_codec = v;
     }
     s.save()
 }
@@ -340,6 +349,10 @@ struct UpdateInfo {
 /// Looks for a newer release on GitHub (signed `latest.json`).
 #[tauri::command]
 async fn check_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<Option<UpdateInfo>, String> {
+    // The beta is installed by hand from the CI: the stable release is another app
+    if crate::channel::BETA {
+        return Ok(None);
+    }
     let update = app
         .updater()
         .map_err(|e| e.to_string())?
@@ -422,7 +435,7 @@ Uso:
 
 Opzioni (--server):
   --password <pw>   Password fissa (default: variabile NOVADESK_PASSWORD, altrimenti casuale)
-  --port <porta>    Porta HTTP/WebSocket (default: 7860)
+  --port <porta>    Porta HTTP/WebSocket (default: 7860, NovaDesk Beta: 7870)
   -h, --help        Mostra questo aiuto";
 
 /// Options of the headless host mode (`--server`).
@@ -550,13 +563,13 @@ fn run_gui() {
     let app_state = create_initial_state();
     let server_state = app_state.clone();
 
-    // Start background HTTP + WebSocket server on port 7860
+    // Start background HTTP + WebSocket server (port 7860, beta 7870)
     tauri::async_runtime::spawn(async move {
         start_server(server_state).await;
     });
 
     tauri::Builder::default()
-        // Launching NovaDesk again shows the running instance (which owns port 7860)
+        // Launching NovaDesk again shows the running instance (which owns the port)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
         .plugin(tauri_plugin_updater::Builder::new().build())

@@ -20,6 +20,7 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 - **Push che NON creano release**: quelli che toccano solo `*.md`, `LICENSE*` o `.gitignore`.
 - **Avvio manuale**: *Actions → Release → Run workflow* (ricompila l'ultimo commit di `main` come nuova patch).
 - **Se la build fallisce**: nessuna release viene pubblicata per quel push; i log sono nella tab *Actions*.
+- **NovaDesk Beta** (dal 16/11/2026): ogni push sul ramo `beta` avvia `.github/workflows/beta.yml`, che compila "NovaDesk Beta" senza pubblicare Release. Si scarica da *Actions → Beta → Artifacts*: `.deb` e `.AppImage` compilati su Ubuntu 24.04, installer Windows. Si installa accanto al NovaDesk normale, con nome, cartelle e porta (7870) suoi. Non si aggiorna da sola e su Windows non ha il servizio di sistema. Vedi `client/src-tauri/src/channel.rs`.
 
 ---
 
@@ -292,7 +293,7 @@ Il repo resta privato finché l'app non è testata a fondo e giudicata sicura. F
 5. **Scorciatoie di sistema** (menu nella barra fatto il 27/10, vedi `pre-commit.md`; resta la cattura diretta dei tasti nell'app desktop) (richiesta del 27/10): Win+D, Win+E, Alt+Tab, Win da solo... vengono intercettate dal PC locale e non arrivano al remoto. Due strade: un menu "Scorciatoie" nella barra del viewer (funziona ovunque, anche su Android e web) e, nell'app desktop, la cattura della tastiera a livello basso quando il viewer ha il fuoco (hook `WH_KEYBOARD_LL` su Windows; su Linux GNOME l'inibizione delle scorciatoie per finestra).
 6. ~~**Scelta del monitor**~~ con più schermi: fatta il 28/10 (vedi `pre-commit.md`), da provare con due schermi veri.
 7. **Audio** dal PC remoto.
-8. **Codifica H.264** (hardware dove possibile) per ridurre la banda rispetto al JPEG.
+8. ~~**Codifica H.264**~~ fatta il 16/11 per le connessioni via Internet, con OpenH264 di Cisco scaricato a runtime (vedi `pre-commit.md`). Misura sullo scorrimento a schermo intero: circa 12 volte meno banda dei JPEG; via relay simulato 12,8 fps contro 6,3. Da fare dopo: encoder hardware (Media Foundation, VA-API) dietro la stessa interfaccia.
 9. **Wayland non GNOME** (KDE, Sway): cattura e input via `xdg-desktop-portal` (ScreenCast + RemoteDesktop) invece del fallback lento.
 10. ~~**Connessione via Internet**~~ (decisione del 28/10, prima versione fatta): con **iroh** (Rust, QUIC). Connessione diretta tra i due PC con NAT traversal; solo se non riesce si passa da un relay, che vede soltanto byte già cifrati dal PAKE. Relay: quelli pubblici gratuiti di n0 (senza garanzie) oppure uno personale indicato nelle impostazioni (Raspberry Pi, VM gratuita), il codice del relay è open source. Il progetto non gestisce né paga server propri. Il **client web resta solo LAN**. Scritto il 28/10 (vedi `pre-commit.md`): opzione "Raggiungibile via Internet" spenta di default, ID Internet lungo da copiare (scelta: niente ID corti, servirebbe un registro centrale). Da fare: prova con due reti vere (es. telefono in hotspot), app Android, QR code per l'ID.
 11. **Controllare il telefono da PC** (Android come host): MediaProjection per lo schermo + servizio di accessibilità per l'input. Progetto a parte.

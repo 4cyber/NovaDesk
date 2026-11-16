@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NovaDesk Beta",
+  "mainBinaryName": "novadesk-beta",
+  "identifier": "com.novadesk.beta",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "NovaDesk Beta",
+        "width": 1100,
+        "height": 720,
+        "minWidth": 850,
+        "minHeight": 600,
+        "center": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": {
+        "connect-src": "'self' ipc: http://ipc.localhost ws: wss: http://127.0.0.1:7870"
+      }
+    }
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "resources": {
+      "../../service/target/release/novadesk-service.exe": null
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/lib/udev/rules.d/60-novadesk-uinput.rules": null,
+          "/lib/udev/rules.d/60-novadesk-beta-uinput.rules": "resources/60-novadesk-uinput.rules"
+        }
+      }
+    }
+  }
+}

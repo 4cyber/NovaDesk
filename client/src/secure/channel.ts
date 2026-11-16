@@ -22,6 +22,7 @@ const KIND_FRAME = 1;
 const KIND_FILE = 2;
 const KIND_PATCH = 3;
 const KIND_STRETCH = 4;
+const KIND_VIDEO = 5;
 
 type Point = InstanceType<typeof ristretto255.Point>;
 /** `request`: no password, someone at the host must accept (see approval.rs). */
@@ -49,6 +50,8 @@ export interface ChannelHandlers {
   onPatch?(payload: Uint8Array): void;
   /** Changed areas sent smaller than the picture, to stretch over it (`set_quality` with `stretch`). */
   onStretch?(payload: Uint8Array): void;
+  /** H.264 access unit, for viewers that can decode it (`set_quality` with `video`, see videoStream.ts). */
+  onVideo?(payload: Uint8Array): void;
   /** File content of a transfer (see src-tauri/src/transfer.rs). */
   onFile?(id: number, data: Uint8Array): void;
   /** Someone at the host must accept (within `timeout` seconds). `code`: the
@@ -216,6 +219,8 @@ export class SecureChannel {
         this.handlers.onPatch?.(payload);
       } else if (kind === KIND_STRETCH && payload.length >= 1) {
         this.handlers.onStretch?.(payload);
+      } else if (kind === KIND_VIDEO) {
+        this.handlers.onVideo?.(payload);
       } else if (kind === KIND_FILE && payload.length >= 4) {
         const id = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
         this.handlers.onFile?.(id, payload.subarray(4));

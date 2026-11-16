@@ -128,7 +128,7 @@ fn paste_base() -> std::io::Result<PathBuf> {
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let cache = dirs::cache_dir().ok_or_else(|| std::io::Error::other("cartella cache non trovata"))?;
-        let base = cache.join("novadesk").join("appunti");
+        let base = cache.join(crate::channel::DIR_NAME).join("appunti");
         std::fs::create_dir_all(&base)?;
         let meta = std::fs::symlink_metadata(&base)?;
         if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
@@ -140,7 +140,7 @@ fn paste_base() -> std::io::Result<PathBuf> {
     #[cfg(not(target_os = "linux"))]
     {
         // %TEMP% is already per user on Windows
-        let base = std::env::temp_dir().join("novadesk-appunti");
+        let base = std::env::temp_dir().join(format!("{}-appunti", crate::channel::DIR_NAME));
         std::fs::create_dir_all(&base)?;
         Ok(base)
     }

@@ -87,6 +87,8 @@ pub enum Outgoing {
     Patch(Vec<u8>),
     /// Changed areas to stretch over the picture (see `pack_stretched`; dropped like a frame).
     Stretched(Vec<u8>),
+    /// H.264 access unit (see `video::VideoFrame::pack`; dropped like a frame).
+    Video(Vec<u8>),
     /// File content: transfer id + bytes (see transfer.rs).
     File(Vec<u8>),
 }
@@ -306,7 +308,7 @@ pub(crate) fn state_with_settings(settings: Settings) -> Arc<AppState> {
             device_id,
             password,
             host_ip: ip,
-            port: 7860,
+            port: crate::channel::DEFAULT_PORT,
             allow_mouse_keyboard: true,
             allow_clipboard: true,
             allow_file_transfer: true,
@@ -441,6 +443,14 @@ async fn handle_ws(
 /// capped the stream at ~40 fps; three reach the capture rate. Measured on
 /// Linux with the ack delayed 30 ms: 29 fps with two, 45 with three.
 const MAX_IN_FLIGHT: usize = 3;
+/// The same for the video stream: its frames are small, so on a link with a long
+/// round trip (a relay) more of them can travel at once without piling up.
+const VIDEO_IN_FLIGHT: usize = 6;
+/// The lowest acknowledge time of the last one or two such periods is the link's own
+/// delay (round trip, decoding): only what goes beyond it is frames waiting in a queue.
+/// Long, so that a link that stays saturated for a while does not pass its queue off
+/// as its own delay (which reopened the window and made the picture heavier again).
+const BASE_DELAY_PERIOD: Duration = Duration::from_secs(30);
 /// Viewers that stop acknowledging (or never do) get frames again after this long.
 /// Long enough for a frame to cross a slow relay: sending more before it arrives
 /// only piles frames up in the connection (it was 500 ms, and over the Internet the
@@ -466,10 +476,14 @@ const BLOCKED_VIEWER_TIMEOUT: Duration = Duration::from_secs(15);
 /// A frame that takes longer than this to be acknowledged means the link cannot
 /// carry the stream as it is (a relay, a slow uplink): the picture gets lighter.
 const SLOW_FRAME: Duration = Duration::from_millis(500);
-/// Smoothed acknowledge time under which the link is doing well.
+/// Smoothed queueing time (acknowledge time beyond the link's own delay) under which
+/// the link is doing well.
 const FAST_FRAME_MS: f32 = 120.0;
-/// Above this smoothed time only two frames travel at once, above twice this only one:
-/// frames queued on a slow link are just delay, and everything else waits behind them.
+/// Above this smoothed queueing time only two frames travel at once, above twice this
+/// only one: frames queued on a slow link are just delay, and everything else waits
+/// behind them. The link's own delay does not count: with ~240 ms of round trip
+/// through a relay, counting it held the stream at one frame per round trip (~3 fps)
+/// while the link carried a tenth of what it could.
 const BUSY_FRAME_MS: f32 = 120.0;
 /// Shortest time between two steps towards a lighter picture.
 const LIGHTER_EVERY: Duration = Duration::from_secs(1);
@@ -491,6 +505,80 @@ const LIGHT_SHARE: f32 = 0.1;
 /// Quality (JPEG, 1-100) and scale of a picture.
 type Picture = (u8, f32);
 
+/// A frame being encoded: what goes to the viewer and whether its acknowledge
+/// measures the link.
+type EncodeTask = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Result<(Encoded, Option<Rect>), EncodeError>, bool), String>> + Send>>;
+
+/// JPEG encoding on the blocking pool (several frames at once).
+fn blocking_task(job: impl FnOnce() -> (Result<(Encoded, Option<Rect>), EncodeError>, bool) + Send + 'static) -> EncodeTask {
+    let handle = tokio::task::spawn_blocking(job);
+    Box::pin(async move { handle.await.map_err(|e| e.to_string()) })
+}
+
+type VideoJob = Box<dyn FnOnce(&mut crate::video::VideoEncoder) + Send>;
+
+/// The video encoder of a session, on its own thread: frames are encoded one at a
+/// time in the order they were handed over (each depends on the one before).
+struct VideoWorker {
+    jobs: std::sync::mpsc::Sender<VideoJob>,
+}
+
+impl VideoWorker {
+    fn start(bitrate_kbps: u32) -> Self {
+        let (jobs, queue) = std::sync::mpsc::channel::<VideoJob>();
+        // Ends when the session drops the sender
+        let _ = std::thread::Builder::new().name("novadesk-video".into()).spawn(move || {
+            let mut encoder = crate::video::VideoEncoder::new(bitrate_kbps);
+            for job in queue {
+                job(&mut encoder);
+            }
+        });
+        Self { jobs }
+    }
+
+    fn encode(&self, job: impl FnOnce(&mut crate::video::VideoEncoder) -> (Result<(Encoded, Option<Rect>), EncodeError>, bool) + Send + 'static) -> EncodeTask {
+        let (done, result) = tokio::sync::oneshot::channel();
+        let sent = self.jobs.send(Box::new(move |encoder| {
+            let _ = done.send(job(encoder));
+        }));
+        Box::pin(async move {
+            sent.map_err(|_| "encoder video terminato".to_string())?;
+            result.await.map_err(|_| "encoder video terminato".to_string())
+        })
+    }
+}
+
+/// A `KIND_VIDEO` payload that starts a new picture from scratch.
+fn is_key_frame(payload: &[u8]) -> bool {
+    payload.first().is_some_and(|flags| flags & 1 != 0)
+}
+
+/// Encoding errors in a row after which a session gives up video for JPEG pictures.
+const MAX_VIDEO_FAILURES: u32 = 3;
+
+/// Counts a video encoding error; at `MAX_VIDEO_FAILURES` in a row the session goes
+/// back to JPEG pictures, which every viewer can draw.
+fn video_failed(failures: &mut u32, settings: &StreamSettings, error: &str) {
+    *failures += 1;
+    eprintln!("⚠️ [NovaDesk Stream] Errore codifica video: {}", error);
+    if *failures >= MAX_VIDEO_FAILURES {
+        eprintln!("⚠️ [NovaDesk Stream] Video non disponibile per questa sessione: immagini JPEG");
+        settings.video.store(false, Ordering::Release);
+        settings.version.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Share of the video bitrate left at each step of `LINK_STEPS`.
+const VIDEO_STEPS: [f32; LINK_STEPS.len()] = [1.0, 0.6, 0.4, 0.25, 0.15];
+
+/// Target of the H.264 stream (kbit/s) for a profile at a step of the link. "Alta"
+/// (quality 85, full size) gets 8.5 Mbit/s, the lowest step of "Auto" ~1.3 (~160 KB/s,
+/// still sharp text on measured desktop scenes); smaller pictures need fewer bits.
+fn video_bitrate((quality, scale): Picture, step: usize) -> u32 {
+    let full = quality as f32 * 100.0 * scale * scale;
+    (full * VIDEO_STEPS[step.min(VIDEO_STEPS.len() - 1)]) as u32
+}
+
 /// `picture` lowered by a step of `LINK_STEPS`, never above what was asked for.
 fn lowered(step: usize, (quality, scale): Picture) -> Picture {
     let (q, s) = LINK_STEPS[step.min(LINK_STEPS.len() - 1)];
@@ -507,6 +595,10 @@ struct LinkState {
     sent: std::collections::VecDeque<Option<Instant>>,
     /// Smoothed time from handing a frame over to its acknowledge.
     delay_ms: f32,
+    /// Lowest acknowledge time of the current and of the previous `BASE_DELAY_PERIOD`:
+    /// the link's own delay. `f32::INFINITY`: no sample.
+    base_ms: (f32, f32),
+    base_since: Instant,
     /// Index in `LINK_STEPS`.
     step: usize,
     changed: Instant,
@@ -521,6 +613,8 @@ impl LinkState {
         Self {
             sent: Default::default(),
             delay_ms: 0.0,
+            base_ms: (f32::INFINITY, f32::INFINITY),
+            base_since: now,
             step: 0,
             changed: now,
             got_heavier: false,
@@ -533,9 +627,15 @@ impl LinkState {
     fn record(&mut self, sample: Duration, now: Instant) {
         let ms = sample.as_secs_f32() * 1000.0;
         self.delay_ms = if self.delay_ms == 0.0 { ms } else { self.delay_ms * 0.7 + ms * 0.3 };
-        if sample > SLOW_FRAME {
+        if now.duration_since(self.base_since) >= BASE_DELAY_PERIOD {
+            self.base_ms = (f32::INFINITY, self.base_ms.0);
+            self.base_since = now;
+        }
+        self.base_ms.0 = self.base_ms.0.min(ms);
+        let base = self.base_ms.0.min(self.base_ms.1);
+        if ms - base > SLOW_FRAME.as_secs_f32() * 1000.0 {
             self.lighter(now);
-        } else if self.delay_ms < FAST_FRAME_MS {
+        } else if self.queue_ms() < FAST_FRAME_MS {
             let since = *self.good_since.get_or_insert(now);
             if self.step > 0 && now.duration_since(since) >= self.heavier_after {
                 self.step -= 1;
@@ -563,14 +663,21 @@ impl LinkState {
         self.changed = now;
     }
 
-    /// Frames that may travel at once.
-    fn window(&self) -> usize {
-        if self.delay_ms > BUSY_FRAME_MS * 2.0 {
+    /// Smoothed time frames spend waiting in a queue somewhere on the link.
+    fn queue_ms(&self) -> f32 {
+        let base = self.base_ms.0.min(self.base_ms.1);
+        if base.is_finite() { (self.delay_ms - base).max(0.0) } else { self.delay_ms }
+    }
+
+    /// Frames that may travel at once, at most `max`.
+    fn window(&self, max: usize) -> usize {
+        let queue = self.queue_ms();
+        if queue > BUSY_FRAME_MS * 2.0 {
             1
-        } else if self.delay_ms > BUSY_FRAME_MS {
-            2
+        } else if queue > BUSY_FRAME_MS {
+            2.min(max)
         } else {
-            MAX_IN_FLIGHT
+            max
         }
     }
 }
@@ -579,13 +686,25 @@ impl LinkState {
 /// measures the link: on a slow one fewer frames travel at once and they get lighter.
 struct FlowControl {
     in_flight: AtomicUsize,
+    /// Most frames that may travel at once (`MAX_IN_FLIGHT`, or `VIDEO_IN_FLIGHT`).
+    max_in_flight: AtomicUsize,
     notify: Notify,
     link: Mutex<LinkState>,
 }
 
 impl FlowControl {
     fn new() -> Self {
-        Self { in_flight: AtomicUsize::new(0), notify: Notify::new(), link: Mutex::new(LinkState::new(Instant::now())) }
+        Self {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(MAX_IN_FLIGHT),
+            notify: Notify::new(),
+            link: Mutex::new(LinkState::new(Instant::now())),
+        }
+    }
+
+    /// The stream is video (small frames) or JPEG pictures.
+    fn set_video(&self, video: bool) {
+        self.max_in_flight.store(if video { VIDEO_IN_FLIGHT } else { MAX_IN_FLIGHT }, Ordering::Release);
     }
 
     /// A frame was handed to the connection. `measured`: its acknowledge time tells
@@ -639,7 +758,7 @@ impl FlowControl {
     /// still being encoded as already in flight.
     async fn wait_slot(&self, reserved: usize) {
         loop {
-            let window = self.link.lock().unwrap().window();
+            let window = self.link.lock().unwrap().window(self.max_in_flight.load(Ordering::Acquire));
             if self.in_flight.load(Ordering::Acquire) + reserved.min(window - 1) < window {
                 return;
             }
@@ -671,6 +790,10 @@ struct StreamSettings {
     stretch: AtomicBool,
     /// "Auto" profile: the link may lower the picture as much as it needs.
     adaptive: AtomicBool,
+    /// The viewer decodes H.264 (`KIND_VIDEO`): the screen goes as a video stream.
+    video: AtomicBool,
+    /// The viewer lost track of the video stream and waits for a key frame.
+    keyframe: AtomicBool,
     version: AtomicU32,
 }
 
@@ -683,6 +806,7 @@ struct QualityUpdate {
     patches: Option<bool>,
     stretch: Option<bool>,
     adaptive: Option<bool>,
+    video: Option<bool>,
 }
 
 impl StreamSettings {
@@ -694,6 +818,8 @@ impl StreamSettings {
             patches: AtomicBool::new(false),
             stretch: AtomicBool::new(false),
             adaptive: AtomicBool::new(false),
+            video: AtomicBool::new(false),
+            keyframe: AtomicBool::new(false),
             version: AtomicU32::new(0),
         }
     }
@@ -722,7 +848,19 @@ impl StreamSettings {
         self.adaptive.load(Ordering::Relaxed)
     }
 
-    fn update(&self, QualityUpdate { quality, scale, cursor, patches, stretch, adaptive }: QualityUpdate) {
+    fn video(&self) -> bool {
+        self.video.load(Ordering::Relaxed)
+    }
+
+    /// Whether the viewer asked for a key frame since the last call.
+    fn take_keyframe(&self) -> bool {
+        self.keyframe.swap(false, Ordering::AcqRel)
+    }
+
+    fn update(&self, QualityUpdate { quality, scale, cursor, patches, stretch, adaptive, video }: QualityUpdate) {
+        if let Some(v) = video {
+            self.video.store(v, Ordering::Relaxed);
+        }
         if let Some(p) = patches {
             self.patches.store(p, Ordering::Relaxed);
         }
@@ -932,6 +1070,10 @@ pub async fn handle_session(
                 },
                 Outgoing::Stretched(patches) => match cipher.as_mut() {
                     Some(c) => Message::Binary(c.seal(secure::KIND_STRETCH, &patches).into()),
+                    None => continue,
+                },
+                Outgoing::Video(payload) => match cipher.as_mut() {
+                    Some(c) => Message::Binary(c.seal(secure::KIND_VIDEO, &payload).into()),
                     None => continue,
                 },
                 Outgoing::File(payload) => match cipher.as_mut() {
@@ -1385,6 +1527,7 @@ fn handle_viewer_command(
     let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match msg_type {
         "ack" | "frame_ack" => flow.ack(),
+        "keyframe" => settings.keyframe.store(true, Ordering::Release),
         "clipboard" => {
             if let (Some(clip), Some(text)) = (clipboard, val.get("text").and_then(|v| v.as_str()))
                 && state.config.read().unwrap().allow_clipboard
@@ -1403,6 +1546,10 @@ fn handle_viewer_command(
                 patches: flag("patches"),
                 stretch: flag("stretch"),
                 adaptive: flag("adaptive"),
+                // Codecs the viewer decodes, besides JPEG
+                video: val.get("video").and_then(|v| v.as_array()).map(|codecs| {
+                    codecs.iter().any(|c| c.as_str() == Some(crate::video::CODEC_H264))
+                }),
             });
         }
         _ => {
@@ -1604,11 +1751,20 @@ async fn run_streamer(
     // Frames being encoded, in capture order. JPEG encoding is the slowest step
     // (20-35 ms per 1080p frame on one core), so several frames encode in parallel.
     // Each with whether its acknowledge time measures the link.
-    let mut encoding = FuturesOrdered::new();
+    let mut encoding: FuturesOrdered<EncodeTask> = FuturesOrdered::new();
     let max_encoders = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 3));
+    // Viewers that decode H.264 get a video stream: one encoder, one frame at a time
+    // in capture order (each frame depends on the one before), on its own thread
+    // while the next frame is captured
+    let video_worker = VideoWorker::start(video_bitrate(settings.get(), 0));
+    let mut video_failures = 0;
 
     loop {
         let pending = encoding.len();
+        // Until Cisco's library is there, viewers that asked for video get JPEG pictures
+        let video = settings.video() && crate::video::available();
+        flow.set_video(video);
+        let encoders = if video { 2 } else { max_encoders };
         tokio::select! {
             biased;
             _ = stopped(&mut stop_rx) => break,
@@ -1622,6 +1778,10 @@ async fn run_streamer(
                     let out = match encoded {
                         Encoded::Patches(bytes) => Outgoing::Patch(bytes),
                         Encoded::Stretched(bytes) => Outgoing::Stretched(bytes),
+                        Encoded::Video(bytes) => {
+                            video_failures = 0;
+                            Outgoing::Video(bytes)
+                        }
                         Encoded::Full(bytes) => {
                             // The whole picture, sharp
                             left_light = None;
@@ -1637,7 +1797,12 @@ async fn run_streamer(
                     last_sent = Instant::now();
                 }
                 Ok((Err(e), _)) => {
-                    eprintln!("⚠️ [NovaDesk Stream] Errore codifica frame: {}", e);
+                    let e: EncodeError = e;
+                    if video {
+                        video_failed(&mut video_failures, &settings, &e.to_string());
+                    } else {
+                        eprintln!("⚠️ [NovaDesk Stream] Errore codifica frame: {}", e);
+                    }
                     // The viewer misses this frame: the next one cannot be a difference from it
                     lost_frame = true;
                 }
@@ -1647,7 +1812,7 @@ async fn run_streamer(
                 }
             },
             // Frames still encoding count against the viewer's in-flight budget
-            _ = flow.wait_slot(pending.saturating_sub(1)), if pending < max_encoders => {
+            _ = flow.wait_slot(pending.saturating_sub(1)), if pending < encoders => {
                 let wait = MIN_CAPTURE_INTERVAL.saturating_sub(last_capture.elapsed());
                 if !wait.is_zero() {
                     tokio::time::sleep(wait).await;
@@ -1659,12 +1824,21 @@ async fn run_streamer(
                 // Viewers that stretch keep their profile's picture and get only large
                 // changes lighter; for the others the link lowers the whole picture
                 let stretch = settings.stretch();
-                let (sharp, light) = if stretch {
+                // Video keeps the profile's picture: the link lowers its bitrate instead
+                let (sharp, light) = if video {
+                    (settings.get(), None)
+                } else if stretch {
                     (settings.get(), flow.light(settings.get(), settings.adaptive()))
                 } else {
                     (flow.tuned(settings.get()), None)
                 };
-                if version != seen_version || sharp != seen_sharp || std::mem::take(&mut lost_frame) {
+                let lost = std::mem::take(&mut lost_frame);
+                // The viewer cannot decode what comes next without a key frame
+                let want_key = video && (settings.take_keyframe() || lost);
+                if want_key {
+                    src.whole_frame();
+                }
+                if version != seen_version || sharp != seen_sharp || lost {
                     // New quality or size: a whole frame, even if the screen did not change
                     seen_version = version;
                     seen_sharp = sharp;
@@ -1702,16 +1876,36 @@ async fn run_streamer(
                         }
                         // Screen unchanged since the last frame: nothing to send
                         if let Some(frame) = frame {
-                            // Whole pictures sent on purpose are heavy by design: they do not measure the link
-                            let measured = !stretch || frame.changed.is_some();
-                            encoding.push_back(tokio::task::spawn_blocking(move || (frame.encode(sharp, light), measured)));
+                            if video {
+                                let step = if settings.adaptive() { flow.step() } else { flow.step().min(MANUAL_STEPS) };
+                                let bitrate = video_bitrate(sharp, step);
+                                encoding.push_back(video_worker.encode(move |encoder| {
+                                    encoder.set_bitrate(bitrate);
+                                    if want_key {
+                                        encoder.request_keyframe();
+                                    }
+                                    let encoded = frame.encode_video(sharp.1, encoder);
+                                    // Key frames are heavy by design, like whole JPEG pictures:
+                                    // measured, one would step down, which starts a new encoder,
+                                    // which sends another key frame
+                                    let key = matches!(&encoded, Ok((Encoded::Video(bytes), _)) if is_key_frame(bytes));
+                                    (encoded, !key)
+                                }));
+                            } else {
+                                // Whole pictures sent on purpose are heavy by design: they do not measure the link
+                                let measured = !stretch || frame.changed.is_some();
+                                encoding.push_back(blocking_task(move || (frame.encode(sharp, light), measured)));
+                            }
+                        } else if want_key {
+                            // Nothing captured this time: still owed
+                            settings.keyframe.store(true, Ordering::Release);
                         }
                         if let Some(area) = left_light.filter(|_| !busy && pending == 0 && last_busy.elapsed() >= REFINE_AFTER)
                             && let Some(frame) = source.as_ref().and_then(|src| src.previous.clone())
                         {
                             // Calm again: what went lighter, sharp, from the frame the viewer has
                             left_light = None;
-                            encoding.push_back(tokio::task::spawn_blocking(move || (frame.encode_area(sharp, area), false)));
+                            encoding.push_back(blocking_task(move || (frame.encode_area(sharp, area), false)));
                         }
                     }
                     Ok(Err(e)) => {
@@ -1761,10 +1955,33 @@ async fn run_wayland_stream(
 
     // The viewer's profile and how much the link lowers it
     let mut seen = (settings.version(), flow.step());
+    let mut video = WaylandVideo::default();
+    let mut video_failures = 0;
     loop {
         tokio::select! {
             _ = flow.wait_slot(0) => {}
             _ = stopped(stop_rx) => break,
+        }
+
+        let wants_video = settings.video() && crate::video::available();
+        stream.set_video(wants_video);
+        flow.set_video(wants_video);
+        if wants_video {
+            let Some(slot) = stream.raw_frames() else { break };
+            match video.next(slot, settings, flow, stop_rx).await {
+                Some(Ok(Some(payload))) => {
+                    video_failures = 0;
+                    // Key frames are heavy by design: they do not measure the link
+                    flow.sent(!is_key_frame(&payload));
+                    if out_tx.send(Outgoing::Video(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(None)) => {}
+                Some(Err(e)) => video_failed(&mut video_failures, settings, &e),
+                None => break,
+            }
+            continue;
         }
 
         let current = (settings.version(), flow.step());
@@ -1799,6 +2016,85 @@ async fn run_wayland_stream(
     state.input.clear_linked_session(&stream_path);
     stream.stop().await;
     println!("🛑 [NovaDesk Stream] Sessione video Wayland terminata.");
+}
+
+/// Video stream of a GNOME Wayland session: frames come raw from PipeWire, with the
+/// pointer already drawn in, and only when the screen changed.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandVideo {
+    encoder: Option<crate::video::VideoEncoder>,
+    /// The last frame encoded: sent again when the viewer needs a key frame or a new
+    /// size on a still screen.
+    last: Option<crate::pwcapture::Frame>,
+    seen_version: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandVideo {
+    /// Encodes the next frame. `Some(Ok(None))`: nothing to send this time;
+    /// `None`: the capture or the session stopped.
+    async fn next(
+        &mut self,
+        slot: Arc<crate::pwcapture::FrameSlot>,
+        settings: &StreamSettings,
+        flow: &FlowControl,
+        stop_rx: &mut watch::Receiver<bool>,
+    ) -> Option<Result<Option<Vec<u8>>, String>> {
+        let version = settings.version();
+        let want_key = settings.take_keyframe();
+        // New size or bitrate on a still screen: the last frame again
+        let again = want_key || self.seen_version != Some(version);
+        let waiting = tokio::task::spawn_blocking(move || slot.take(Duration::from_millis(250)));
+        let taken = tokio::select! {
+            taken = waiting => taken.ok()?,
+            _ = stopped(stop_rx) => return None,
+        };
+        let frame = match taken? {
+            Some(frame) => frame,
+            None if again && self.last.is_some() => self.last.take().unwrap(),
+            None => {
+                if want_key {
+                    // Still owed: no frame to send it with yet
+                    settings.keyframe.store(true, Ordering::Release);
+                }
+                return Some(Ok(None));
+            }
+        };
+        self.seen_version = Some(version);
+        let sharp = settings.get();
+        let step = if settings.adaptive() { flow.step() } else { flow.step().min(MANUAL_STEPS) };
+        let bitrate = video_bitrate(sharp, step);
+        let mut encoder = self.encoder.take().unwrap_or_else(|| crate::video::VideoEncoder::new(bitrate));
+        let encoded = tokio::task::spawn_blocking(move || {
+            encoder.set_bitrate(bitrate);
+            if want_key {
+                encoder.request_keyframe();
+            }
+            let pixels = match frame.spec.format {
+                crate::pwcapture::PixelFormat::Bgrx => crate::video::Pixels::Bgra,
+                crate::pwcapture::PixelFormat::Rgbx => crate::video::Pixels::Rgba,
+            };
+            let scale = crate::video::fit_scale(frame.spec.width, frame.spec.height, sharp.1);
+            let result = compose(&frame.data, frame.spec.width, frame.spec.height, None, scale)
+                .map_err(|e| e.to_string())
+                .and_then(|(out, w, h, _)| encoder.encode(&out, w, h, pixels))
+                .map(|f| f.pack());
+            if result.is_err() {
+                // The viewer may have missed a frame of the stream
+                encoder.request_keyframe();
+            }
+            (encoder, frame, result)
+        })
+        .await;
+        let (encoder, frame, result) = match encoded {
+            Ok(done) => done,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        self.encoder = Some(encoder);
+        self.last = Some(frame);
+        Some(result.map(Some))
+    }
 }
 
 /// Classic arrow pointer: 'B' = black outline, 'W' = white fill.
@@ -2100,6 +2396,8 @@ enum Encoded {
     Patches(Vec<u8>),
     /// `pack_stretched` of the areas that changed, sent lighter than the viewer's picture.
     Stretched(Vec<u8>),
+    /// One H.264 access unit (`video::VideoFrame::pack`).
+    Video(Vec<u8>),
     /// Nothing the viewer would see changed.
     Unchanged,
 }
@@ -2144,6 +2442,18 @@ impl RawFrame {
             patches.push((r, encode_jpeg(&crop(&out, out_w, r), r.w, r.h, quality, self.order)?));
         }
         Ok((Encoded::Patches(pack_patches(&patches)), None))
+    }
+
+    /// The picture at `scale` as the next frame of the viewer's video stream.
+    fn encode_video(&self, scale: f32, encoder: &mut crate::video::VideoEncoder) -> Result<(Encoded, Option<Rect>), EncodeError> {
+        let scale = crate::video::fit_scale(self.width, self.height, scale);
+        let (out, out_w, out_h, _) = compose(&self.data, self.width, self.height, self.cursor, scale)?;
+        let pixels = match self.order {
+            PixelOrder::Rgba => crate::video::Pixels::Rgba,
+            PixelOrder::Bgra => crate::video::Pixels::Bgra,
+        };
+        let frame = encoder.encode(&out, out_w, out_h, pixels)?;
+        Ok((Encoded::Video(frame.pack()), None))
     }
 
     /// More of the screen changed than a slow link carries sharp (or all of it is sent).
@@ -2451,6 +2761,9 @@ pub async fn apply_internet_settings(state: &Arc<AppState>) -> Result<crate::int
 
 pub async fn start_server(state: Arc<AppState>) {
     let port = state.config.read().unwrap().port;
+    // Cisco's H.264 library, downloaded once: ready before the first viewer if possible
+    crate::video::set_enabled(state.settings.read().unwrap().video_codec);
+    crate::video::prepare();
     if state.settings.read().unwrap().internet_enabled {
         let state = state.clone();
         tokio::spawn(async move {
@@ -2674,15 +2987,16 @@ mod tests {
         for i in 0..50 {
             link.record(ms(30), start + ms(i * 20));
         }
-        assert_eq!((link.step, link.window()), (0, MAX_IN_FLIGHT));
+        assert_eq!((link.step, link.window(MAX_IN_FLIGHT)), (0, MAX_IN_FLIGHT));
 
-        // A relay: every frame takes 2 s, one step per second down to the lightest
+        // Frames suddenly take 2 s, for a minute: one step per second down to the lightest,
+        // and a queue that lasts is still a queue
         let mut now = start + ms(1000);
-        for _ in 0..10 {
+        for _ in 0..30 {
             now += ms(1100);
             link.record(ms(2000), now);
         }
-        assert_eq!((link.step, link.window()), (LINK_STEPS.len() - 1, 1));
+        assert_eq!((link.step, link.window(MAX_IN_FLIGHT)), (LINK_STEPS.len() - 1, 1));
 
         // Lighter frames get through quickly: heavier again only after a while
         for _ in 0..20 {
@@ -2695,13 +3009,34 @@ mod tests {
             link.record(ms(40), now);
         }
         assert_eq!(link.step, LINK_STEPS.len() - 2);
-        assert_eq!(link.window(), MAX_IN_FLIGHT);
+        assert_eq!(link.window(MAX_IN_FLIGHT), MAX_IN_FLIGHT);
 
         // Too much for the link: back down, and the next try waits twice as long
         now += ms(600);
         link.record(ms(900), now);
         assert_eq!(link.step, LINK_STEPS.len() - 1);
         assert_eq!(link.heavier_after, HEAVIER_AFTER * 2);
+    }
+
+    #[test]
+    fn long_round_trip_is_not_a_queue() {
+        let start = Instant::now();
+        let mut link = LinkState::new(start);
+        let ms = Duration::from_millis;
+        // A relay with 240 ms of round trip that carries the stream: frames keep
+        // flowing several at a time and the picture stays as it is
+        for i in 0..200 {
+            link.record(ms(240 + (i % 5) * 10), start + ms(i * 50));
+        }
+        assert_eq!((link.step, link.window(VIDEO_IN_FLIGHT)), (0, VIDEO_IN_FLIGHT));
+        // Then frames pile up behind each other: fewer at once, lighter
+        let mut now = start + ms(10_000);
+        for _ in 0..6 {
+            now += ms(300);
+            link.record(ms(900), now);
+        }
+        assert_eq!(link.window(VIDEO_IN_FLIGHT), 1);
+        assert!(link.step > 0);
     }
 
     #[test]
@@ -2735,6 +3070,9 @@ mod tests {
         std::thread::sleep(SLOW_FRAME + Duration::from_millis(50));
         flow.ack();
         assert_eq!((flow.step(), flow.in_flight.load(Ordering::Acquire)), (0, 0));
+        // A quick one gives the link's own delay; the slow one after it is a queue
+        flow.sent(true);
+        flow.ack();
         flow.sent(true);
         std::thread::sleep(SLOW_FRAME + Duration::from_millis(50));
         flow.ack();

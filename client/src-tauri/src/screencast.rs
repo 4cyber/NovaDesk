@@ -38,6 +38,9 @@ pub struct MutterScreenCastStream {
     pub height: u32,
     settings: Arc<Mutex<EncoderSettings>>,
     stop: Arc<AtomicBool>,
+    /// The viewer gets a video stream: the frames go to it raw (`raw_frames`), and the
+    /// JPEG encoder thread leaves them alone.
+    video: Arc<AtomicBool>,
     capture: Option<PipeWireCapture>,
     encoder_thread: Option<std::thread::JoinHandle<()>>,
     frame_rx: watch::Receiver<Option<Vec<u8>>>,
@@ -77,15 +80,17 @@ impl MutterScreenCastStream {
 
         let settings = Arc::new(Mutex::new(EncoderSettings { quality, scale, version: 0 }));
         let stop = Arc::new(AtomicBool::new(false));
+        let video = Arc::new(AtomicBool::new(false));
         let (frame_tx, frame_rx) = watch::channel::<Option<Vec<u8>>>(None);
         let encoder_thread = {
             let slot = capture.slot.clone();
             let settings = settings.clone();
             let stop = stop.clone();
+            let video = video.clone();
             let rt = tokio::runtime::Handle::current();
             std::thread::Builder::new()
                 .name("novadesk-encoder".into())
-                .spawn(move || run_encoder(slot, settings, stop, Arc::new(frame_tx), rt))?
+                .spawn(move || run_encoder(slot, settings, stop, video, Arc::new(frame_tx), rt))?
         };
 
         Ok(Self {
@@ -97,6 +102,7 @@ impl MutterScreenCastStream {
             height,
             settings,
             stop,
+            video,
             capture: Some(capture),
             encoder_thread: Some(encoder_thread),
             frame_rx,
@@ -181,6 +187,17 @@ impl MutterScreenCastStream {
         s.quality = quality;
         s.scale = scale;
         s.version = s.version.wrapping_add(1);
+    }
+
+    /// Switches between the JPEG stream (`next_frame`) and raw frames (`raw_frames`).
+    pub fn set_video(&self, on: bool) {
+        self.video.store(on, Ordering::Release);
+    }
+
+    /// The captured frames, packed 4 bytes per pixel with the pointer drawn in, for
+    /// the video stream (see `set_video`). `None` once the capture has stopped.
+    pub fn raw_frames(&self) -> Option<Arc<FrameSlot>> {
+        self.capture.as_ref().map(|c| c.slot.clone())
     }
 
     /// Waits for a frame that has not been returned yet (never resends duplicates).
@@ -318,6 +335,7 @@ fn run_encoder(
     slot: Arc<FrameSlot>,
     settings: Arc<Mutex<EncoderSettings>>,
     stop: Arc<AtomicBool>,
+    video: Arc<AtomicBool>,
     frame_tx: Arc<watch::Sender<Option<Vec<u8>>>>,
     rt: tokio::runtime::Handle,
 ) {
@@ -327,6 +345,15 @@ fn run_encoder(
     let mut failures = 0u32;
 
     while !stop.load(Ordering::Acquire) {
+        if video.load(Ordering::Acquire) {
+            // The video stream takes the frames itself
+            drop(encoder.take());
+            if let Some(old) = last.take() {
+                slot.recycle(old.data);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         let Some(next) = slot.take(Duration::from_millis(100)) else { break };
         let current = *settings.lock().unwrap();
         let outdated = |e: &Option<Encoder>| e.as_ref().is_some_and(|e| e.version != current.version);

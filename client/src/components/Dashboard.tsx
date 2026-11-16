@@ -14,6 +14,7 @@ import { Header } from './Header';
 import { Settings } from './Settings';
 import { ActiveSessions } from './ActiveSessions';
 import { INTERNET_PORT, parseInternetId, shortInternetId } from '../internetId';
+import { LOCAL_PORT } from '../channel';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 /** The mobile app is a viewer only: no host server, settings, updates or mDNS there. */
@@ -193,7 +194,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     }
 
     try {
-      const res = await fetch('http://127.0.0.1:7860/api/config');
+      const res = await fetch(`http://127.0.0.1:${LOCAL_PORT}/api/config`);
       if (res.ok) {
         setLocalConfig(await res.json());
         setIsServerRunning(true);
@@ -216,7 +217,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     }
 
     try {
-      const res = await fetch('http://127.0.0.1:7860/api/regenerate_password', { method: 'POST' });
+      const res = await fetch(`http://127.0.0.1:${LOCAL_PORT}/api/regenerate_password`, { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
         setLocalConfig(c => ({ ...c, password: data.password }));

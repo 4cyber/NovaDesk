@@ -45,6 +45,10 @@ impl AgentLink {
     }
 
     fn connect() -> Option<File> {
+        // The system service and its agent belong to the stable app
+        if crate::channel::BETA {
+            return None;
+        }
         let mut session = 0u32;
         unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.ok()?;
         OpenOptions::new()

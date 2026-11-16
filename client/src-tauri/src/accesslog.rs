@@ -96,7 +96,7 @@ impl AccessLog {
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("novadesk").join("access-log.json"))
+        dirs::config_dir().map(|d| d.join(crate::channel::DIR_NAME).join("access-log.json"))
     }
 
     fn push(inner: &mut Inner, entry: Entry) {
