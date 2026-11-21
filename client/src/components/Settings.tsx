@@ -36,6 +36,8 @@ interface InternetView {
   id: string | null;
   /** Relay the host is reachable through, once online. */
   relay: string | null;
+  /** NovaDesk ID that leads here over the Internet too, once published. */
+  short_id: string | null;
 }
 
 /** Windows system service (`service/` in the repo). */
@@ -207,14 +209,14 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
     }
   };
 
-  // While going online, ask again until the relay is known
+  // While going online, ask again until the relay is known and the NovaDesk ID published
   useEffect(() => {
-    if (!internet?.enabled || internet.relay) {
+    if (!internet?.enabled || (internet.relay && internet.short_id)) {
       setOnlineTries(0);
       return;
     }
     const timer = setTimeout(() => {
-      setOnlineTries(n => n + 1);
+      if (!internet.relay) setOnlineTries(n => n + 1);
       invoke<InternetView>('get_internet').then(setInternet).catch(() => {});
     }, 2000);
     return () => clearTimeout(timer);
@@ -414,7 +416,9 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                     )}
                     <p className="form-hint">
                       {internet.relay
-                        ? `In linea (relay ${new URL(internet.relay).hostname.replace(/\.$/, '')}). Comunica l'ID insieme alla password; chi si collega lo incolla nel campo dell'indirizzo.`
+                        ? internet.short_id
+                          ? `In linea (relay ${new URL(internet.relay).hostname.replace(/\.$/, '')}). Da qualsiasi rete basta l'ID NovaDesk ${internet.short_id.replace(/-/g, ' ')} con la password. L'ID Internet qui sopra fa lo stesso senza passare dal server degli ID di n0: usalo se l'ID breve non viene trovato.`
+                          : `In linea (relay ${new URL(internet.relay).hostname.replace(/\.$/, '')}). Comunica l'ID Internet insieme alla password; chi si collega lo incolla nel campo dell'indirizzo. L'ID NovaDesk breve non è ancora pubblicato.`
                         : internet.relay_url && onlineTries >= 5
                           ? `Il relay personale ${internet.relay_url} non risponde: questo PC non è raggiungibile via Internet. Controlla che sia un iroh-relay raggiungibile in https alla radice dell'indirizzo (percorsi /relay e /ping, WebSocket abilitati sul proxy), oppure svuota il campo per tornare ai relay pubblici.`
                           : 'Collegamento a Internet in corso…'}

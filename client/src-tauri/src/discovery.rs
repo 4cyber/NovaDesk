@@ -61,46 +61,49 @@ fn pick_address(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
     usable().find(|a| a.is_private()).or_else(|| usable().next())
 }
 
+/// Browses for hosts and keeps `devices` up to date, on a thread that ends when the
+/// daemon shuts down or a new browse replaces this one.
+fn listen(daemon: &ServiceDaemon, devices: Arc<Mutex<HashMap<String, LanDevice>>>, own: String) -> Result<(), String> {
+    let receiver = daemon.browse(SERVICE_TYPE).map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .name("novadesk-mdns".into())
+        .spawn(move || {
+            while let Ok(event) = receiver.recv() {
+                match event {
+                    ServiceEvent::ServiceResolved(info) => {
+                        let id = info.get_property_val_str("id").unwrap_or_default().to_string();
+                        if id.is_empty() || id == own {
+                            continue;
+                        }
+                        let addrs: Vec<Ipv4Addr> = info.get_addresses_v4().into_iter().collect();
+                        let Some(addr) = pick_address(&addrs) else { continue };
+                        let device = LanDevice {
+                            id,
+                            name: info.get_property_val_str("name").unwrap_or("PC").to_string(),
+                            host: addr.to_string(),
+                            port: info.get_port(),
+                            os: info.get_property_val_str("os").unwrap_or_default().to_string(),
+                            last_seen: now_ms(),
+                        };
+                        devices.lock().unwrap().insert(info.get_fullname().to_string(), device);
+                    }
+                    ServiceEvent::ServiceRemoved(_, fullname) => {
+                        devices.lock().unwrap().remove(&fullname);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 impl Discovery {
     /// Starts browsing; the announcement follows `visible`.
     pub fn start(own_id: &str, port: u16, visible: bool) -> Result<Self, String> {
         let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
-        let receiver = daemon.browse(SERVICE_TYPE).map_err(|e| e.to_string())?;
         let devices: Arc<Mutex<HashMap<String, LanDevice>>> = Arc::default();
-
-        let list = devices.clone();
-        let own = own_id.to_string();
-        std::thread::Builder::new()
-            .name("novadesk-mdns".into())
-            .spawn(move || {
-                // Ends when the daemon shuts down and drops the channel
-                while let Ok(event) = receiver.recv() {
-                    match event {
-                        ServiceEvent::ServiceResolved(info) => {
-                            let id = info.get_property_val_str("id").unwrap_or_default().to_string();
-                            if id.is_empty() || id == own {
-                                continue;
-                            }
-                            let addrs: Vec<Ipv4Addr> = info.get_addresses_v4().into_iter().collect();
-                            let Some(addr) = pick_address(&addrs) else { continue };
-                            let device = LanDevice {
-                                id,
-                                name: info.get_property_val_str("name").unwrap_or("PC").to_string(),
-                                host: addr.to_string(),
-                                port: info.get_port(),
-                                os: info.get_property_val_str("os").unwrap_or_default().to_string(),
-                                last_seen: now_ms(),
-                            };
-                            list.lock().unwrap().insert(info.get_fullname().to_string(), device);
-                        }
-                        ServiceEvent::ServiceRemoved(_, fullname) => {
-                            list.lock().unwrap().remove(&fullname);
-                        }
-                        _ => {}
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
+        listen(&daemon, devices.clone(), own_id.to_string())?;
 
         let discovery = Self {
             daemon,
@@ -111,6 +114,21 @@ impl Discovery {
         };
         discovery.set_visible(visible);
         Ok(discovery)
+    }
+
+    /// Only looks for hosts, never announces anything: the phone app, which is
+    /// not a host (on Android it needs the Wi-Fi multicast lock, see MainActivity.kt).
+    pub fn browse_only() -> Result<Self, String> {
+        Self::start("", 0, false)
+    }
+
+    /// Starts looking again from scratch. Queries are repeated less and less often
+    /// (up to once an hour): the phone app calls this when it comes back to the
+    /// foreground, as while in the background it missed the hosts' announcements.
+    pub fn refresh(&self) -> Result<(), String> {
+        self.devices.lock().unwrap().clear();
+        // A new browse replaces the old one, whose listener thread then ends
+        listen(&self.daemon, self.devices.clone(), self.own_id.clone())
     }
 
     /// Announces this host on the network, or withdraws the announcement.
@@ -203,5 +221,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         panic!("i due host non si sono visti");
+    }
+
+    /// The phone app: finds a host without announcing itself, and finds it again
+    /// after `refresh`. Needs a network with multicast, like the test above.
+    #[test]
+    #[ignore]
+    fn browse_only_finds_host_and_refreshes() {
+        let host = Discovery::start("333-333-333", 7903, true).unwrap();
+        let phone = Discovery::browse_only().unwrap();
+        let sees = |d: &Discovery| d.devices().iter().any(|x| x.id == "333-333-333");
+        let wait = |d: &Discovery| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline && !sees(d) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            sees(d)
+        };
+        assert!(wait(&phone), "il telefono non vede l'host");
+        // The phone is not announced (other tests' hosts may be around)
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(phone.registered.lock().unwrap().is_none());
+        assert!(host.devices().iter().all(|d| d.port != 0));
+        phone.refresh().unwrap();
+        assert!(wait(&phone), "dopo refresh il telefono non rivede l'host");
     }
 }

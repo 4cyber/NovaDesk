@@ -12,6 +12,13 @@
 //! (127.0.0.1, random port, secret token) dials the host and relays messages:
 //! `ws://127.0.0.1:<port>/iroh/<id>?t=<token>`.
 //!
+//! Short ID: the 64-character Internet ID cannot be dictated over the phone, so
+//! the host also publishes a signed record "NovaDesk ID → Internet ID" on n0's
+//! free pkarr relay (the one iroh already uses for address lookup). Its key is
+//! derived from the 9 digits with Argon2id: whoever knows the digits can read it,
+//! and also overwrite it. That only lets them make the ID point elsewhere: the
+//! PAKE (secure.rs) still stops a host that does not know the password.
+//!
 //! On the QUIC stream every message is a frame: kind byte, u32 little-endian
 //! length, payload. The viewer opens the stream with a `FRAME_OPEN` frame
 //! (QUIC streams only reach the other side once something is written).
@@ -143,6 +150,11 @@ pub fn qr_svg(id: &str) -> Result<String, String> {
 pub struct InternetHost {
     endpoint: Endpoint,
     task: tokio::task::JoinHandle<()>,
+    /// Keeps the short ID's record up to date (`publish_pointer`).
+    pointer: tokio::task::JoinHandle<()>,
+    /// The record is published: the host is reachable by its NovaDesk ID too.
+    pointer_ok: Arc<std::sync::atomic::AtomicBool>,
+    short_id: String,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -150,6 +162,8 @@ pub struct InternetStatus {
     pub id: Option<String>,
     /// Relay the host is reachable through (`None`: not online yet or offline).
     pub relay: Option<String>,
+    /// NovaDesk ID that also leads here over the Internet, once its record is published.
+    pub short_id: Option<String>,
 }
 
 impl InternetHost {
@@ -161,25 +175,36 @@ impl InternetHost {
             .bind()
             .await
             .map_err(|e| format!("Accesso via Internet non disponibile: {}", e))?;
+        let short_id = state.config.read().unwrap().device_id.clone();
         let accepting = endpoint.clone();
         let task = tokio::spawn(async move {
             while let Some(incoming) = accepting.accept().await {
                 tokio::spawn(serve_incoming(incoming, state.clone()));
             }
         });
+        let pointer_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pointer = tokio::spawn(keep_pointer(short_id.clone(), endpoint.id(), pointer_ok.clone()));
         println!("🌍 [NovaDesk] Accesso via Internet attivo, ID: {}", endpoint.id());
-        Ok(Self { endpoint, task })
+        Ok(Self { endpoint, task, pointer, pointer_ok, short_id })
     }
 
     pub fn status(&self) -> InternetStatus {
+        let published = self.pointer_ok.load(std::sync::atomic::Ordering::Acquire);
         InternetStatus {
             id: Some(self.endpoint.id().to_string()),
             relay: self.endpoint.addr().relay_urls().next().map(|u| u.to_string()),
+            short_id: published.then(|| self.short_id.clone()),
         }
     }
 
     pub async fn stop(self) {
         self.task.abort();
+        self.pointer.abort();
+        // The NovaDesk ID stops leading here (best effort: offline, the record stays
+        // and points to an endpoint that no longer answers)
+        if let Err(e) = publish_pointer(&self.short_id, None).await {
+            eprintln!("⚠️ [NovaDesk] ID breve non ritirato: {}", e);
+        }
         self.endpoint.close().await;
         println!("🌍 [NovaDesk] Accesso via Internet disattivato");
     }
@@ -226,6 +251,115 @@ async fn serve_incoming(incoming: iroh::endpoint::Incoming, state: Arc<AppState>
     let label = format!("Internet · {}", remote.fmt_short());
     crate::server::handle_session(sink, stream, state, limit_address(&remote), Some(label)).await;
     conn.close(0u32.into(), b"fine");
+}
+
+// ---------------------------------------------------------------- short ID
+
+/// n0's pkarr relay: free, and already used by iroh to look endpoints up.
+const POINTER_RELAY: &str = "https://dns.iroh.link/pkarr";
+/// DNS name of the record, inside the zone of the derived key.
+const POINTER_NAME: &str = "_novadesk";
+/// Records get dropped when not refreshed: iroh republishes its own every 5 minutes too.
+const POINTER_REPUBLISH: Duration = Duration::from_secs(5 * 60);
+/// After a failed publish (offline, relay down).
+const POINTER_RETRY: Duration = Duration::from_secs(30);
+const POINTER_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `213-483-503` from the 9 digits however they are written, or `None`.
+pub fn normalize_short_id(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    (digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("{}-{}-{}", &digits[0..3], &digits[3..6], &digits[6..9]))
+}
+
+/// Key of the record for a NovaDesk ID. Argon2id makes it slow to compute (~0.1 s):
+/// trying every ID to list the PCs online would take years of CPU time.
+fn pointer_key(short_id: &str) -> Result<SecretKey, String> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let digits: String = short_id.chars().filter(|c| c.is_ascii_digit()).collect();
+    let params = Params::new(32 * 1024, 3, 1, Some(32)).map_err(|e| e.to_string())?;
+    let mut seed = [0u8; 32];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(digits.as_bytes(), b"NovaDesk short ID pointer v1", &mut seed)
+        .map_err(|e| e.to_string())?;
+    Ok(SecretKey::from_bytes(&seed))
+}
+
+async fn pointer_key_async(short_id: &str) -> Result<SecretKey, String> {
+    let short_id = short_id.to_string();
+    tokio::task::spawn_blocking(move || pointer_key(&short_id)).await.map_err(|e| e.to_string())?
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    // reqwest comes without a TLS crypto provider here (see video.rs)
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder().timeout(POINTER_TIMEOUT).build().map_err(|e| e.to_string())
+}
+
+fn pointer_url(key: &iroh::PublicKey) -> String {
+    format!("{}/{}", POINTER_RELAY, key.to_z32())
+}
+
+/// Points `short_id` to `target`, or to nothing (Internet access turned off).
+async fn publish_pointer(short_id: &str, target: Option<EndpointId>) -> Result<(), String> {
+    let key = pointer_key_async(short_id).await?;
+    let value = format!("id={}", target.map(|t| t.to_string()).unwrap_or_default());
+    let packet = iroh_dns::pkarr::SignedPacket::from_txt_strings(&key, POINTER_NAME, [value], 30)
+        .map_err(|e| e.to_string())?;
+    let response = http_client()?
+        .put(pointer_url(&key.public()))
+        .body(packet.to_relay_payload())
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("il server degli ID ha risposto {}", response.status()));
+    }
+    Ok(())
+}
+
+/// Keeps the record of `short_id` pointing to `target` while the host is online.
+async fn keep_pointer(short_id: String, target: EndpointId, ok: Arc<std::sync::atomic::AtomicBool>) {
+    loop {
+        let result = publish_pointer(&short_id, Some(target)).await;
+        ok.store(result.is_ok(), std::sync::atomic::Ordering::Release);
+        let wait = match result {
+            Ok(()) => POINTER_REPUBLISH,
+            Err(e) => {
+                eprintln!("⚠️ [NovaDesk] ID breve non pubblicato: {}", e);
+                POINTER_RETRY
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Internet ID (64 hex characters) the NovaDesk ID `short_id` currently points to.
+pub async fn resolve_short_id(short_id: &str) -> Result<String, String> {
+    let short_id = normalize_short_id(short_id).ok_or("ID NovaDesk non valido: sono 9 cifre")?;
+    let not_online = || format!("Nessun PC con ID {} è raggiungibile via Internet adesso: deve essere acceso, con NovaDesk aperto e l'accesso via Internet attivo", short_id);
+    let key = pointer_key_async(&short_id).await?.public();
+    let response = http_client()?
+        .get(pointer_url(&key))
+        .send()
+        .await
+        .map_err(|_| "Server degli ID non raggiungibile: controlla la connessione a Internet".to_string())?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(not_online());
+    }
+    if !response.status().is_success() {
+        return Err(format!("Il server degli ID ha risposto {}", response.status()));
+    }
+    let payload = response.bytes().await.map_err(|e| e.to_string())?;
+    // Signed with the key of these 9 digits, or rejected
+    let packet = iroh_dns::pkarr::SignedPacket::from_relay_payload(&key, &payload)
+        .map_err(|_| "Risposta del server degli ID non valida".to_string())?;
+    packet
+        .txt_records(POINTER_NAME)
+        .iter()
+        .find_map(|v| v.strip_prefix("id=")?.trim().parse::<EndpointId>().ok())
+        .map(|id| id.to_string())
+        .ok_or_else(not_online)
 }
 
 // ---------------------------------------------------------------- viewer side
@@ -383,6 +517,43 @@ async fn bridge(socket: WebSocket, id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_id_forms() {
+        assert_eq!(normalize_short_id("213 483 503").as_deref(), Some("213-483-503"));
+        assert_eq!(normalize_short_id(" 213-483-503 ").as_deref(), Some("213-483-503"));
+        assert_eq!(normalize_short_id("213483503").as_deref(), Some("213-483-503"));
+        assert_eq!(normalize_short_id("21348350"), None);
+        assert_eq!(normalize_short_id("192.168.1.5"), None);
+        assert_eq!(normalize_short_id("21a483503"), None);
+        // The same digits however written give the same key, other digits another one
+        let a = pointer_key("213-483-503").unwrap().public();
+        assert_eq!(a, pointer_key("213483503").unwrap().public());
+        assert_ne!(a, pointer_key("213-483-504").unwrap().public());
+    }
+
+    /// Publishes a record on n0's pkarr relay and reads it back, then withdraws it.
+    /// Needs Internet: `cargo test --lib internet::tests::short_id_roundtrip -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn short_id_roundtrip() {
+        // A random ID, so that runs do not step on each other or on real PCs
+        let short = normalize_short_id(&format!("9{:08}", rand::rng().random_range(0..100_000_000u32))).unwrap();
+        let target = SecretKey::generate().public();
+        let started = std::time::Instant::now();
+        publish_pointer(&short, Some(target)).await.unwrap();
+        println!("pubblicato {} in {:?}", short, started.elapsed());
+        let started = std::time::Instant::now();
+        assert_eq!(resolve_short_id(&short).await.unwrap(), target.to_string());
+        println!("risolto in {:?}", started.elapsed());
+        publish_pointer(&short, None).await.unwrap();
+        let err = resolve_short_id(&short).await.unwrap_err();
+        println!("dopo il ritiro: {}", err);
+        assert!(err.contains("Nessun PC"));
+        // Never published at all
+        let unknown = normalize_short_id("999999999").unwrap();
+        println!("mai pubblicato: {:?}", resolve_short_id(&unknown).await);
+    }
 
     /// Whole path over the real Internet: host endpoint, viewer proxy, PAKE.
     /// Needs network access (n0 address lookup and relays): run by hand with

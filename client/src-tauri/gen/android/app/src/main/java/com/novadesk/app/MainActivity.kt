@@ -1,6 +1,8 @@
 package com.novadesk.app
 
+import android.content.Context
 import android.content.res.Configuration
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.view.View
 import androidx.activity.enableEdgeToEdge
@@ -8,6 +10,27 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
+  /** Wi-Fi drops multicast packets unless an app holds this lock: without it the
+   *  mDNS answers of the PCs never reach discovery.rs ("Nella tua rete"). Held only
+   *  while the app is in the foreground, as it costs some battery. */
+  private var multicastLock: WifiManager.MulticastLock? = null
+
+  override fun onResume() {
+    super.onResume()
+    if (multicastLock == null) {
+      val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+      multicastLock = wifi?.createMulticastLock("novadesk-mdns")?.apply {
+        setReferenceCounted(false)
+      }
+    }
+    multicastLock?.acquire()
+  }
+
+  override fun onPause() {
+    multicastLock?.release()
+    super.onPause()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)

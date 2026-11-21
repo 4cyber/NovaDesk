@@ -184,6 +184,15 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 2. **Blocco di mouse e tastiera su Windows**: non funziona affatto. Il codice (`inputblock.rs`) sembra corretto; da capire il sintomo: il pulsante si attiva? compare la scritta in alto sul PC remoto? arriva un errore? Va verificato anche che l'host avesse davvero la versione con il blocco: l'aggiornamento automatico non funziona finché il repo è privato, e un host 1.0.5 ignora la richiesta in silenzio.
 3. **Massimo ~40 fps in modalità Bilanciata (Windows ↔ Windows)**: causa trovata e corretta il 28/10, vedi `pre-commit.md`.
 
+### ✅ Versione 1.0.13 (21/11/2026)
+Dettagli nei messaggi di commit (16/11 e 21/11).
+- **Video H.264 via Internet** con OpenH264 di Cisco scaricato a runtime, riserva JPEG, controllo di flusso che ignora il ritardo fisso della linea. Provato il 21/11 su un host Windows vero (OneXPlayer 1S) via hotspot e relay: 54 fps a 175 KB/s con 12 fotogrammi in viaggio (prima 6: 34 fps).
+- **ID breve**: l'ID NovaDesk a 9 cifre punta all'ID Internet tramite un record firmato sul relay pkarr gratuito di n0 (chiave ricavata dalle cifre con Argon2id). Chi conosce le cifre può sovrascrivere il puntatore, ma il PAKE ferma un host falso.
+- **Rubrica per ID**: i PC salvati seguono il loro ID NovaDesk quando cambia l'IP.
+- **Android**: "Nella tua rete" con mDNS e `MulticastLock`.
+- **Installer Windows**: il servizio sopravvive all'aggiornamento a mano ("disinstalla prima").
+- **Da provare dal vivo** (lunedì 23/11): viewer vero Windows e Android sul video H.264 (a schermo fermo un carattere digitato deve comparire subito), collegamento con le 9 cifre da un'altra rete, rubrica dopo un cambio di IP, servizio dopo un aggiornamento a mano, "Nella tua rete" sul telefono.
+
 ### ✅ Versione 1.0.12 (11/11/2026, su `beta`)
 Dalle prove dell'11/11 con la 1.0.11 (per il resto tutto bene, Internet molto più veloce e utilizzabile).
 - **Qualità via Internet troppo bassa anche in "Alta"**: l'host abbassava qualità *e* scala di tutta l'immagine a gradini (`LINK_STEPS`, fino a ×0,45 e ×0,42) qualunque profilo fosse scelto. Ora il viewer chiede `set_quality { stretch: true }` e l'host tiene l'immagine al profilo scelto: solo i cambiamenti oltre il 10% dello schermo (`LIGHT_SHARE`) vanno più leggeri, come zone più piccole che il viewer allarga sopra la sua immagine (`RawFrame::encode_light`, `pack_stretched`, messaggio cifrato `KIND_STRETCH = 4`); i cambiamenti piccoli restano nitidi. Quando per 400 ms (`REFINE_AFTER`) non si muove più nulla di grande, la zona rimasta leggera viene rimandata nitida dal fotogramma che il viewer ha già (`encode_area`). I profili scelti a mano scendono al massimo di 2 gradini (`MANUAL_STEPS`).

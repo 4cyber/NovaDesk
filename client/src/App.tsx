@@ -5,7 +5,7 @@ import { RemoteViewer } from './components/RemoteViewer';
 import { Toast, ToastProps } from './components/Toast';
 import { AccessRequestDialog } from './components/AccessRequestDialog';
 import type { SavedCredential } from './secure/channel';
-import { loadDevices, rememberCredential, rememberInternetId } from './devices';
+import { loadDevices, rememberCredential, rememberDeviceId, rememberInternetId } from './devices';
 import { INTERNET_PORT, internetSocketUrl } from './internetId';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -101,6 +101,11 @@ export function App() {
             if (activeSession.port !== INTERNET_PORT && rememberInternetId(activeSession.host, activeSession.port, id)) {
               showToast('ID Internet di questo PC salvato: fuori dalla rete locale NovaDesk si collegherà da solo via Internet', 'info');
             }
+          }}
+          onDeviceId={id => {
+            // Kept with the saved PC: found again on the LAN when its IP changes
+            const r = activeSession.record ?? activeSession;
+            rememberDeviceId(r.host, r.port, id);
           }}
           onUnreachable={() => {
             // A saved PC that does not answer at its address: through its Internet ID, if

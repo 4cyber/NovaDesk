@@ -10,6 +10,18 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.0.13',
+    date: '2026-11-21',
+    items: [
+      'Via Internet lo schermo arriva come video H.264: molta meno banda e molta più fluidità, soprattutto quando la connessione passa da un relay (provato: circa 54 fotogrammi al secondo contro una ventina). Il codec OpenH264 di Cisco si scarica da solo al primo uso e si può spegnere nelle Impostazioni. Serve aggiornare anche il PC remoto.',
+      'Via Internet basta l\'ID NovaDesk a 9 cifre con la password: niente più ID lungo da dettare al telefono. L\'ID lungo, il link e il QR continuano a funzionare.',
+      'Rubrica: un PC salvato resta valido anche quando il router gli cambia indirizzo IP. Viene ritrovato in rete dal suo ID, con il nome e la password salvata. In rubrica si può aggiungere un PC anche scrivendo il suo ID.',
+      'Android: i PC con NovaDesk nella stessa rete Wi-Fi compaiono da soli in "Nella tua rete".',
+      'Windows: aggiornando a mano con l\'installer, il servizio di sistema resta attivo invece di dover essere riattivato.',
+      'Via relay il ritardo fisso della linea non viene più scambiato per un intasamento: immagine più fluida anche quando si usano le immagini JPEG.',
+    ],
+  },
+  {
     version: '1.0.12',
     date: '2026-11-11',
     items: [

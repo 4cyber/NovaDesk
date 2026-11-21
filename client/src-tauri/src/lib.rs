@@ -1,6 +1,7 @@
 //! NovaDesk. On desktop the app is both host and viewer; on mobile (Android)
 //! it is a viewer only: the host side (server, screen capture, input injection,
-//! tray, autostart, updates, mDNS) is not built there.
+//! tray, autostart, updates) is not built there. It still browses the LAN for
+//! hosts (discovery.rs), without announcing itself.
 
 #[cfg(desktop)]
 pub mod accesslog;
@@ -17,7 +18,6 @@ mod localfs;
 #[cfg(mobile)]
 mod mobile;
 
-#[cfg(desktop)]
 pub mod discovery;
 #[cfg(windows)]
 pub mod dxgi;

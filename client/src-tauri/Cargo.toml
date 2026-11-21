@@ -24,6 +24,9 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# LAN discovery (discovery.rs): the phone app browses too
+mdns-sd = "0.21.6"
+gethostname = "1.1.0"
 
 # Host side and desktop integration: not built for the mobile (viewer-only) app
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
@@ -48,12 +51,12 @@ hkdf = "0.12"
 chacha20poly1305 = "0.10"
 base64 = "0.22"
 rand_core = { version = "0.6", features = ["getrandom"] }
-mdns-sd = "0.21.6"
-gethostname = "1.1.0"
 arboard = { version = "3", default-features = false }
 fast_image_resize = { version = "6.1", features = ["rayon", "only_u8x4"] }
 # Connections over the Internet (internet.rs)
 iroh = "1.4"
+# Signed record that points the 9-digit NovaDesk ID to the Internet ID (internet.rs)
+iroh-dns = "1.4"
 # H.264 stream (video.rs): Cisco's library, downloaded and loaded at run time
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 bzip2 = "0.6"

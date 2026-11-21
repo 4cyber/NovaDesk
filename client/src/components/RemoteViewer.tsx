@@ -37,6 +37,8 @@ interface RemoteViewerProps {
   onCredential?: (credential: SavedCredential | null) => void;
   /** The host's Internet ID (`null`: Internet access off), told after authentication. */
   onInternetId?: (id: string | null) => void;
+  /** The host's NovaDesk ID (hosts from 21/11 on). */
+  onDeviceId?: (id: string) => void;
   /** Nothing answers at this address. True: the app is trying another route, say nothing. */
   onUnreachable?: () => boolean;
   onDisconnect: () => void;
@@ -129,6 +131,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   credential,
   onCredential,
   onInternetId,
+  onDeviceId,
   onUnreachable,
   onDisconnect,
   onToast,
@@ -215,6 +218,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const onToastRef = useRef(onToast);
   const onInternetIdRef = useRef(onInternetId);
   onInternetIdRef.current = onInternetId;
+  const onDeviceIdRef = useRef(onDeviceId);
+  onDeviceIdRef.current = onDeviceId;
   const onUnreachableRef = useRef(onUnreachable);
   onUnreachableRef.current = onUnreachable;
   const onDisconnectRef = useRef(onDisconnect);
@@ -546,6 +551,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           if (Array.isArray(msg.monitors)) setMonitors(msg.monitors);
           // Hosts before 28/10 do not send it: nothing to change then
           if ('internet_id' in msg) onInternetIdRef.current?.(typeof msg.internet_id === 'string' ? msg.internet_id : null);
+          if (typeof msg.device_id === 'string') onDeviceIdRef.current?.(msg.device_id);
           if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
           // Only what changes on the screen, drawn over the picture already here, lighter
           // areas stretched over it, or a video stream if this viewer decodes H.264. Older

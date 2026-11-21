@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
 import type { SavedCredential } from '../secure/channel';
-import { lanReachable, loadDevices, storeDevices } from '../devices';
+import { followLanDevices, lanReachable, loadDevices, storeDevices } from '../devices';
 import { Header } from './Header';
 import { Settings } from './Settings';
 import { ActiveSessions } from './ActiveSessions';
@@ -141,11 +141,20 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const [lanDevices, setLanDevices] = useState<LanDevice[]>([]);
 
   useEffect(() => {
-    if (!DESKTOP_APP) return;
+    if (!IN_TAURI) return;
     const poll = () => invoke<LanDevice[]>('list_lan_devices').then(setLanDevices).catch(() => {});
     poll();
     const timer = setInterval(poll, LAN_POLL_INTERVAL);
-    return () => clearInterval(timer);
+    // The phone app misses the PCs' announcements while in the background: look again
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      invoke('refresh_lan_devices').then(poll, () => {});
+    };
+    if (MOBILE_APP) document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
 
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
@@ -240,6 +249,15 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     storeDevices(updated);
   };
 
+  // A saved PC that shows up on the LAN at another address (new IP from the router):
+  // the card moves there with its name, star and fixed password
+  useEffect(() => {
+    if (!lanDevices.length) return;
+    const updated = followLanDevices(loadDevices(), lanDevices);
+    if (updated) updateDevices(updated);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lanDevices]);
+
   const saveDevice = (host: string, port: number, name?: string) => {
     const id = `${host}:${port}`;
     const existing = recentDevices.find(d => d.id === id);
@@ -275,17 +293,45 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     updateDevices(recentDevices.map(d => (d.id === id ? { ...d, name: trimmed, named: true } : d)));
   };
 
-  const addDevice = (e: FormEvent) => {
+  const addDevice = async (e: FormEvent) => {
     e.preventDefault();
-    const addr = parseAddress(newAddress);
+    const raw = newAddress.trim();
+    // By NovaDesk ID: the PC on this network, or (computer app) the Internet ID it points to
+    let deviceId: string | undefined;
+    let addr: { host: string; port: number } | null;
+    if (/^\d{3}[-\s]?\d{3}[-\s]?\d{3}$/.test(raw)) {
+      deviceId = raw.replace(/\D/g, '').replace(/^(\d{3})(\d{3})(\d{3})$/, '$1-$2-$3');
+      const lan = lanDevices.find(d => d.id === deviceId);
+      if (lan) {
+        addr = { host: lan.host, port: lan.port };
+      } else if (DESKTOP_APP) {
+        try {
+          addr = { host: await invoke<string>('resolve_short_id', { id: deviceId }), port: INTERNET_PORT };
+        } catch (err) {
+          onToast(String(err), 'warning');
+          return;
+        }
+      } else {
+        onToast(`Nessun PC con ID ${raw} in questa rete: da qui si aggiunge per ID solo un PC nella stessa rete`, 'warning');
+        return;
+      }
+    } else {
+      addr = parseAddress(raw);
+    }
     if (!addr) {
-      onToast('Scrivi l\'indirizzo IP del PC (es. 192.168.1.50)', 'warning');
+      onToast('Scrivi l\'ID o l\'indirizzo IP del PC (es. 192.168.1.50)', 'warning');
       return;
     }
     const id = `${addr.host}:${addr.port}`;
-    const name = newName.trim() || `PC ${addr.host}`;
+    const name = newName.trim() || (deviceId ? `PC ${deviceId.replace(/-/g, ' ')}` : `PC ${addr.host}`);
     const existing = recentDevices.find(d => d.id === id);
-    const device: SavedDevice = { ...(existing ?? { id, ...addr }), name, named: !!newName.trim(), favorite: true };
+    const device: SavedDevice = {
+      ...(existing ?? { id, ...addr }),
+      ...(deviceId ? { deviceId } : {}),
+      name,
+      named: !!newName.trim(),
+      favorite: true,
+    };
     updateDevices([device, ...recentDevices.filter(d => d.id !== id)]);
     setAdding(false);
     setNewName('');
@@ -294,19 +340,23 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   };
 
   /** Uses the typed password, or the fixed one remembered for this device. */
-  const connectTo = async (host: string, port: number, filesOnly = false) => {
+  const connectTo = async (host: string, port: number, filesOnly = false, name?: string) => {
     const lan = lanDevices.find(d => d.host === host && d.port === port);
     const saved = recentDevices.find(d => d.id === `${host}:${port}`);
     const credential = saved?.credential;
     // Without a password the viewer asks whoever sits at that PC to accept
-    saveDevice(host, port, lan?.name);
+    saveDevice(host, port, lan?.name ?? name);
     // Its Internet ID (announced over the LAN) is only for when the address does not
     // answer: discovery alone missed PCs that were there, and they went the slow way.
     // Desktop only: the phone app has no Internet access.
-    if (DESKTOP_APP && saved?.internetId && port !== INTERNET_PORT && !lan && !(await lanReachable(host, port))) {
-      onToast('Non risponde nella rete locale: collegamento via Internet', 'info');
-      onConnect(saved.internetId, INTERNET_PORT, targetPassword, credential, { host, port }, filesOnly);
-      return;
+    if (DESKTOP_APP && (saved?.internetId || saved?.deviceId) && port !== INTERNET_PORT && !lan && !(await lanReachable(host, port))) {
+      // Its NovaDesk ID leads to its current Internet ID even if it was never saved
+      const internetId = saved.internetId ?? await invoke<string>('resolve_short_id', { id: saved.deviceId }).catch(() => null);
+      if (internetId) {
+        onToast('Non risponde nella rete locale: collegamento via Internet', 'info');
+        onConnect(internetId, INTERNET_PORT, targetPassword, credential, { host, port }, filesOnly);
+        return;
+      }
     }
     onConnect(host, port, targetPassword, credential, undefined, filesOnly);
   };
@@ -316,15 +366,42 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     submitConnect(false);
   };
 
+  const resolvingRef = useRef(false);
+
+  /** The 9-digit NovaDesk ID: the PC on this network that announces it, otherwise
+   *  the Internet ID it points to (published by the host, see internet.rs). */
+  const connectById = async (id: string, filesOnly: boolean) => {
+    const lan = lanDevices.find(d => d.id === id);
+    if (lan) {
+      connectTo(lan.host, lan.port, filesOnly);
+      return;
+    }
+    if (!DESKTOP_APP) {
+      onToast(`Nessun PC con ID ${id} in questa rete. Da qui l'ID funziona solo nella stessa rete: per gli altri usa l'indirizzo IP`, 'warning');
+      return;
+    }
+    if (resolvingRef.current) return;
+    resolvingRef.current = true;
+    onToast(`Cerco ${id.replace(/-/g, ' ')} via Internet…`, 'info');
+    try {
+      const internetId = await invoke<string>('resolve_short_id', { id });
+      connectTo(internetId, INTERNET_PORT, filesOnly, `PC ${id.replace(/-/g, ' ')}`);
+    } catch (e) {
+      onToast(String(e), 'warning');
+    } finally {
+      resolvingRef.current = false;
+    }
+  };
+
   const submitConnect = (filesOnly: boolean) => {
     const raw = targetHost.trim();
     if (!raw) {
-      onToast('Inserisci l\'indirizzo IP del computer remoto (es. 192.168.1.50)', 'warning');
+      onToast('Inserisci l\'ID o l\'indirizzo IP del computer remoto (es. 192.168.1.50)', 'warning');
       return;
     }
 
     if (/^\d{3}[-\s]?\d{3}[-\s]?\d{3}$/.test(raw)) {
-      onToast('La connessione tramite ID non è ancora disponibile: usa l\'indirizzo IP mostrato sul PC remoto', 'warning');
+      void connectById(raw.replace(/\D/g, '').replace(/^(\d{3})(\d{3})(\d{3})$/, '$1-$2-$3'), filesOnly);
       return;
     }
 
@@ -551,16 +628,16 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
 
             <section>
               <h1 className="page-title">Connetti a un computer</h1>
-              <p className="page-subtitle">Inserisci l'indirizzo e la password mostrati su NovaDesk nell'altro PC.</p>
+              <p className="page-subtitle">Inserisci l'ID (o l'indirizzo) e la password mostrati su NovaDesk nell'altro PC.</p>
 
               <div className="connect-card">
                 <form className="connect-form" onSubmit={handleSubmitConnect}>
                   <div className="input-group">
-                    <label htmlFor="target-host">Indirizzo remoto</label>
+                    <label htmlFor="target-host">ID o indirizzo</label>
                     <input
                       id="target-host"
                       className="input mono"
-                      placeholder="192.168.1.50"
+                      placeholder={DESKTOP_APP ? '213 483 503 o 192.168.1.50' : '192.168.1.50'}
                       autoComplete="off"
                       spellCheck={false}
                       value={targetHost}
@@ -601,7 +678,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
               </div>
             </section>
 
-            {DESKTOP_APP && (
+            {IN_TAURI && (
               <section>
                 <div className="section-head">
                   <h2 className="section-title">
@@ -613,7 +690,9 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                 {lanDevices.length === 0 ? (
                   <div className="lan-empty">
                     <Wifi size={15} />
-                    <span>Nessun altro PC con NovaDesk trovato in questa rete. Compaiono qui da soli quando li apri.</span>
+                    <span>{MOBILE_APP
+                      ? 'Nessun PC con NovaDesk trovato in questa rete Wi-Fi. Compaiono qui da soli quando li apri.'
+                      : 'Nessun altro PC con NovaDesk trovato in questa rete. Compaiono qui da soli quando li apri.'}</span>
                   </div>
                 ) : (
                   <div className="device-grid">
@@ -685,7 +764,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                   />
                   <input
                     className="input mono"
-                    placeholder="Indirizzo (es. 192.168.1.50)"
+                    placeholder="ID o indirizzo (es. 213 483 503)"
                     value={newAddress}
                     onChange={(e) => setNewAddress(e.target.value)}
                   />

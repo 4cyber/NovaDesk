@@ -986,6 +986,7 @@ dependencies = [
  "hmac",
  "image",
  "iroh",
+ "iroh-dns",
  "jpeg-encoder",
  "libc",
  "mdns-sd",

@@ -71,3 +71,60 @@ export function rememberCredential(host: string, port: number, credential: Saved
     return credential ? { ...rest, credential } : rest;
   }));
 }
+
+const isInternet = (d: { port: number }) => d.port === 0;
+
+/** Folds the saved entries `others` of the same PC into `into`: name, address book
+ *  star, fixed password and Internet ID survive an IP change. */
+function merge(into: SavedDevice, others: SavedDevice[]): SavedDevice {
+  let device = { ...into };
+  for (const old of others) {
+    if (old.named && !device.named) device = { ...device, name: old.name, named: true };
+    if (old.favorite) device.favorite = true;
+    if (old.credential && !device.credential) device.credential = old.credential;
+    if (old.internetId && !device.internetId) device.internetId = old.internetId;
+    if ((old.lastConnected ?? 0) > (device.lastConnected ?? 0)) device.lastConnected = old.lastConnected;
+  }
+  return device;
+}
+
+/** Remembers the NovaDesk ID a host told after authentication. Other entries of
+ *  the same PC reached the same way (the old IP of a LAN PC) are folded into this one. */
+export function rememberDeviceId(host: string, port: number, deviceId: string) {
+  const id = `${host}:${port}`;
+  const devices = loadDevices();
+  const current = devices.find(d => d.id === id);
+  if (!current) return;
+  const same = devices.filter(d => d.id !== id && d.deviceId === deviceId && isInternet(d) === isInternet(current));
+  const updated = merge({ ...current, deviceId }, same);
+  storeDevices(devices.filter(d => !same.includes(d)).map(d => (d.id === id ? updated : d)));
+}
+
+/** Saved LAN PCs found by discovery at another address: moved there, keeping
+ *  everything else. Entries without a NovaDesk ID learn it from discovery when the
+ *  address matches. Returns the new list, or `null` if nothing changed. */
+export function followLanDevices(devices: SavedDevice[], lan: { id: string; host: string; port: number }[]): SavedDevice[] | null {
+  let changed = false;
+  let list = devices.map(d => {
+    if (isInternet(d) || d.deviceId) return d;
+    const found = lan.find(l => l.host === d.host && l.port === d.port);
+    if (!found) return d;
+    changed = true;
+    return { ...d, deviceId: found.id };
+  });
+  for (const l of lan) {
+    const id = `${l.host}:${l.port}`;
+    const moved = list.filter(d => !isInternet(d) && d.deviceId === l.id && d.id !== id);
+    if (!moved.length) continue;
+    const here = list.find(d => d.id === id);
+    // That address belonged to another PC, still saved there: leave both alone
+    if (here?.deviceId && here.deviceId !== l.id) continue;
+    const base: SavedDevice = here ?? { ...moved[0], id, host: l.host, port: l.port };
+    const updated = merge({ ...base, deviceId: l.id }, here ? moved : moved.slice(1));
+    changed = true;
+    const at = list.indexOf(here ?? moved[0]);
+    list = list.filter(d => d !== here && !moved.includes(d));
+    list.splice(Math.min(at, list.length), 0, updated);
+  }
+  return changed ? list : null;
+}

@@ -1434,6 +1434,7 @@ pub async fn handle_session(
                 authenticated.store(true, Ordering::Relaxed);
 
                 let internet_id = state.internet.lock().await.as_ref().and_then(|h| h.status().id);
+                let device_id = state.config.read().unwrap().device_id.clone();
                 let res = serde_json::json!({
                     "type": "auth_result",
                     "success": true,
@@ -1444,6 +1445,8 @@ pub async fn handle_session(
                     "monitor": monitor_index,
                     // Known only after authentication: the viewer remembers it to come back from outside
                     "internet_id": internet_id,
+                    // The viewer keeps a saved PC by it: it stays the same when the IP changes
+                    "device_id": device_id,
                     // Viewers explain a missing feature instead of a button doing nothing
                     "features": HOST_FEATURES,
                     "mode": if files_only { "files" } else { "full" },

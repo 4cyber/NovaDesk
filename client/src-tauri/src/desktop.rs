@@ -269,6 +269,12 @@ async fn internet_proxy() -> Result<crate::internet::ProxyInfo, String> {
     crate::internet::proxy().await
 }
 
+/// Internet ID a 9-digit NovaDesk ID points to (see "Short ID" in internet.rs).
+#[tauri::command]
+async fn resolve_short_id(id: String) -> Result<String, String> {
+    crate::internet::resolve_short_id(&id).await
+}
+
 /// Direct or relayed path of the viewer's connection to an Internet host.
 #[tauri::command]
 fn internet_link(id: String) -> Option<crate::internet::LinkInfo> {
@@ -628,6 +634,7 @@ fn run_gui() {
             set_internet,
             internet_proxy,
             internet_link,
+            resolve_short_id,
             internet_qr,
             clear_access_log,
             disconnect_session,

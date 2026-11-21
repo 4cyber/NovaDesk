@@ -14,6 +14,8 @@ export interface SavedDevice {
   credential?: SavedCredential;
   /** Internet ID the host announced on a LAN connection: used when it is not on the LAN. */
   internetId?: string;
+  /** NovaDesk ID (`213-483-503`): finds the PC again on the LAN when its IP changes. */
+  deviceId?: string;
 }
 
 export type TouchMode = 'direct' | 'trackpad';
