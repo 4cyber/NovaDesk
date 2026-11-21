@@ -444,8 +444,12 @@ async fn handle_ws(
 /// Linux with the ack delayed 30 ms: 29 fps with two, 45 with three.
 const MAX_IN_FLIGHT: usize = 3;
 /// The same for the video stream: its frames are small, so on a link with a long
-/// round trip (a relay) more of them can travel at once without piling up.
-const VIDEO_IN_FLIGHT: usize = 6;
+/// round trip (a relay) more of them can travel at once without piling up. The
+/// window caps the stream at window / acknowledge time: with 6, a relay with
+/// ~170 ms of acknowledge time held it at ~35 fps on ~4 KB frames (21/11, Windows
+/// host over a phone hotspot). Frames that do pile up still shrink the window
+/// (`LinkState::window`).
+const VIDEO_IN_FLIGHT: usize = 12;
 /// The lowest acknowledge time of the last one or two such periods is the link's own
 /// delay (round trip, decoding): only what goes beyond it is frames waiting in a queue.
 /// Long, so that a link that stays saturated for a while does not pass its queue off
