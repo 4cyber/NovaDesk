@@ -321,6 +321,15 @@ impl InputController {
     pub fn move_mouse(&self, x: i32, y: i32) {
         #[cfg(target_os = "linux")]
         {
+            // X11 session: XTest puts the pointer exactly there. The relative motion below
+            // goes through pointer acceleration and from a guessed start: with GNOME on
+            // Xorg the pointer landed far from the viewer's (asked 540,360, got 1114,1233)
+            if std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "x11")
+                && self.with_enigo(|e| e.move_mouse(x, y, Coordinate::Abs).is_ok()) == Some(true)
+            {
+                *self.last_abs_pos.lock().unwrap() = (x, y);
+                return;
+            }
             // Without an absolute-capable backend, emulate absolute motion with deltas
             let (dx, dy) = {
                 let mut pos_guard = self.last_abs_pos.lock().unwrap();
