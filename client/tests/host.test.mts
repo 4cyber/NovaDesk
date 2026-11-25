@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { SecureChannel, _testVector } from '../src/secure/channel.ts';
+import { CipherState } from '../src/secure/cipher.ts';
 import { TransferClient, type DownloadSink } from '../src/transfers.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -69,8 +70,55 @@ interface Session {
   closed: Promise<void>;
 }
 
+/**
+ * Stand-in for decryptWorker.ts (Node has no Web Workers): same protocol, but it
+ * starts late and answers after random delays, in order, as a busy worker would,
+ * so that messages keep arriving while earlier ones are still being opened.
+ */
+class FakeDecryptWorker {
+  onmessage: ((e: { data: unknown }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  opened = 0;
+  terminated = false;
+  private rx: CipherState | null = null;
+  private failed = false;
+  private chain = Promise.resolve();
+
+  constructor() {
+    setTimeout(() => this.reply('up'), 20);
+  }
+
+  postMessage(data: ArrayBuffer | { key: Uint8Array; counter: bigint }) {
+    this.chain = this.chain
+      .then(() => new Promise(r => setTimeout(r, Math.random() * 3)))
+      .then(() => {
+        if (!(data instanceof ArrayBuffer)) {
+          this.rx = new CipherState(data.key, data.counter);
+          return;
+        }
+        if (this.failed || !this.rx) return;
+        const opened = this.rx.open(new Uint8Array(data));
+        if (!opened) {
+          this.failed = true;
+          this.reply(null);
+          return;
+        }
+        this.opened++;
+        this.reply({ kind: opened[0], payload: opened[1].slice().buffer });
+      });
+  }
+
+  terminate() {
+    this.terminated = true;
+  }
+
+  private reply(data: unknown) {
+    if (!this.terminated) this.onmessage?.({ data });
+  }
+}
+
 /** Connects and authenticates; rejects with the host's message if refused. */
-function connect(password: string, filesOnly = false): Promise<Session> {
+function connect(password: string, filesOnly = false, worker?: FakeDecryptWorker): Promise<Session> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     ws.binaryType = 'arraybuffer';
@@ -99,6 +147,7 @@ function connect(password: string, filesOnly = false): Promise<Session> {
       onFailure: message => reject(new Error(message)),
     });
     channel.filesOnly = filesOnly;
+    if (worker) channel.useWorker(worker as unknown as Worker);
     transfers = new TransferClient(channel, () => ws.bufferedAmount);
     const session: Session = {
       ws,
@@ -200,9 +249,7 @@ test('auth_result con versione, funzioni e monitor; scelta del monitor', async (
   await s.closed;
 });
 
-test('file: invio al PC remoto e ricezione con SHA-256', async () => {
-  const s = await connect(PASSWORD);
-  const dir = join(root, 'scambio');
+async function fileRoundTrip(s: Session, dir: string) {
   mkdirSync(dir);
   const content = new Uint8Array(randomBytes(700_000)); // più pezzi da 192 KB
   const upload = await s.transfers.upload('prova', {
@@ -235,6 +282,28 @@ test('file: invio al PC remoto e ricezione con SHA-256', async () => {
   const missing = await s.transfers.download('prova', [join(dir, 'sparito.bin')], sink);
   assert.equal(missing.status, 'error');
   assert.match(missing.error ?? '', /Non trovato sul PC remoto/);
+}
+
+test('file: invio al PC remoto e ricezione con SHA-256', async () => {
+  const s = await connect(PASSWORD);
+  await fileRoundTrip(s, join(root, 'scambio'));
+  s.ws.close();
+  await s.closed;
+});
+
+test('decifratura in un worker: messaggi e pezzi di file nello stesso ordine', async () => {
+  const worker = new FakeDecryptWorker();
+  const s = await connect(PASSWORD, false, worker);
+  // JSON and file chunks interleaved: any message out of order breaks the transfer
+  await fileRoundTrip(s, join(root, 'scambio-worker'));
+  assert.ok(worker.opened > 3, `aperti nel worker: ${worker.opened}`);
+  // A message that is not authentic still ends the session
+  const failure = new Promise<string>(resolve => {
+    (s.channel as any).handlers.onFailure = resolve;
+  });
+  s.channel.receive(new Uint8Array(100).buffer);
+  assert.match(await failure, /non autentico/);
+  assert.ok(worker.terminated);
   s.ws.close();
   await s.closed;
 });

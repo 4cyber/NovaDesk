@@ -20,6 +20,7 @@ import { VideoStream, canDecodeVideo } from '../videoStream';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { SecureChannel } from '../secure/channel';
+import { startDecryptWorker } from '../secure/startDecryptWorker';
 import type { SavedCredential } from '../secure/channel';
 import { TransferClient, baseName, droppedFiles, filesSource, formatSize, joinPath } from '../transfers';
 import type { UploadSource } from '../transfers';
@@ -637,7 +638,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         }
       },
       onCredential: c => onCredentialRef.current?.(c),
-      onFrame: jpeg => onFrame(jpeg.slice().buffer),
+      // From the decryption worker the frame has a buffer of its own: no copy
+      onFrame: jpeg => onFrame(jpeg.byteOffset === 0 && jpeg.byteLength === jpeg.buffer.byteLength
+        ? jpeg.buffer as ArrayBuffer
+        : jpeg.slice().buffer),
       onPatch: payload => {
         // See `pack_patches` in server.rs: count, then x, y, length and JPEG of each
         const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -685,6 +689,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       },
     }, credential);
     channel.filesOnly = filesOnly;
+    // Decryption off the main thread: it cost ~2.5 ms per frame in WebKitGTK, more on Android
+    const decryptWorker = startDecryptWorker();
+    if (decryptWorker) channel.useWorker(decryptWorker);
     channelRef.current = channel;
     transfers = new TransferClient(channel, () => ws.bufferedAmount);
     setTransferClient(transfers);
@@ -837,6 +844,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       clearInterval(watchTimer);
       if (connectTimer) clearTimeout(connectTimer);
       transfers?.dispose();
+      channel.close();
       decoders.forEach(d => d.dispose());
       video.close();
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {

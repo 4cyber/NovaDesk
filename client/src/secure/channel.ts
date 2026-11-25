@@ -14,7 +14,7 @@ import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { concatBytes, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { CipherState } from './cipher.ts';
 
 export const PROTOCOL_VERSION = 1;
 const KIND_JSON = 0;
@@ -141,32 +141,6 @@ class Exchange {
   }
 }
 
-/** One direction of the encrypted channel (nonce = 64-bit LE counter + 4 zero bytes). */
-class CipherState {
-  private counter = 0n;
-  constructor(private key: Uint8Array) {}
-
-  private nextNonce(): Uint8Array {
-    const nonce = new Uint8Array(12);
-    new DataView(nonce.buffer).setBigUint64(0, this.counter, true);
-    this.counter += 1n;
-    return nonce;
-  }
-
-  seal(kind: number, payload: Uint8Array): Uint8Array {
-    return chacha20poly1305(this.key, this.nextNonce()).encrypt(concatBytes(Uint8Array.of(kind), payload));
-  }
-
-  open(sealed: Uint8Array): [number, Uint8Array] | null {
-    try {
-      const plain = chacha20poly1305(this.key, this.nextNonce()).decrypt(sealed);
-      return plain.length > 0 ? [plain[0], plain.subarray(1)] : null;
-    } catch {
-      return null;
-    }
-  }
-}
-
 /**
  * The host picks the Argon2id parameters: a fake host could ask for gigabytes
  * of memory and freeze this device. Limits well above what the host uses
@@ -185,6 +159,13 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
+/** A message received while earlier ones are still being opened by the worker. */
+type Pending = { text: string } | { opened: [number, Uint8Array] | null | undefined };
+
+/** What the decryption worker (decryptWorker.ts) answers: 'up' once started, then
+ *  each message opened, in order, or `null` for one that is not authentic. */
+type WorkerReply = 'up' | { kind: number; payload: ArrayBuffer } | null;
+
 export class SecureChannel {
   private state: 'hello' | 'deriving' | 'reply' | 'ok' | 'ready' | 'failed' = 'hello';
   private sid = new Uint8Array();
@@ -196,6 +177,13 @@ export class SecureChannel {
   private binding: Uint8Array | null = null;
   /** Ask for file transfer only (no screen, no input); set before the first message. */
   filesOnly = false;
+  /** Opens the host's messages off the main thread, see `useWorker`. */
+  private worker: Worker | null = null;
+  private workerUp = false;
+  /** The receiving cipher state now lives in the worker. */
+  private workerRx = false;
+  /** In order of arrival, while any message is in the worker: handled from the front. */
+  private queue: Pending[] = [];
 
   /** `saved` is used only when no password is typed. */
   constructor(private password: string, private handlers: ChannelHandlers, private saved?: SavedCredential) {}
@@ -204,38 +192,112 @@ export class SecureChannel {
     return this.state === 'ready';
   }
 
+  /**
+   * Decrypt the host's binary messages in `worker` (decryptWorker.ts), off the
+   * main thread; call before the first message. Handlers still run on this
+   * thread, in the order the messages came. Until the worker is up, or if it
+   * cannot start, messages are opened here as without it.
+   */
+  useWorker(worker: Worker): void {
+    this.worker = worker;
+    worker.onmessage = (e: MessageEvent<WorkerReply>) => this.fromWorker(e.data);
+    worker.onerror = () => {
+      const inUse = this.workerRx;
+      this.stopWorker();
+      // Messages it took are lost, and with them the order of the nonces
+      if (inUse) this.fail('Errore nella decifratura dei dati: connessione interrotta');
+    };
+  }
+
+  /** Stops the worker, if any. Whatever is received afterwards is ignored. */
+  close(): void {
+    this.state = 'failed';
+    this.queue = [];
+    this.stopWorker();
+  }
+
   /** Feed every message received on the WebSocket. */
   receive(data: string | ArrayBuffer): void {
     if (this.state === 'failed') return;
-    if (typeof data !== 'string') {
-      if (this.state !== 'ready' || !this.rx) return;
-      const opened = this.rx.open(new Uint8Array(data));
-      if (!opened) {
-        this.fail('Messaggio non autentico: connessione interrotta');
-        return;
-      }
-      const [kind, payload] = opened;
-      if (kind === KIND_FRAME) {
-        this.handlers.onFrame(payload);
-      } else if (kind === KIND_PATCH && payload.length >= 1) {
-        this.handlers.onPatch?.(payload);
-      } else if (kind === KIND_STRETCH && payload.length >= 1) {
-        this.handlers.onStretch?.(payload);
-      } else if (kind === KIND_VIDEO) {
-        this.handlers.onVideo?.(payload);
-      } else if (kind === KIND_FILE && payload.length >= 4) {
-        const id = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
-        this.handlers.onFile?.(id, payload.subarray(4));
-      } else if (kind === KIND_JSON) {
-        try {
-          this.handlers.onJson(JSON.parse(new TextDecoder().decode(payload)));
-        } catch {
-          // Malformed JSON from an authenticated host: ignore
-        }
-      }
+    if (this.queue.length > 0) {
+      // Earlier messages are still in the worker: this one waits its turn
+      if (typeof data === 'string') this.queue.push({ text: data });
+      else this.toWorker(data);
       return;
     }
+    if (typeof data !== 'string') {
+      if (this.state !== 'ready' || !this.rx) return;
+      if (this.workerRx) this.toWorker(data);
+      else this.dispatch(this.rx.open(new Uint8Array(data)));
+      return;
+    }
+    this.receiveText(data);
+  }
 
+  private toWorker(data: ArrayBuffer) {
+    this.queue.push({ opened: undefined });
+    this.worker!.postMessage(data, [data]);
+  }
+
+  private fromWorker(reply: WorkerReply) {
+    if (reply === 'up') {
+      this.workerUp = true;
+      this.handOver();
+      return;
+    }
+    // Answers come in the order the messages went (none waits once failed: `fail` empties the queue)
+    const item = this.queue.find(p => 'opened' in p && p.opened === undefined);
+    if (!item) return;
+    (item as { opened: [number, Uint8Array] | null }).opened = reply ? [reply.kind, new Uint8Array(reply.payload)] : null;
+    while (this.queue.length > 0) {
+      const head = this.queue[0];
+      if ('opened' in head && head.opened === undefined) return;
+      this.queue.shift();
+      if ('text' in head) this.receiveText(head.text);
+      else this.dispatch(head.opened!);
+    }
+  }
+
+  /** From now on the worker opens the binary messages, continuing the nonce counter. */
+  private handOver() {
+    if (!this.worker || !this.workerUp || this.workerRx || this.state !== 'ready' || !this.rx) return;
+    this.worker.postMessage({ key: this.rx.key, counter: this.rx.next });
+    this.workerRx = true;
+  }
+
+  private stopWorker() {
+    this.worker?.terminate();
+    this.worker = null;
+    this.workerRx = false;
+  }
+
+  private dispatch(opened: [number, Uint8Array] | null) {
+    if (!opened) {
+      this.fail('Messaggio non autentico: connessione interrotta');
+      return;
+    }
+    const [kind, payload] = opened;
+    if (kind === KIND_FRAME) {
+      this.handlers.onFrame(payload);
+    } else if (kind === KIND_PATCH && payload.length >= 1) {
+      this.handlers.onPatch?.(payload);
+    } else if (kind === KIND_STRETCH && payload.length >= 1) {
+      this.handlers.onStretch?.(payload);
+    } else if (kind === KIND_VIDEO) {
+      this.handlers.onVideo?.(payload);
+    } else if (kind === KIND_FILE && payload.length >= 4) {
+      const id = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
+      this.handlers.onFile?.(id, payload.subarray(4));
+    } else if (kind === KIND_JSON) {
+      try {
+        this.handlers.onJson(JSON.parse(new TextDecoder().decode(payload)));
+      } catch {
+        // Malformed JSON from an authenticated host: ignore
+      }
+    }
+  }
+
+  private receiveText(data: string) {
     let msg: any;
     try {
       msg = JSON.parse(data);
@@ -295,6 +357,8 @@ export class SecureChannel {
   private fail(message: string) {
     if (this.state === 'failed') return;
     this.state = 'failed';
+    this.queue = [];
+    this.stopWorker();
     this.handlers.onFailure(message);
   }
 
@@ -408,6 +472,7 @@ export class SecureChannel {
     this.rx = new CipherState(keys.s2c);
     this.exchanges = {};
     this.state = 'ready';
+    this.handOver();
     this.handlers.onReady();
   }
 }
