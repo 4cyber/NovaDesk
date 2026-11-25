@@ -69,14 +69,16 @@ impl MutterSession {
         if let Some(p) = self.proxy() {
             let x = norm_x.clamp(0.0, 1.0) * (w.saturating_sub(1)) as f64;
             let y = norm_y.clamp(0.0, 1.0) * (h.saturating_sub(1)) as f64;
-            let _ = p.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(stream.as_str(), x, y));
+            // No reply awaited: moves come up to 125 a second, and waiting for the
+            // compositor's main loop to answer each one held the next ones back
+            let _ = p.call_noreply("NotifyPointerMotionAbsolute", &(stream.as_str(), x, y));
         }
         true
     }
 
     fn move_mouse_relative(&self, dx: f64, dy: f64) {
         if let Some(p) = self.proxy() {
-            let _ = p.call::<_, _, ()>("NotifyPointerMotionRelative", &(dx, dy));
+            let _ = p.call_noreply("NotifyPointerMotionRelative", &(dx, dy));
         }
     }
 
