@@ -479,6 +479,14 @@ const BASE_DELAY_PERIOD: Duration = Duration::from_secs(30);
 const ACK_TIMEOUT: Duration = Duration::from_secs(4);
 /// Minimum interval between two screen grabs in the fallback capture loop (~60 FPS cap).
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
+/// Longest wait for the next frame of a Wayland screen cast (a quality change waits at most this).
+#[cfg(target_os = "linux")]
+const PIPEWIRE_WAIT: Duration = Duration::from_millis(100);
+/// How long the first picture of a session waits for the viewer's profile (`set_quality`).
+const FIRST_PROFILE_WAIT: Duration = Duration::from_millis(300);
+/// Longest wait of a DXGI capture for the next frame (a quality change waits at most this).
+#[cfg(windows)]
+const DXGI_WAIT_MS: u32 = 100;
 /// With nothing sent for this long the fallback loop resends the screen and,
 /// on Windows, restarts Desktop Duplication in case it stopped delivering.
 const IDLE_REFRESH: Duration = Duration::from_secs(3);
@@ -1772,36 +1780,60 @@ async fn run_streamer(
 ) {
     println!("🎬 [NovaDesk Stream] Avvio dello streaming ({}x{} in {},{})", geometry.width, geometry.height, geometry.x, geometry.y);
 
+    let mut source = Some(FrameSource::default());
+
     #[cfg(not(target_os = "linux"))]
     let _ = connector;
+    // GNOME on Wayland: frames come raw from PipeWire, with the pointer drawn in and
+    // only when the screen changed, and go through the same loop as everywhere else
+    // (changed areas, parallel JPEG, video). Until 1.0.14 they went whole through a
+    // gst-launch JPEG encoder: ~170 KB and ~40 ms of CPU for any change at 2160x1440.
     #[cfg(target_os = "linux")]
-    {
-        if is_wayland() {
-            let (q, s) = settings.get();
-            match crate::screencast::MutterScreenCastStream::start(q, s, connector).await {
-                Ok(stream) => {
-                    run_wayland_stream(stream, &state, &out_tx, &settings, &flow, &mut stop_rx).await;
-                    return;
+    let mut screencast: Option<(crate::screencast::MutterScreenCastStream, String)> = None;
+    #[cfg(target_os = "linux")]
+    if is_wayland() {
+        let (q, s) = settings.get();
+        match crate::screencast::MutterScreenCastStream::start(q, s, connector).await {
+            Ok(stream) => {
+                println!("✨ [NovaDesk Stream] Flusso PipeWire Wayland nativo ATTIVO (cursore incorporato, frame solo su cambiamento)");
+                stream.set_video(true);
+                let input_session = stream.input_session();
+                let stream_path = input_session.stream_path().unwrap_or_default().to_string();
+                state.input.set_linked_session(input_session);
+                let screen_info = serde_json::json!({ "type": "screen_info", "width": stream.width, "height": stream.height });
+                let _ = out_tx.send(Outgoing::Json(screen_info.to_string())).await;
+                if let Some(src) = source.as_mut() {
+                    src.pipewire = stream.raw_frames();
                 }
-                Err(e) => {
-                    eprintln!("ℹ️ [NovaDesk Stream] Mutter ScreenCast non disponibile ({}), fallback a standard capture", e);
-                }
+                screencast = Some((stream, stream_path));
+            }
+            Err(e) => {
+                eprintln!("ℹ️ [NovaDesk Stream] Mutter ScreenCast non disponibile ({}), fallback a standard capture", e);
             }
         }
     }
 
-    // Fallback streaming loop (Windows / Linux X11)
+    // xcap's capture plays the screenshot sound on GNOME/X11
     #[cfg(target_os = "linux")]
-    {
+    if screencast.is_none() {
         let mut cmd = std::process::Command::new("gsettings");
         crate::screencast::use_host_environment(&mut cmd);
         let _ = cmd.args(["set", "org.gnome.desktop.sound", "event-sounds", "false"]).output();
     }
 
+    // The viewer sends its profile right after the login: the first picture waits for
+    // it a little instead of going out at the default profile and again at its own
+    let configure_by = Instant::now() + FIRST_PROFILE_WAIT;
+    while settings.version() == 0 && Instant::now() < configure_by {
+        tokio::select! {
+            _ = stopped(&mut stop_rx) => break,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
     #[cfg(windows)]
     let _timer = FineTimerResolution::new();
 
-    let mut source = Some(FrameSource::default());
     let mut seen_version = settings.version();
     let mut seen_sharp = flow.tuned(settings.get());
     let mut lost_frame = false;
@@ -1970,7 +2002,8 @@ async fn run_streamer(
                     src.whole_frame();
                     left_light = None;
                 }
-                src.patches = settings.patches();
+                // A video frame is encoded whole: no need to find what changed
+                src.patches = settings.patches() && !video;
                 if last_sent.elapsed() >= IDLE_REFRESH {
                     src.refresh();
                     // Once per period, also while capture keeps failing
@@ -1983,8 +2016,9 @@ async fn run_streamer(
                 let task = tokio::task::spawn_blocking(move || {
                     // Hidden for the viewer, but shown once someone over there moves it
                     let visible = |pos: (i32, i32)| show_cursor || input_state.input.moved_on_host(pos);
-                    let cursor = input_state.input.cursor_position().filter(|&pos| visible(pos));
-                    let result = src.capture(geometry, cursor, &visible);
+                    // Read when the frame is taken (DXGI waits for the next one)
+                    let cursor = || input_state.input.cursor_position().filter(|&pos| visible(pos));
+                    let result = src.capture(geometry, &cursor, &visible);
                     (src, result)
                 });
                 capturing = Some(Capturing { task, sharp, light, stretch, video, want_key });
@@ -1993,179 +2027,16 @@ async fn run_streamer(
     }
 
     #[cfg(target_os = "linux")]
-    {
+    if let Some((mut stream, stream_path)) = screencast {
+        state.input.clear_linked_session(&stream_path);
+        stream.stop().await;
+    } else {
         let mut cmd = std::process::Command::new("gsettings");
         crate::screencast::use_host_environment(&mut cmd);
         let _ = cmd.args(["set", "org.gnome.desktop.sound", "event-sounds", "true"]).output();
     }
 
     println!("🛑 [NovaDesk Stream] Sessione video terminata.");
-}
-
-#[cfg(target_os = "linux")]
-async fn run_wayland_stream(
-    mut stream: crate::screencast::MutterScreenCastStream,
-    state: &AppState,
-    out_tx: &mpsc::Sender<Outgoing>,
-    settings: &StreamSettings,
-    flow: &FlowControl,
-    stop_rx: &mut watch::Receiver<bool>,
-) {
-    println!("✨ [NovaDesk Stream] Flusso video PipeWire Wayland nativo ATTIVO (cursore incorporato, frame solo su cambiamento)!");
-
-    let input_session = stream.input_session();
-    let stream_path = input_session.stream_path().unwrap_or_default().to_string();
-    state.input.set_linked_session(input_session);
-
-    let screen_info = serde_json::json!({
-        "type": "screen_info",
-        "width": stream.width,
-        "height": stream.height
-    });
-    let _ = out_tx.send(Outgoing::Json(screen_info.to_string())).await;
-
-    // The viewer's profile and how much the link lowers it
-    let mut seen = (settings.version(), flow.step());
-    let mut video = WaylandVideo::default();
-    let mut video_failures = 0;
-    loop {
-        tokio::select! {
-            _ = flow.wait_slot(0) => {}
-            _ = stopped(stop_rx) => break,
-        }
-
-        let wants_video = settings.video() && crate::video::available();
-        stream.set_video(wants_video);
-        flow.set_video(wants_video);
-        if wants_video {
-            let Some(slot) = stream.raw_frames() else { break };
-            match video.next(slot, settings, flow, stop_rx).await {
-                Some(Ok(Some(payload))) => {
-                    video_failures = 0;
-                    // Key frames are heavy by design: they do not measure the link
-                    flow.sent(!is_key_frame(&payload));
-                    if out_tx.send(Outgoing::Video(payload)).await.is_err() {
-                        break;
-                    }
-                }
-                Some(Ok(None)) => {}
-                Some(Err(e)) => video_failed(&mut video_failures, settings, &e),
-                None => break,
-            }
-            continue;
-        }
-
-        let current = (settings.version(), flow.step());
-        if current != seen {
-            seen = current;
-            let (q, s) = flow.tuned(settings.get());
-            stream.reconfigure(q, s);
-        }
-
-        let frame = tokio::select! {
-            f = stream.next_frame() => f,
-            _ = stopped(stop_rx) => break,
-            // Re-check settings periodically even while the screen is static
-            _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
-        };
-
-        match frame {
-            Ok(frame) => {
-                // Counted before sending: the ack may come back before send() returns
-                flow.sent(true);
-                if out_tx.send(Outgoing::Frame(frame)).await.is_err() {
-                    break;
-                }
-            }
-            Err(e) => {
-                eprintln!("⚠️ [NovaDesk Wayland Stream] Frame error: {}", e);
-                break;
-            }
-        }
-    }
-
-    state.input.clear_linked_session(&stream_path);
-    stream.stop().await;
-    println!("🛑 [NovaDesk Stream] Sessione video Wayland terminata.");
-}
-
-/// Video stream of a GNOME Wayland session: frames come raw from PipeWire, with the
-/// pointer already drawn in, and only when the screen changed.
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-struct WaylandVideo {
-    encoder: Option<crate::video::VideoEncoder>,
-    /// The last frame encoded: sent again when the viewer needs a key frame or a new
-    /// size on a still screen.
-    last: Option<crate::pwcapture::Frame>,
-    seen_version: Option<u32>,
-}
-
-#[cfg(target_os = "linux")]
-impl WaylandVideo {
-    /// Encodes the next frame. `Some(Ok(None))`: nothing to send this time;
-    /// `None`: the capture or the session stopped.
-    async fn next(
-        &mut self,
-        slot: Arc<crate::pwcapture::FrameSlot>,
-        settings: &StreamSettings,
-        flow: &FlowControl,
-        stop_rx: &mut watch::Receiver<bool>,
-    ) -> Option<Result<Option<Vec<u8>>, String>> {
-        let version = settings.version();
-        let want_key = settings.take_keyframe();
-        // New size or bitrate on a still screen: the last frame again
-        let again = want_key || self.seen_version != Some(version);
-        let waiting = tokio::task::spawn_blocking(move || slot.take(Duration::from_millis(250)));
-        let taken = tokio::select! {
-            taken = waiting => taken.ok()?,
-            _ = stopped(stop_rx) => return None,
-        };
-        let frame = match taken? {
-            Some(frame) => frame,
-            None if again && self.last.is_some() => self.last.take().unwrap(),
-            None => {
-                if want_key {
-                    // Still owed: no frame to send it with yet
-                    settings.keyframe.store(true, Ordering::Release);
-                }
-                return Some(Ok(None));
-            }
-        };
-        self.seen_version = Some(version);
-        let sharp = settings.get();
-        let step = if settings.adaptive() { flow.step() } else { flow.step().min(MANUAL_STEPS) };
-        let bitrate = video_bitrate(sharp, step);
-        let mut encoder = self.encoder.take().unwrap_or_else(|| crate::video::VideoEncoder::new(bitrate));
-        let encoded = tokio::task::spawn_blocking(move || {
-            encoder.set_bitrate(bitrate);
-            if want_key {
-                encoder.request_keyframe();
-            }
-            let pixels = match frame.spec.format {
-                crate::pwcapture::PixelFormat::Bgrx => crate::video::Pixels::Bgra,
-                crate::pwcapture::PixelFormat::Rgbx => crate::video::Pixels::Rgba,
-            };
-            let scale = crate::video::fit_scale(frame.spec.width, frame.spec.height, sharp.1);
-            let result = compose(&frame.data, frame.spec.width, frame.spec.height, None, scale)
-                .map_err(|e| e.to_string())
-                .and_then(|(out, w, h, _)| encoder.encode(&out, w, h, pixels))
-                .map(|f| f.pack());
-            if result.is_err() {
-                // The viewer may have missed a frame of the stream
-                encoder.request_keyframe();
-            }
-            (encoder, frame, result)
-        })
-        .await;
-        let (encoder, frame, result) = match encoded {
-            Ok(done) => done,
-            Err(e) => return Some(Err(e.to_string())),
-        };
-        self.encoder = Some(encoder);
-        self.last = Some(frame);
-        Some(result.map(Some))
-    }
 }
 
 /// Classic arrow pointer: 'B' = black outline, 'W' = white fill.
@@ -2650,6 +2521,13 @@ struct FrameSource {
     x11: Option<crate::x11capture::X11Capture>,
     #[cfg(target_os = "linux")]
     x11_unavailable: bool,
+    /// Frames of the GNOME Wayland screen cast (PipeWire), when there is one.
+    #[cfg(target_os = "linux")]
+    pipewire: Option<Arc<crate::pwcapture::FrameSlot>>,
+    /// Its last frame: Mutter sends none while the screen is still, but a whole
+    /// picture may be due anyway (new profile, key frame).
+    #[cfg(target_os = "linux")]
+    pipewire_last: Option<RawFrame>,
 }
 
 impl FrameSource {
@@ -2679,7 +2557,7 @@ impl FrameSource {
     fn capture(
         &mut self,
         geometry: ScreenGeometry,
-        cursor: Option<(i32, i32)>,
+        cursor: &dyn Fn() -> Option<(i32, i32)>,
         show_cursor: &dyn Fn((i32, i32)) -> bool,
     ) -> Result<Option<RawFrame>, Box<dyn std::error::Error + Send + Sync>> {
         let Some(mut frame) = self.capture_whole(geometry, cursor, show_cursor)? else {
@@ -2704,7 +2582,7 @@ impl FrameSource {
     fn capture_whole(
         &mut self,
         geometry: ScreenGeometry,
-        cursor: Option<(i32, i32)>,
+        cursor: &dyn Fn() -> Option<(i32, i32)>,
         show_cursor: &dyn Fn((i32, i32)) -> bool,
     ) -> Result<Option<RawFrame>, Box<dyn std::error::Error + Send + Sync>> {
         #[cfg(not(windows))]
@@ -2726,6 +2604,11 @@ impl FrameSource {
         }
 
         #[cfg(target_os = "linux")]
+        if let Some(frame) = self.capture_pipewire() {
+            return frame;
+        }
+        let cursor = cursor();
+        #[cfg(target_os = "linux")]
         if let Some(frame) = self.capture_x11(geometry, cursor) {
             return Ok(frame);
         }
@@ -2734,6 +2617,38 @@ impl FrameSource {
             self.last_hash = hash;
             frame
         }))
+    }
+
+    /// Frame of the Wayland screen cast; `None`: there is none. Waits a little for one:
+    /// Mutter sends a frame as soon as the screen changes, so this answers at once.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::type_complexity)]
+    fn capture_pipewire(&mut self) -> Option<Result<Option<RawFrame>, Box<dyn std::error::Error + Send + Sync>>> {
+        let slot = self.pipewire.clone()?;
+        // A whole picture is due: the last frame if the screen is still
+        let due = self.last_hash == 0;
+        let Some(taken) = slot.take(if due { Duration::ZERO } else { PIPEWIRE_WAIT }) else {
+            self.pipewire = None;
+            return Some(Err("cattura PipeWire terminata".into()));
+        };
+        let frame = match taken {
+            Some(f) => {
+                let order = match f.spec.format {
+                    crate::pwcapture::PixelFormat::Bgrx => PixelOrder::Bgra,
+                    crate::pwcapture::PixelFormat::Rgbx => PixelOrder::Rgba,
+                };
+                // The pointer is already in the pixels (Mutter's embedded cursor)
+                RawFrame { data: Arc::new(f.data), width: f.spec.width, height: f.spec.height, order, cursor: None, changed: None }
+            }
+            None if due => match &self.pipewire_last {
+                Some(last) => RawFrame { changed: None, ..last.clone() },
+                None => return Some(Ok(None)),
+            },
+            None => return Some(Ok(None)),
+        };
+        self.last_hash = 1;
+        self.pipewire_last = Some(RawFrame { changed: None, ..frame.clone() });
+        Some(Ok(Some(frame)))
     }
 
     /// Frame from the X11 shared memory capture; `None`: use xcap (no X11 session,
@@ -2780,7 +2695,7 @@ impl FrameSource {
     /// Frame from Desktop Duplication; `None` means "use GDI this time"
     /// (duplication unavailable, being recreated, or no image yet).
     #[cfg(windows)]
-    fn capture_dxgi(&mut self, geometry: ScreenGeometry, cursor: Option<(i32, i32)>) -> Option<Option<RawFrame>> {
+    fn capture_dxgi(&mut self, geometry: ScreenGeometry, cursor: &dyn Fn() -> Option<(i32, i32)>) -> Option<Option<RawFrame>> {
         if self.dxgi.is_none() {
             if self.dxgi_retry_at.is_some_and(|at| Instant::now() < at) {
                 return None;
@@ -2802,7 +2717,10 @@ impl FrameSource {
         }
 
         let capture = self.dxgi.as_mut()?;
-        let changed = match capture.poll(0) {
+        // Waits for the next presented frame instead of looking once and sleeping until
+        // the next capture: a change shows up at once, not up to 16 ms later. A frame
+        // already waiting returns immediately; pointer moves wake it up too
+        let changed = match capture.poll(DXGI_WAIT_MS) {
             Ok(changed) => changed,
             Err(e) => {
                 // Mode change, UAC prompt, fullscreen app...: recreate it shortly
@@ -2816,7 +2734,7 @@ impl FrameSource {
             return None;
         }
 
-        let cursor = cursor_in_frame(cursor, geometry, width, height);
+        let cursor = cursor_in_frame(cursor(), geometry, width, height);
         let pointer = cursor.map(|(x, y, _)| (x, y));
         if !changed && self.last_hash != 0 && pointer == self.last_pointer {
             return Some(None);
@@ -3236,7 +3154,7 @@ mod tests {
     fn test_screen_capture() {
         let monitors = Monitor::all().expect("Monitor::all() failed");
         if !monitors.is_empty() {
-            let frame = FrameSource::default().capture(monitor_geometry(), Some((100, 100)), &|_| true);
+            let frame = FrameSource::default().capture(monitor_geometry(), &|| Some((100, 100)), &|_| true);
             let frame = frame.expect("Capture failed").expect("First frame is never skipped");
             assert!(frame.encode((70, 0.75), None).is_ok(), "Encoding failed");
         }
