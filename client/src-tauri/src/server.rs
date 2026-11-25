@@ -1139,6 +1139,13 @@ pub async fn handle_session(
     // Host's screen blacked out for whoever sits there
     let mut privacy: Option<PrivacyScreen> = None;
     let input_blocked = Arc::new(AtomicBool::new(false));
+    // Mouse and keyboard of the viewer, applied on their own thread (see playout.rs)
+    let input = {
+        let state = state.clone();
+        crate::playout::Player::start(move |(val, geometry): (serde_json::Value, ScreenGeometry)| {
+            apply_input(&state, &val, geometry)
+        })
+    };
     // Authenticated with the temporary password (not the fixed one)
     let mut used_temporary_password = false;
     // Viewer asked for file transfer only: no screen capture, no input
@@ -1275,7 +1282,7 @@ pub async fn handle_session(
                     let allowed = state.config.read().unwrap().allow_file_transfer;
                     t.command(&val, allowed).await;
                 } else {
-                    handle_viewer_command(&state, &val, &flow, &settings, geometry, clipboard.as_deref());
+                    handle_viewer_command(&state, val, &flow, &settings, geometry, clipboard.as_deref(), &input);
                 }
             }
             continue;
@@ -1477,6 +1484,8 @@ pub async fn handle_session(
     if let Some(id) = log_id {
         state.access_log.session_ended(id);
     }
+    // What the viewer sent is applied before its keys are released
+    let _ = tokio::task::spawn_blocking(move || input.finish(Duration::from_secs(1))).await;
     // A key held when the viewer left would stay pressed
     if authenticated.load(Ordering::Relaxed) {
         state.input.release_all_keys();
@@ -1525,11 +1534,12 @@ async fn closed_by_host(kicked: &mut Option<watch::Receiver<bool>>) {
 /// Runs one command from an authenticated viewer.
 fn handle_viewer_command(
     state: &AppState,
-    val: &serde_json::Value,
+    val: serde_json::Value,
     flow: &FlowControl,
     settings: &StreamSettings,
     geometry: ScreenGeometry,
     clipboard: Option<&ClipboardSync>,
+    input: &crate::playout::Player<(serde_json::Value, ScreenGeometry)>,
 ) {
     let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match msg_type {
@@ -1559,45 +1569,55 @@ fn handle_viewer_command(
                 }),
             });
         }
-        _ => {
-            if !state.config.read().unwrap().allow_mouse_keyboard {
-                return;
-            }
-            let input = &state.input;
-            let str_field = |name: &str| val.get(name).and_then(|v| v.as_str()).unwrap_or("");
-            let button = || val.get("button").and_then(|v| v.as_i64()).unwrap_or(0);
-            match msg_type {
-                "mouse_move" => {
-                    let norm_x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let norm_y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    input.move_mouse_normalized(
-                        norm_x,
-                        norm_y,
-                        (geometry.x, geometry.y),
-                        (geometry.width, geometry.height),
-                    );
-                }
-                "mouse_move_relative" => {
-                    let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    input.move_mouse_relative(dx.round() as i32, dy.round() as i32);
-                }
-                "mouse_down" => input.mouse_down(button()),
-                "mouse_up" => input.mouse_up(button()),
-                "mouse_click" => input.mouse_click(button()),
-                "mouse_wheel" => {
-                    let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
-                    input.mouse_wheel(delta_y);
-                }
-                "key_down" => input.key_down(str_field("code"), str_field("key")),
-                "key_up" => input.key_up(str_field("code"), str_field("key")),
-                "text_input" => input.text_input(str_field("text")),
-                "special_key" => input.special_key(str_field("key")),
-                // The viewer lost the focus: releases it could not see would never come
-                "release_keys" => input.release_all_keys(),
-                _ => {}
-            }
+        // Mouse and keyboard go to the session's input thread, moves with the timing
+        // they were made with (see playout.rs)
+        "mouse_move" => {
+            let t = val.get("t").and_then(|v| v.as_f64()).filter(|t| t.is_finite());
+            input.send(crate::playout::Job::Move { job: (val, geometry), t });
         }
+        _ => input.send(crate::playout::Job::Other((val, geometry))),
+    }
+}
+
+/// Applies a mouse or keyboard message of the viewer (on the session's input thread).
+fn apply_input(state: &AppState, val: &serde_json::Value, geometry: ScreenGeometry) {
+    if !state.config.read().unwrap().allow_mouse_keyboard {
+        return;
+    }
+    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let input = &state.input;
+    let str_field = |name: &str| val.get(name).and_then(|v| v.as_str()).unwrap_or("");
+    let button = || val.get("button").and_then(|v| v.as_i64()).unwrap_or(0);
+    match msg_type {
+        "mouse_move" => {
+            let norm_x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let norm_y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            input.move_mouse_normalized(
+                norm_x,
+                norm_y,
+                (geometry.x, geometry.y),
+                (geometry.width, geometry.height),
+            );
+        }
+        "mouse_move_relative" => {
+            let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            input.move_mouse_relative(dx.round() as i32, dy.round() as i32);
+        }
+        "mouse_down" => input.mouse_down(button()),
+        "mouse_up" => input.mouse_up(button()),
+        "mouse_click" => input.mouse_click(button()),
+        "mouse_wheel" => {
+            let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
+            input.mouse_wheel(delta_y);
+        }
+        "key_down" => input.key_down(str_field("code"), str_field("key")),
+        "key_up" => input.key_up(str_field("code"), str_field("key")),
+        "text_input" => input.text_input(str_field("text")),
+        "special_key" => input.special_key(str_field("key")),
+        // The viewer lost the focus: releases it could not see would never come
+        "release_keys" => input.release_all_keys(),
+        _ => {}
     }
 }
 
