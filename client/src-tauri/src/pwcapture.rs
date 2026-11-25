@@ -34,16 +34,6 @@ pub enum PixelFormat {
     Rgbx,
 }
 
-impl PixelFormat {
-    /// Name of the format in GStreamer caps.
-    pub fn gst_name(self) -> &'static str {
-        match self {
-            PixelFormat::Bgrx => "BGRx",
-            PixelFormat::Rgbx => "RGBx",
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FrameSpec {
     pub width: u32,

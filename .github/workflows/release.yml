@@ -155,7 +155,6 @@ jobs:
 
             ## Download
             - **Linux**: `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) oppure `.AppImage` (qualsiasi distro).
-              Per lo streaming nativo su GNOME Wayland serve GStreamer (con il .deb/.rpm si installa da solo): vedi il README.
             - **Windows**: installer `.exe` (NSIS, per tutti gli utenti: chiede i permessi di amministratore). L'eseguibile non è firmato: SmartScreen mostrerà un avviso.
             - **Android**: `NovaDesk_*_android.apk` (solo controllo di un PC; compare qualche minuto dopo gli altri file).
 

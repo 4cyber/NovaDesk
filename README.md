@@ -53,7 +53,7 @@ Scarica l'ultima versione dalla pagina **[Releases](https://github.com/4cyber/No
 sudo apt install ./NovaDesk_*_amd64.deb
 ```
 
-Il pacchetto installa da solo tutte le dipendenze (WebKitGTK, GStreamer) e la regola udev per l'input.
+Il pacchetto installa da solo tutte le dipendenze (WebKitGTK) e la regola udev per l'input.
 
 ### Fedora / openSUSE (`.rpm`)
 
@@ -63,19 +63,9 @@ sudo dnf install ./NovaDesk-*.x86_64.rpm
 
 ### AppImage (qualsiasi distro)
 
-L'AppImage contiene l'interfaccia ma **non** GStreamer, che serve per lo streaming nativo su GNOME Wayland. Installalo dal gestore pacchetti:
+Non servono altri pacchetti:
 
 ```bash
-# Ubuntu / Debian / Mint
-sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
-
-# Fedora
-sudo dnf install gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good
-
-# Arch / Manjaro / EndeavourOS
-sudo pacman -S gstreamer gst-plugins-base gst-plugins-good
-
-# Poi avvia l'AppImage
 chmod +x NovaDesk_*_amd64.AppImage
 ./NovaDesk_*_amd64.AppImage
 ```
@@ -246,20 +236,17 @@ In alternativa, senza attivare nulla: [Tailscale](https://tailscale.com/) (VPN m
 sudo apt install build-essential curl wget file pkg-config libssl-dev \
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
   libpipewire-0.3-dev libspa-0.2-dev libclang-dev libdbus-1-dev libgbm-dev libegl1-mesa-dev \
-  libwayland-dev libxcb1-dev libxcb-randr0-dev libxrandr-dev libudev-dev \
-  gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+  libwayland-dev libxcb1-dev libxcb-randr0-dev libxrandr-dev libudev-dev
 
 # Fedora
 sudo dnf group install c-development
 sudo dnf install curl wget file openssl-devel webkit2gtk4.1-devel libappindicator-gtk3-devel \
   librsvg2-devel libxdo-devel pipewire-devel clang-devel dbus-devel mesa-libgbm-devel \
-  mesa-libEGL-devel wayland-devel libxcb-devel libXrandr-devel systemd-devel \
-  gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good
+  mesa-libEGL-devel wayland-devel libxcb-devel libXrandr-devel systemd-devel
 
 # Arch / Manjaro
 sudo pacman -S --needed base-devel curl wget file openssl webkit2gtk-4.1 libappindicator-gtk3 \
-  librsvg xdotool pipewire clang dbus mesa wayland libxcb libxrandr \
-  gstreamer gst-plugins-base gst-plugins-good
+  librsvg xdotool pipewire clang dbus mesa wayland libxcb libxrandr
 ```
 
 Su **Windows** servono [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (carico di lavoro *Sviluppo di applicazioni desktop con C++*) e WebView2 (già presente in Windows 10/11).
@@ -292,7 +279,7 @@ cd src-tauri && cargo test --lib       # test
 ```
 
 Variabili utili per il debug:
-- `NOVADESK_GST_DEBUG=1`: mostra gli errori di GStreamer della pipeline di cattura.
+- `NOVADESK_PW_SHM=1`: cattura GNOME Wayland in memoria condivisa invece che DMA-BUF.
 
 ---
 
@@ -315,7 +302,7 @@ NovaDesk/
 │   └── src-tauri/src/
 │       ├── lib.rs             Avvio GUI / modalità --server
 │       ├── server.rs          Server HTTP + WebSocket (Axum), streaming e controllo di flusso
-│       ├── screencast.rs      Cattura nativa GNOME Wayland (Mutter + PipeWire + GStreamer)
+│       ├── screencast.rs      Cattura nativa GNOME Wayland (Mutter + PipeWire)
 │       ├── input.rs           Iniezione input (Mutter RemoteDesktop, uinput, enigo)
 │       └── agent.rs           Windows: client dell'agente del servizio di sistema
 ├── service/                   Servizio di sistema Windows (novadesk-service.exe, SYSTEM, senza rete)

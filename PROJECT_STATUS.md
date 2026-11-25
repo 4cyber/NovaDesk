@@ -184,6 +184,22 @@ Creare una soluzione di controllo remoto ad altissime prestazioni, open-source e
 2. **Blocco di mouse e tastiera su Windows**: non funziona affatto. Il codice (`inputblock.rs`) sembra corretto; da capire il sintomo: il pulsante si attiva? compare la scritta in alto sul PC remoto? arriva un errore? Va verificato anche che l'host avesse davvero la versione con il blocco: l'aggiornamento automatico non funziona finché il repo è privato, e un host 1.0.5 ignora la richiesta in silenzio.
 3. **Massimo ~40 fps in modalità Bilanciata (Windows ↔ Windows)**: causa trovata e corretta il 28/10, vedi `pre-commit.md`.
 
+### ✅ Versione 1.0.14 (25/11/2026, su `beta`, candidata alla prima release pubblica)
+Dettagli nei messaggi di commit del 25/11.
+- **Sicurezza (revisione della 1.0.13)**:
+  - L'host firma ogni sessione con la sua chiave persistente (= ID Internet): la rubrica sposta o unisce le schede solo dopo questa prova, non per un annuncio mDNS.
+  - L'ID breve si riprende un record pkarr dirottato, anche se datato nel futuro (provato su dns.iroh.link). Il viewer usa la chiave salvata.
+  - Spegnere Internet non blocca più gli accessi LAN.
+  - Servizio Windows: il segno lo scrive solo un disinstallatore lanciato dall'installer, con l'ora reale.
+- **Velocità**:
+  - Mouse dal viewer riapplicato col ritmo con cui è stato fatto (`playout.rs`), `TCP_NODELAY`.
+  - GNOME Wayland nel ciclo comune (zone cambiate; GStreamer non serve più).
+  - X11 con MIT-SHM e XTest assoluto.
+  - DXGI che aspetta il fotogramma successivo; primo fotogramma al profilo del viewer.
+  - Decifratura del viewer in un worker.
+- **Provare il Wayland senza sessione Wayland**: `gnome-shell --headless --wayland --virtual-monitor 1920x1080` dentro `dbus-run-session`.
+- **Da provare dal vivo**: host Windows (DXGI, mouse, servizio negli aggiornamenti), Android (worker, tocco), relay vero, GNOME Wayland vero con scaling e due monitor, rubrica dopo un cambio di IP con due PC alla 1.0.14.
+
 ### ✅ Versione 1.0.13 (21/11/2026)
 Dettagli nei messaggi di commit (16/11 e 21/11).
 - **Video H.264 via Internet** con OpenH264 di Cisco scaricato a runtime, riserva JPEG, controllo di flusso che ignora il ritardo fisso della linea. Provato il 21/11 su un host Windows vero (OneXPlayer 1S) via hotspot e relay: 54 fps a 175 KB/s con 12 fotogrammi in viaggio (prima 6: 34 fps).

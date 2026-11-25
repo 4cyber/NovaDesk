@@ -1,33 +1,20 @@
 use std::collections::HashMap;
-use std::io::Write;
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::watch;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use crate::input::MutterSession;
-use crate::pwcapture::{Frame, FrameSlot, FrameSpec, PipeWireCapture};
+use crate::pwcapture::{FrameSlot, PipeWireCapture};
 
 const RD_BUS: &str = "org.gnome.Mutter.RemoteDesktop";
 const SC_BUS: &str = "org.gnome.Mutter.ScreenCast";
 
-/// Encoder settings shared with the encoder thread; `version` changes on every update.
-#[derive(Clone, Copy)]
-struct EncoderSettings {
-    quality: u8,
-    scale: f32,
-    version: u32,
-}
-
 /// Native GNOME/Mutter screen cast linked to a RemoteDesktop session.
 /// The cursor is embedded in the video stream and the linked session allows
 /// absolute pointer motion and keysym injection on the exact same monitor.
-/// Frames come from a native PipeWire consumer (see `pwcapture`) and are
-/// JPEG-encoded by a gst-launch process fed through its stdin.
+/// Frames come raw from a native PipeWire consumer (see `pwcapture`) and go
+/// through the same streaming loop as the other captures (server.rs).
 pub struct MutterScreenCastStream {
     /// Monitor being streamed (`None`: the primary one).
     connector: Option<String>,
@@ -36,21 +23,12 @@ pub struct MutterScreenCastStream {
     stream_path: String,
     pub width: u32,
     pub height: u32,
-    settings: Arc<Mutex<EncoderSettings>>,
-    stop: Arc<AtomicBool>,
-    /// The viewer gets a video stream: the frames go to it raw (`raw_frames`), and the
-    /// JPEG encoder thread leaves them alone.
-    video: Arc<AtomicBool>,
     capture: Option<PipeWireCapture>,
-    encoder_thread: Option<std::thread::JoinHandle<()>>,
-    frame_rx: watch::Receiver<Option<Vec<u8>>>,
 }
 
 impl MutterScreenCastStream {
     /// Streams the monitor plugged into `connector` (`None`: the primary one).
     pub async fn start(
-        quality: u8,
-        scale: f32,
         connector: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let record = connector.clone();
@@ -78,21 +56,6 @@ impl MutterScreenCastStream {
         .await
         .map_err(|e| e.to_string())??;
 
-        let settings = Arc::new(Mutex::new(EncoderSettings { quality, scale, version: 0 }));
-        let stop = Arc::new(AtomicBool::new(false));
-        let video = Arc::new(AtomicBool::new(false));
-        let (frame_tx, frame_rx) = watch::channel::<Option<Vec<u8>>>(None);
-        let encoder_thread = {
-            let slot = capture.slot.clone();
-            let settings = settings.clone();
-            let stop = stop.clone();
-            let video = video.clone();
-            let rt = tokio::runtime::Handle::current();
-            std::thread::Builder::new()
-                .name("novadesk-encoder".into())
-                .spawn(move || run_encoder(slot, settings, stop, video, Arc::new(frame_tx), rt))?
-        };
-
         Ok(Self {
             connector,
             conn,
@@ -100,12 +63,7 @@ impl MutterScreenCastStream {
             stream_path,
             width,
             height,
-            settings,
-            stop,
-            video,
             capture: Some(capture),
-            encoder_thread: Some(encoder_thread),
-            frame_rx,
         })
     }
 
@@ -181,50 +139,19 @@ impl MutterScreenCastStream {
         )
     }
 
-    /// Applies new quality/scale: the encoder restarts and re-encodes the last frame.
-    pub fn reconfigure(&mut self, quality: u8, scale: f32) {
-        let mut s = self.settings.lock().unwrap();
-        s.quality = quality;
-        s.scale = scale;
-        s.version = s.version.wrapping_add(1);
-    }
-
-    /// Switches between the JPEG stream (`next_frame`) and raw frames (`raw_frames`).
-    pub fn set_video(&self, on: bool) {
-        self.video.store(on, Ordering::Release);
-    }
-
-    /// The captured frames, packed 4 bytes per pixel with the pointer drawn in, for
-    /// the video stream (see `set_video`). `None` once the capture has stopped.
+    /// The captured frames, packed 4 bytes per pixel with the pointer drawn in.
+    /// `None` once the capture has stopped.
     pub fn raw_frames(&self) -> Option<Arc<FrameSlot>> {
         self.capture.as_ref().map(|c| c.slot.clone())
     }
 
-    /// Waits for a frame that has not been returned yet (never resends duplicates).
-    pub async fn next_frame(&mut self) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        loop {
-            // `changed()` marks the value as seen, so the frame is read right after it
-            self.frame_rx
-                .changed()
-                .await
-                .map_err(|_| "cattura o encoder terminati")?;
-            if let Some(frame) = self.frame_rx.borrow_and_update().as_ref() {
-                return Ok(frame.clone());
-            }
-        }
-    }
-
     fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // Dropping the capture closes the frame slot, which also wakes the encoder thread
+        // Dropping the capture closes the frame slot: whoever waits on it gets `None`
         self.capture.take();
     }
 
     pub async fn stop(&mut self) {
         self.shutdown();
-        if let Some(t) = self.encoder_thread.take() {
-            let _ = tokio::task::spawn_blocking(move || t.join()).await;
-        }
         let conn = self.conn.clone();
         let session_path = self.rd_session_path.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -313,231 +240,10 @@ pub fn wayland_monitors() -> Option<Vec<WaylandMonitor>> {
     Some(list)
 }
 
-/// A running gst-launch JPEG encoder for one frame size/format and settings.
-struct Encoder {
-    child: Child,
-    stdin: ChildStdin,
-    spec: FrameSpec,
-    version: u32,
-}
-
-impl Drop for Encoder {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Encoder thread: feeds the newest captured frame to gst-launch, restarting
-/// it when the frame size or the settings change. Writes block while the
-/// encoder is busy, and frames captured meanwhile are dropped by the slot.
-fn run_encoder(
-    slot: Arc<FrameSlot>,
-    settings: Arc<Mutex<EncoderSettings>>,
-    stop: Arc<AtomicBool>,
-    video: Arc<AtomicBool>,
-    frame_tx: Arc<watch::Sender<Option<Vec<u8>>>>,
-    rt: tokio::runtime::Handle,
-) {
-    let mut encoder: Option<Encoder> = None;
-    // Last frame sent, re-encoded when the settings change on a static screen
-    let mut last: Option<Frame> = None;
-    let mut failures = 0u32;
-
-    while !stop.load(Ordering::Acquire) {
-        if video.load(Ordering::Acquire) {
-            // The video stream takes the frames itself
-            drop(encoder.take());
-            if let Some(old) = last.take() {
-                slot.recycle(old.data);
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
-        }
-        let Some(next) = slot.take(Duration::from_millis(100)) else { break };
-        let current = *settings.lock().unwrap();
-        let outdated = |e: &Option<Encoder>| e.as_ref().is_some_and(|e| e.version != current.version);
-        let frame = match next {
-            Some(f) => {
-                if let Some(old) = last.take() {
-                    slot.recycle(old.data);
-                }
-                f
-            }
-            None if outdated(&encoder) && last.is_some() => last.take().unwrap(),
-            None => continue,
-        };
-
-        if encoder.as_ref().is_none_or(|e| e.spec != frame.spec || e.version != current.version) {
-            // Stop the old encoder before starting the new one
-            drop(encoder.take());
-            match spawn_encoder(frame.spec, current, &frame_tx, &rt) {
-                Ok(e) => encoder = Some(e),
-                Err(e) => {
-                    eprintln!("⚠️ [NovaDesk Wayland] {}", e);
-                    break;
-                }
-            }
-        }
-
-        let enc = encoder.as_mut().unwrap();
-        if enc.stdin.write_all(&frame.data).is_err() {
-            // Encoder died: restart it with the next frame, give up if it keeps failing
-            encoder = None;
-            failures += 1;
-            if failures >= 10 {
-                eprintln!("⚠️ [NovaDesk Wayland] Encoder GStreamer terminato ripetutamente");
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        } else {
-            failures = 0;
-        }
-        last = Some(frame);
-    }
-}
-
-fn spawn_encoder(
-    spec: FrameSpec,
-    settings: EncoderSettings,
-    frame_tx: &Arc<watch::Sender<Option<Vec<u8>>>>,
-    rt: &tokio::runtime::Handle,
-) -> Result<Encoder, String> {
-    let scale = if settings.scale > 0.05 && settings.scale < 0.98 { settings.scale } else { 1.0 };
-    // Even dimensions keep videoconvert/jpegenc on their fast paths
-    let out_w = (((spec.width as f32 * scale) as u32) & !1).max(2);
-    let out_h = (((spec.height as f32 * scale) as u32) & !1).max(2);
-    let q_str = settings.quality.clamp(30, 90).to_string();
-    let frame_size = spec.width as usize * spec.height as usize * 4;
-
-    let mut cmd = std::process::Command::new("gst-launch-1.0");
-    use_host_environment(&mut cmd);
-    let mut child = cmd
-        .args([
-            "-q",
-            "fdsrc",
-            "fd=0",
-            &format!("blocksize={frame_size}"),
-            "!",
-            "rawvideoparse",
-            &format!("width={}", spec.width),
-            &format!("height={}", spec.height),
-            &format!("format={}", spec.format.gst_name().to_ascii_lowercase()),
-            "framerate=0/1",
-            "!",
-            // Queues put each stage on its own thread. They hold one frame and
-            // block when full, so the writer skips frames instead of queueing them.
-            "queue",
-            "max-size-buffers=1",
-            "max-size-time=0",
-            "max-size-bytes=0",
-            "!",
-            // Scale before converting (fewer pixels to convert), both multithreaded
-            "videoscale",
-            "n-threads=0",
-            "!",
-            &format!("video/x-raw,width={out_w},height={out_h}"),
-            "!",
-            "videoconvert",
-            "n-threads=0",
-            "!",
-            // 4:2:0 chroma: left alone jpegenc picks 4:4:4, ~2.5x bigger and slower frames
-            "video/x-raw,format=I420",
-            "!",
-            "queue",
-            "max-size-buffers=1",
-            "max-size-time=0",
-            "max-size-bytes=0",
-            "!",
-            "jpegenc",
-            &format!("quality={q_str}"),
-            "idct-method=ifast",
-            "!",
-            "fdsink",
-            "fd=1",
-            "sync=false",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        // NOVADESK_GST_DEBUG=1 shows GStreamer errors on the console
-        .stderr(if std::env::var_os("NOVADESK_GST_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() })
-        .spawn()
-        .map_err(|e| format!("Impossibile avviare gst-launch-1.0 (installa GStreamer): {}", e))?;
-
-    let stdin = child.stdin.take().ok_or("stdin di gst-launch non disponibile")?;
-    let stdout = child.stdout.take().ok_or("stdout di gst-launch non disponibile")?;
-    // A 2160x1440 frame is 12 MB: a bigger pipe means far fewer write calls
-    {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20);
-        }
-    }
-    let stdout = {
-        let _guard = rt.enter();
-        tokio::process::ChildStdout::from_std(stdout).map_err(|e| e.to_string())?
-    };
-    rt.spawn(read_jpeg_frames(stdout, frame_tx.clone()));
-
-    Ok(Encoder { child, stdin, spec, version: settings.version })
-}
-
-/// Continuously drains the encoder output, keeping only the latest complete JPEG.
-async fn read_jpeg_frames(mut stdout: impl AsyncRead + Unpin, frame_tx: Arc<watch::Sender<Option<Vec<u8>>>>) {
-    let mut buf = Vec::with_capacity(1024 * 1024);
-    let mut chunk = vec![0u8; 256 * 1024];
-    // Position from which to resume searching for the end-of-image marker
-    let mut scan_from = 2usize;
-
-    loop {
-        let n = match stdout.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        buf.extend_from_slice(&chunk[..n]);
-
-        loop {
-            if buf.len() < 4 {
-                break;
-            }
-            if buf[0] != 0xFF || buf[1] != 0xD8 {
-                match buf.windows(2).position(|w| w == [0xFF, 0xD8]) {
-                    Some(pos) => {
-                        buf.drain(0..pos);
-                        scan_from = 2;
-                    }
-                    None => {
-                        buf.clear();
-                        scan_from = 2;
-                        break;
-                    }
-                }
-                continue;
-            }
-            // jpegenc output contains no embedded thumbnails, so the first EOI ends the frame
-            let start = scan_from.saturating_sub(1).max(2);
-            match buf[start..].windows(2).position(|w| w == [0xFF, 0xD9]) {
-                Some(pos) => {
-                    let eoi = start + pos + 2;
-                    let frame: Vec<u8> = buf.drain(0..eoi).collect();
-                    scan_from = 2;
-                    if frame_tx.send(Some(frame)).is_err() {
-                        return;
-                    }
-                }
-                None => {
-                    scan_from = buf.len();
-                    break;
-                }
-            }
-        }
-    }
-}
-
 /// Strips AppImage runtime paths from a child's environment. The AppImage
 /// launcher points LD_LIBRARY_PATH, PATH, GST_PLUGIN_SYSTEM_PATH_1_0, GIO/GTK
-/// module dirs... into its mount: host tools like gst-launch-1.0 would load
-/// bundled libraries or miss their own plugins (e.g. "no element pipewiresrc").
+/// module dirs... into its mount: host tools (e.g. gsettings) would load
+/// bundled libraries or miss their own modules.
 pub fn use_host_environment(cmd: &mut std::process::Command) {
     let Some(appdir) = std::env::var_os("APPDIR").and_then(|d| d.into_string().ok()) else {
         return;
@@ -559,29 +265,6 @@ pub fn use_host_environment(cmd: &mut std::process::Command) {
         } else {
             cmd.env(&key, kept.join(":"));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn splits_mjpeg_stream() {
-        let Ok(path) = std::env::var("NOVADESK_MJPEG_SAMPLE") else { return };
-        let data = std::fs::read(path).unwrap();
-        let (tx, mut rx) = watch::channel::<Option<Vec<u8>>>(None);
-        let reader = tokio::spawn(read_jpeg_frames(std::io::Cursor::new(data), Arc::new(tx)));
-        let mut frames = 0;
-        while rx.changed().await.is_ok() {
-            let f = rx.borrow_and_update().clone().unwrap();
-            assert_eq!(&f[..2], &[0xFF, 0xD8]);
-            assert_eq!(&f[f.len() - 2..], &[0xFF, 0xD9]);
-            frames += 1;
-        }
-        reader.await.unwrap();
-        println!("frames: {frames}");
-        assert!(frames > 0);
     }
 }
 

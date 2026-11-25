@@ -1786,17 +1786,15 @@ async fn run_streamer(
     let _ = connector;
     // GNOME on Wayland: frames come raw from PipeWire, with the pointer drawn in and
     // only when the screen changed, and go through the same loop as everywhere else
-    // (changed areas, parallel JPEG, video). Until 1.0.14 they went whole through a
+    // (changed areas, parallel JPEG, video). Until 1.0.13 they went whole through a
     // gst-launch JPEG encoder: ~170 KB and ~40 ms of CPU for any change at 2160x1440.
     #[cfg(target_os = "linux")]
     let mut screencast: Option<(crate::screencast::MutterScreenCastStream, String)> = None;
     #[cfg(target_os = "linux")]
     if is_wayland() {
-        let (q, s) = settings.get();
-        match crate::screencast::MutterScreenCastStream::start(q, s, connector).await {
+        match crate::screencast::MutterScreenCastStream::start(connector).await {
             Ok(stream) => {
                 println!("✨ [NovaDesk Stream] Flusso PipeWire Wayland nativo ATTIVO (cursore incorporato, frame solo su cambiamento)");
-                stream.set_video(true);
                 let input_session = stream.input_session();
                 let stream_path = input_session.stream_path().unwrap_or_default().to_string();
                 state.input.set_linked_session(input_session);

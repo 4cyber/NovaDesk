@@ -13,6 +13,11 @@ export const CHANGELOG: ChangelogEntry[] = [
     version: '1.0.14',
     date: '2026-11-25',
     items: [
+      'Mouse molto più fluido quando muovi le cose sul PC remoto (trascinare finestre, scorrere): i movimenti arrivano con il ritmo con cui li fai, anche su Wi-Fi e via relay, invece che a scatti. Servono entrambi i PC aggiornati.',
+      'PC remoto Linux con GNOME (Wayland): viene inviato solo ciò che cambia sullo schermo, come già su Windows. Molta meno banda e meno della metà del processore usato. Non serve più installare GStreamer.',
+      'PC remoto Linux su X11: cattura dello schermo molto più veloce (più del doppio dei fotogrammi al secondo) e il puntatore va finalmente dove lo metti.',
+      'Il telefono e il PC che guardano lo schermo remoto lavorano meno: la decifratura dell\'immagine avviene in un thread separato, così tocco e mouse restano reattivi.',
+      'Windows: l\'immagine parte appena lo schermo cambia, senza attese, e il primo fotogramma di una sessione arriva subito con la qualità scelta.',
       'Rubrica più sicura: un PC salvato si sposta al nuovo indirizzo, o si unisce a un\'altra voce, solo dopo che ha dimostrato di essere lo stesso PC con la sua chiave. Prima bastava che un dispositivo nella rete annunciasse il suo ID. Il PC remoto deve avere la 1.0.14: con le versioni precedenti la voce resta dov\'è.',
       'ID NovaDesk via Internet: se qualcuno fa puntare le tue 9 cifre a un altro PC, NovaDesk se ne accorge, le riporta al tuo e te lo segnala nelle Impostazioni. Chi si collega a un PC in rubrica usa la chiave salvata e non si fa dirottare.',
       'Spegnere l\'accesso via Internet o cambiare il relay non blocca più per qualche secondo chi si sta collegando nella rete locale.',
