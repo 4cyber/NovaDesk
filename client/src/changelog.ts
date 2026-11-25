@@ -10,6 +10,17 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.0.14',
+    date: '2026-11-25',
+    items: [
+      'Rubrica più sicura: un PC salvato si sposta al nuovo indirizzo, o si unisce a un\'altra voce, solo dopo che ha dimostrato di essere lo stesso PC con la sua chiave. Prima bastava che un dispositivo nella rete annunciasse il suo ID. Il PC remoto deve avere la 1.0.14: con le versioni precedenti la voce resta dov\'è.',
+      'ID NovaDesk via Internet: se qualcuno fa puntare le tue 9 cifre a un altro PC, NovaDesk se ne accorge, le riporta al tuo e te lo segnala nelle Impostazioni. Chi si collega a un PC in rubrica usa la chiave salvata e non si fa dirottare.',
+      'Spegnere l\'accesso via Internet o cambiare il relay non blocca più per qualche secondo chi si sta collegando nella rete locale.',
+      'Windows: il servizio di sistema non torna più da solo dopo che lo hai disinstallato. Resta attivo negli aggiornamenti a mano dalla 1.0.14 in poi; aggiornando a mano dalla 1.0.13 va riattivato un\'ultima volta nelle Impostazioni.',
+      'Android: tornando all\'app la lista "Nella tua rete" non si svuota più per un attimo.',
+    ],
+  },
+  {
     version: '1.0.13',
     date: '2026-11-21',
     items: [

@@ -32,7 +32,16 @@ pub struct Discovery {
     registered: Mutex<Option<String>>,
     /// Other hosts by full mDNS name.
     devices: Arc<Mutex<HashMap<String, LanDevice>>>,
+    /// Which browse may still update `devices`: the listener of a browse that
+    /// `refresh` replaced stops at its next event instead of putting back stale hosts.
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Last `refresh` (ms): hosts not seen again since then leave the list after `REFRESH_GRACE_MS`.
+    refreshed_at: std::sync::atomic::AtomicU64,
 }
+
+/// After a refresh, hosts still on the network answer the new queries within a second
+/// or two: until then the list keeps what it had instead of going empty.
+const REFRESH_GRACE_MS: u64 = 5000;
 
 /// Computer name as shown to the other devices.
 pub fn computer_name() -> String {
@@ -63,12 +72,22 @@ fn pick_address(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
 
 /// Browses for hosts and keeps `devices` up to date, on a thread that ends when the
 /// daemon shuts down or a new browse replaces this one.
-fn listen(daemon: &ServiceDaemon, devices: Arc<Mutex<HashMap<String, LanDevice>>>, own: String) -> Result<(), String> {
+fn listen(
+    daemon: &ServiceDaemon,
+    devices: Arc<Mutex<HashMap<String, LanDevice>>>,
+    own: String,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let mine = generation.fetch_add(1, Ordering::AcqRel) + 1;
     let receiver = daemon.browse(SERVICE_TYPE).map_err(|e| e.to_string())?;
     std::thread::Builder::new()
         .name("novadesk-mdns".into())
         .spawn(move || {
             while let Ok(event) = receiver.recv() {
+                if generation.load(Ordering::Acquire) != mine {
+                    break;
+                }
                 match event {
                     ServiceEvent::ServiceResolved(info) => {
                         let id = info.get_property_val_str("id").unwrap_or_default().to_string();
@@ -103,7 +122,8 @@ impl Discovery {
     pub fn start(own_id: &str, port: u16, visible: bool) -> Result<Self, String> {
         let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
         let devices: Arc<Mutex<HashMap<String, LanDevice>>> = Arc::default();
-        listen(&daemon, devices.clone(), own_id.to_string())?;
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        listen(&daemon, devices.clone(), own_id.to_string(), generation.clone())?;
 
         let discovery = Self {
             daemon,
@@ -111,6 +131,8 @@ impl Discovery {
             port,
             registered: Mutex::new(None),
             devices,
+            generation,
+            refreshed_at: std::sync::atomic::AtomicU64::new(0),
         };
         discovery.set_visible(visible);
         Ok(discovery)
@@ -125,10 +147,11 @@ impl Discovery {
     /// Starts looking again from scratch. Queries are repeated less and less often
     /// (up to once an hour): the phone app calls this when it comes back to the
     /// foreground, as while in the background it missed the hosts' announcements.
+    /// The list is not emptied: hosts that do not answer again leave it after a few seconds.
     pub fn refresh(&self) -> Result<(), String> {
-        self.devices.lock().unwrap().clear();
+        self.refreshed_at.store(now_ms(), std::sync::atomic::Ordering::Release);
         // A new browse replaces the old one, whose listener thread then ends
-        listen(&self.daemon, self.devices.clone(), self.own_id.clone())
+        listen(&self.daemon, self.devices.clone(), self.own_id.clone(), self.generation.clone())
     }
 
     /// Announces this host on the network, or withdraws the announcement.
@@ -171,7 +194,13 @@ impl Discovery {
 
     /// Other NovaDesk hosts currently on the network, by name.
     pub fn devices(&self) -> Vec<LanDevice> {
-        let mut list: Vec<LanDevice> = self.devices.lock().unwrap().values().cloned().collect();
+        let refreshed = self.refreshed_at.load(std::sync::atomic::Ordering::Acquire);
+        let mut devices = self.devices.lock().unwrap();
+        if refreshed > 0 && now_ms().saturating_sub(refreshed) >= REFRESH_GRACE_MS {
+            devices.retain(|_, d| d.last_seen >= refreshed);
+        }
+        let mut list: Vec<LanDevice> = devices.values().cloned().collect();
+        drop(devices);
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.host.cmp(&b.host)));
         list
     }

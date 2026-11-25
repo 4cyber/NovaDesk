@@ -88,43 +88,60 @@ function merge(into: SavedDevice, others: SavedDevice[]): SavedDevice {
   return device;
 }
 
-/** Remembers the NovaDesk ID a host told after authentication. Other entries of
- *  the same PC reached the same way (the old IP of a LAN PC) are folded into this one. */
-export function rememberDeviceId(host: string, port: number, deviceId: string) {
+/** Remembers who answered at a saved address after authentication: its NovaDesk ID
+ *  and, from hosts that prove it (`SecureChannel.verifyIdentity`), its identity key.
+ *  Other entries of the same PC (its old IP) are folded into this one only when they
+ *  were saved with that same key: a NovaDesk ID is just a claim, any host can send
+ *  another PC's, and folding takes that PC's name, star, password and Internet ID. */
+export function rememberDeviceId(host: string, port: number, deviceId: string, identityKey: string | null) {
   const id = `${host}:${port}`;
   const devices = loadDevices();
   const current = devices.find(d => d.id === id);
   if (!current) return;
-  const same = devices.filter(d => d.id !== id && d.deviceId === deviceId && isInternet(d) === isInternet(current));
-  const updated = merge({ ...current, deviceId }, same);
+  let base: SavedDevice = current;
+  if (identityKey && current.identityKey && current.identityKey !== identityKey) {
+    // Another PC now has this address (the router gave it away): what the card
+    // knew belongs to the old one, whose name would now lead here
+    base = { id, host, port, name: `PC ${host}`, lastConnected: current.lastConnected };
+  }
+  const same = identityKey
+    ? devices.filter(d => d.id !== id && d.identityKey === identityKey && isInternet(d) === isInternet(current))
+    : [];
+  const updated = merge({ ...base, deviceId, ...(identityKey ? { identityKey } : {}) }, same);
   storeDevices(devices.filter(d => !same.includes(d)).map(d => (d.id === id ? updated : d)));
 }
 
-/** Saved LAN PCs found by discovery at another address: moved there, keeping
- *  everything else. Entries without a NovaDesk ID learn it from discovery when the
- *  address matches. Returns the new list, or `null` if nothing changed. */
-export function followLanDevices(devices: SavedDevice[], lan: { id: string; host: string; port: number }[]): SavedDevice[] | null {
-  let changed = false;
-  let list = devices.map(d => {
-    if (isInternet(d) || d.deviceId) return d;
-    const found = lan.find(l => l.host === d.host && l.port === d.port);
-    if (!found) return d;
-    changed = true;
-    return { ...d, deviceId: found.id };
-  });
-  for (const l of lan) {
-    const id = `${l.host}:${l.port}`;
-    const moved = list.filter(d => !isInternet(d) && d.deviceId === l.id && d.id !== id);
-    if (!moved.length) continue;
-    const here = list.find(d => d.id === id);
-    // That address belonged to another PC, still saved there: leave both alone
-    if (here?.deviceId && here.deviceId !== l.id) continue;
-    const base: SavedDevice = here ?? { ...moved[0], id, host: l.host, port: l.port };
-    const updated = merge({ ...base, deviceId: l.id }, here ? moved : moved.slice(1));
-    changed = true;
-    const at = list.indexOf(here ?? moved[0]);
-    list = list.filter(d => d !== here && !moved.includes(d));
-    list.splice(Math.min(at, list.length), 0, updated);
-  }
-  return changed ? list : null;
+/** A saved LAN PC that discovery sees at another address (the router gave it a new
+ *  IP): that address, to try when its own does not answer. Only for PCs saved with
+ *  their identity key, so the card moves (`moveDevice`) only after the host there
+ *  proves the key: discovery itself is unauthenticated, anyone can announce any ID. */
+export function lanAddressOf(
+  device: SavedDevice,
+  lan: { id: string; host: string; port: number }[],
+): { host: string; port: number } | null {
+  if (isInternet(device) || !device.deviceId || !device.identityKey) return null;
+  // Still announced where it was saved: nothing moved
+  if (lan.some(l => l.host === device.host && l.port === device.port && l.id === device.deviceId)) return null;
+  const found = lan.find(l => l.id === device.deviceId);
+  return found ? { host: found.host, port: found.port } : null;
+}
+
+/** Moves the saved PC `fromId` to `host:port`, where it just proved its identity key
+ *  `identityKey`, keeping its name, star, password and Internet ID. An entry already
+ *  at the new address is folded in. False if the key is not the saved one. */
+export function moveDevice(fromId: string, host: string, port: number, identityKey: string): boolean {
+  const devices = loadDevices();
+  const from = devices.find(d => d.id === fromId);
+  if (!from || isInternet(from) || from.identityKey !== identityKey) return false;
+  const id = `${host}:${port}`;
+  if (id === fromId) return true;
+  const here = devices.find(d => d.id === id);
+  // An entry for another PC at the new address keeps nothing of its own
+  const others = here && (!here.identityKey || here.identityKey === identityKey) ? [here] : [];
+  const moved = merge({ ...from, id, host, port }, others);
+  const at = devices.indexOf(from);
+  const rest = devices.filter(d => d !== from && d !== here);
+  rest.splice(Math.min(at, rest.length), 0, moved);
+  storeDevices(rest);
+  return true;
 }

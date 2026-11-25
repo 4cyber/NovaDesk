@@ -5,7 +5,7 @@ import { RemoteViewer } from './components/RemoteViewer';
 import { Toast, ToastProps } from './components/Toast';
 import { AccessRequestDialog } from './components/AccessRequestDialog';
 import type { SavedCredential } from './secure/channel';
-import { loadDevices, rememberCredential, rememberDeviceId, rememberInternetId } from './devices';
+import { loadDevices, moveDevice, rememberCredential, rememberDeviceId, rememberInternetId } from './devices';
 import { INTERNET_PORT, internetSocketUrl } from './internetId';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -26,6 +26,9 @@ interface ActiveSession {
   filesOnly?: boolean;
   /** The Internet route was tried and is not available here: only the address is left. */
   lanOnly?: boolean;
+  /** A saved PC tried at the address where discovery saw it (`record` is its card):
+   *  the host must prove this identity key, then the card moves here. */
+  expectedIdentity?: string;
 }
 
 export function App() {
@@ -48,6 +51,8 @@ export function App() {
     filesOnly = false,
     /** The address was already tried and did not answer. */
     addressFailed = false,
+    /** See `ActiveSession.expectedIdentity`. */
+    expectedIdentity?: string,
   ) => {
     // On phones the keyboard is still up after typing the password: closed before the
     // remote screen opens, so the page is not resized under it while it starts
@@ -71,7 +76,7 @@ export function App() {
         return;
       }
     }
-    setActiveSession({ host, port, password, credential, socketUrl, record, filesOnly });
+    setActiveSession({ host, port, password, credential, socketUrl, record, filesOnly, expectedIdentity });
   };
 
   const handleDisconnect = useCallback(() => {
@@ -102,10 +107,20 @@ export function App() {
               showToast('ID Internet di questo PC salvato: fuori dalla rete locale NovaDesk si collegherà da solo via Internet', 'info');
             }
           }}
-          onDeviceId={id => {
+          expectedIdentity={activeSession.expectedIdentity}
+          onDeviceId={(id, identityKey) => {
+            const { record, expectedIdentity, host, port } = activeSession;
+            // The saved PC proved it is the one at its new address: the card moves there
+            if (record && expectedIdentity && identityKey === expectedIdentity && port !== INTERNET_PORT) {
+              if (moveDevice(`${record.host}:${record.port}`, host, port, identityKey)) {
+                rememberDeviceId(host, port, id, identityKey);
+                showToast(`Il PC ha un nuovo indirizzo nella rete (${host}): rubrica aggiornata`, 'info');
+                return;
+              }
+            }
             // Kept with the saved PC: found again on the LAN when its IP changes
-            const r = activeSession.record ?? activeSession;
-            rememberDeviceId(r.host, r.port, id);
+            const r = record ?? activeSession;
+            rememberDeviceId(r.host, r.port, id, identityKey);
           }}
           onUnreachable={() => {
             // A saved PC that does not answer at its address: through its Internet ID, if

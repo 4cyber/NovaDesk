@@ -7,7 +7,7 @@
  * over plain http://, where WebCrypto (`crypto.subtle`) is not available.
  * Used by the app and by the browser client (`static/novadesk-web.js`).
  */
-import { ristretto255, ristretto255_hasher } from '@noble/curves/ed25519.js';
+import { ed25519, ristretto255, ristretto255_hasher } from '@noble/curves/ed25519.js';
 import { bytesToNumberLE } from '@noble/curves/utils.js';
 import { sha256, sha512 } from '@noble/hashes/sha2.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
@@ -192,6 +192,8 @@ export class SecureChannel {
   private tx: CipherState | null = null;
   private rx: CipherState | null = null;
   private credential: SavedCredential | null = null;
+  /** The host's confirmation tag: unique to this session, the host signs it (`verifyIdentity`). */
+  private binding: Uint8Array | null = null;
   /** Ask for file transfer only (no screen, no input); set before the first message. */
   filesOnly = false;
 
@@ -255,6 +257,24 @@ export class SecureChannel {
       this.confirm(msg);
     } else if (this.state === 'ok' && msg.type === 'pake_ok') {
       this.verifyHost(msg);
+    }
+  }
+
+  /** The host's identity key (64 hex characters, its Internet ID) if `auth_result.identity`
+   *  proves it holds that key in this very session for the NovaDesk ID `deviceId`;
+   *  `null` otherwise (older hosts send no proof). Same message as `identity_message`
+   *  in server.rs. A saved PC is recognized only by this key: anyone on the LAN can
+   *  announce someone else's NovaDesk ID. */
+  verifyIdentity(proof: unknown, deviceId: string): string | null {
+    if (this.state !== 'ready' || !this.binding || !proof || typeof proof !== 'object') return null;
+    const { key, sig } = proof as { key?: unknown; sig?: unknown };
+    if (typeof key !== 'string' || typeof sig !== 'string' || !/^[0-9a-f]{64}$/.test(key)) return null;
+    try {
+      const keyBytes = Uint8Array.from(key.match(/../g)!, h => parseInt(h, 16));
+      const message = concatBytes(enc('NovaDesk identity v1\0'), this.binding, enc(deviceId));
+      return ed25519.verify(fromB64(sig), message, keyBytes) ? key : null;
+    } catch {
+      return null;
     }
   }
 
@@ -383,6 +403,7 @@ export class SecureChannel {
       return;
     }
     if (kind === 'unattended' && this.credential) this.handlers.onCredential?.(this.credential);
+    this.binding = tag;
     this.tx = new CipherState(keys.c2s);
     this.rx = new CipherState(keys.s2c);
     this.exchanges = {};

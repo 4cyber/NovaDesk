@@ -37,8 +37,12 @@ interface RemoteViewerProps {
   onCredential?: (credential: SavedCredential | null) => void;
   /** The host's Internet ID (`null`: Internet access off), told after authentication. */
   onInternetId?: (id: string | null) => void;
-  /** The host's NovaDesk ID (hosts from 21/11 on). */
-  onDeviceId?: (id: string) => void;
+  /** The host's NovaDesk ID (hosts from 21/11 on) and the identity key it proved
+   *  (`null`: older host, no proof). */
+  onDeviceId?: (id: string, identityKey: string | null) => void;
+  /** The host must prove this identity key (a saved PC tried at the address where
+   *  discovery saw it): another PC there is left at once. */
+  expectedIdentity?: string;
   /** Nothing answers at this address. True: the app is trying another route, say nothing. */
   onUnreachable?: () => boolean;
   onDisconnect: () => void;
@@ -132,6 +136,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   onCredential,
   onInternetId,
   onDeviceId,
+  expectedIdentity,
   onUnreachable,
   onDisconnect,
   onToast,
@@ -549,9 +554,27 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             features: Array.isArray(msg.features) ? msg.features : null,
           });
           if (Array.isArray(msg.monitors)) setMonitors(msg.monitors);
-          // Hosts before 28/10 do not send it: nothing to change then
-          if ('internet_id' in msg) onInternetIdRef.current?.(typeof msg.internet_id === 'string' ? msg.internet_id : null);
-          if (typeof msg.device_id === 'string') onDeviceIdRef.current?.(msg.device_id);
+          // Hosts from 1.0.14 prove their identity key (the same as their Internet ID)
+          const deviceId = typeof msg.device_id === 'string' ? msg.device_id : null;
+          const identityKey = deviceId && 'identity' in msg ? channel.verifyIdentity(msg.identity, deviceId) : null;
+          if (expectedIdentity && identityKey !== expectedIdentity) {
+            authFailed = true;
+            closedByUs = true;
+            ws.close();
+            onToastRef.current('A quell\'indirizzo ora risponde un altro PC: la connessione è stata chiusa', 'warning');
+            onDisconnectRef.current();
+            return;
+          }
+          if ('identity' in msg && !identityKey) {
+            // A proof that does not check out: remember nothing this host claims
+            console.warn('NovaDesk: prova d\'identità del PC remoto non valida');
+          } else {
+            const internetId = typeof msg.internet_id === 'string' ? msg.internet_id : null;
+            // Hosts before 28/10 do not send it: nothing to change then. Hosts with a
+            // proof can only announce their own key as Internet ID
+            if ('internet_id' in msg) onInternetIdRef.current?.(identityKey && internetId !== identityKey ? null : internetId);
+            if (deviceId) onDeviceIdRef.current?.(deviceId, identityKey);
+          }
           if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
           // Only what changes on the screen, drawn over the picture already here, lighter
           // areas stretched over it, or a video stream if this viewer decodes H.264. Older
@@ -802,7 +825,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       }
     };
     // `credential` is read once per connection, like the password
-  }, [host, port, password, socketUrl, filesOnly]);
+  }, [host, port, password, socketUrl, filesOnly, expectedIdentity]);
 
   useEffect(() => {
     const handleFsChange = () => setIsFullscreen(!!document.fullscreenElement);

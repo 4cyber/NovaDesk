@@ -179,6 +179,20 @@ test('auth_result con versione, funzioni e monitor; scelta del monitor', async (
   // Internet access is off in the test host: the key is there, empty
   assert.ok('internet_id' in auth);
   assert.equal(auth.internet_id, null);
+  // The host proves its identity key for this session and its NovaDesk ID
+  const key = s.channel.verifyIdentity(auth.identity, auth.device_id);
+  assert.match(key ?? '', /^[0-9a-f]{64}$/);
+  // Claimed for another NovaDesk ID, or with another key, it does not check out
+  assert.equal(s.channel.verifyIdentity(auth.identity, '000-000-000'), null);
+  assert.equal(s.channel.verifyIdentity({ ...auth.identity, key: 'ab'.repeat(32) }, auth.device_id), null);
+  // A second session gets a different signature for the same key (bound to the session)
+  const s2 = await connect(PASSWORD);
+  const auth2 = s2.messages.find(m => m.type === 'auth_result');
+  assert.equal(s2.channel.verifyIdentity(auth2.identity, auth2.device_id), key);
+  assert.notEqual(auth2.identity.sig, auth.identity.sig);
+  assert.equal(s2.channel.verifyIdentity(auth.identity, auth.device_id), null);
+  s2.ws.close();
+  await s2.closed;
   s.channel.sendJson({ type: 'select_monitor', index: 99 });
   const reply = await s.next(m => m.type === 'monitor');
   assert.equal(reply.index, auth.monitor);

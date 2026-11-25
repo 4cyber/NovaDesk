@@ -16,6 +16,9 @@ export interface SavedDevice {
   internetId?: string;
   /** NovaDesk ID (`213-483-503`): finds the PC again on the LAN when its IP changes. */
   deviceId?: string;
+  /** Identity key the host proved after authentication (64 hex characters, the same as
+   *  its Internet ID): the only thing that tells this PC from one claiming its NovaDesk ID. */
+  identityKey?: string;
 }
 
 export type TouchMode = 'direct' | 'trackpad';

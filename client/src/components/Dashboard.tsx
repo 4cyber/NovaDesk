@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
 import type { SavedCredential } from '../secure/channel';
-import { followLanDevices, lanReachable, loadDevices, storeDevices } from '../devices';
+import { lanAddressOf, lanReachable, loadDevices, storeDevices } from '../devices';
 import { Header } from './Header';
 import { Settings } from './Settings';
 import { ActiveSessions } from './ActiveSessions';
@@ -52,6 +52,9 @@ interface DashboardProps {
     credential?: SavedCredential,
     record?: { host: string; port: number },
     filesOnly?: boolean,
+    addressFailed?: boolean,
+    /** The host must prove this identity key (the saved PC `record`, seen elsewhere). */
+    expectedIdentity?: string,
   ) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
 }
@@ -249,15 +252,6 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     storeDevices(updated);
   };
 
-  // A saved PC that shows up on the LAN at another address (new IP from the router):
-  // the card moves there with its name, star and fixed password
-  useEffect(() => {
-    if (!lanDevices.length) return;
-    const updated = followLanDevices(loadDevices(), lanDevices);
-    if (updated) updateDevices(updated);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lanDevices]);
-
   const saveDevice = (host: string, port: number, name?: string) => {
     const id = `${host}:${port}`;
     const existing = recentDevices.find(d => d.id === id);
@@ -307,6 +301,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
       } else if (DESKTOP_APP) {
         try {
           addr = { host: await invoke<string>('resolve_short_id', { id: deviceId }), port: INTERNET_PORT };
+          if (!trustedPointer(deviceId, addr.host)) return;
         } catch (err) {
           onToast(String(err), 'warning');
           return;
@@ -344,6 +339,15 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     const lan = lanDevices.find(d => d.host === host && d.port === port);
     const saved = recentDevices.find(d => d.id === `${host}:${port}`);
     const credential = saved?.credential;
+    // A saved PC that discovery sees at another address (new IP from the router): tried
+    // there, and the card moves only once the host proves the identity key saved with it
+    // (App.tsx). Discovery alone proves nothing: anyone on the LAN can announce any ID
+    const moved = saved && lanAddressOf(saved, lanDevices);
+    if (saved && moved) {
+      saveDevice(host, port, name);
+      onConnect(moved.host, moved.port, targetPassword, credential, { host, port }, filesOnly, false, saved.identityKey);
+      return;
+    }
     // Without a password the viewer asks whoever sits at that PC to accept
     saveDevice(host, port, lan?.name ?? name);
     // Its Internet ID (announced over the LAN) is only for when the address does not
@@ -352,7 +356,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     if (DESKTOP_APP && (saved?.internetId || saved?.deviceId) && port !== INTERNET_PORT && !lan && !(await lanReachable(host, port))) {
       // Its NovaDesk ID leads to its current Internet ID even if it was never saved
       const internetId = saved.internetId ?? await invoke<string>('resolve_short_id', { id: saved.deviceId }).catch(() => null);
-      if (internetId) {
+      if (internetId && (saved.internetId || trustedPointer(saved.deviceId!, internetId))) {
         onToast('Non risponde nella rete locale: collegamento via Internet', 'info');
         onConnect(internetId, INTERNET_PORT, targetPassword, credential, { host, port }, filesOnly);
         return;
@@ -376,6 +380,15 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
       connectTo(lan.host, lan.port, filesOnly);
       return;
     }
+    // Already in the address book: its saved Internet ID. Anyone who knows the 9 digits
+    // can point them elsewhere (internet.rs), the key saved here cannot be faked
+    const claims = recentDevices.filter(d => d.deviceId === id && (d.port === INTERNET_PORT || d.internetId));
+    // Two saved PCs that claim these digits with different keys: the pointer decides
+    const known = DESKTOP_APP && new Set(claims.map(d => d.identityKey ?? d.internetId ?? d.host)).size === 1 ? claims[0] : undefined;
+    if (known) {
+      connectTo(known.host, known.port, filesOnly);
+      return;
+    }
     if (!DESKTOP_APP) {
       onToast(`Nessun PC con ID ${id} in questa rete. Da qui l'ID funziona solo nella stessa rete: per gli altri usa l'indirizzo IP`, 'warning');
       return;
@@ -385,12 +398,23 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     onToast(`Cerco ${id.replace(/-/g, ' ')} via Internet…`, 'info');
     try {
       const internetId = await invoke<string>('resolve_short_id', { id });
+      if (!trustedPointer(id, internetId)) return;
       connectTo(internetId, INTERNET_PORT, filesOnly, `PC ${id.replace(/-/g, ' ')}`);
     } catch (e) {
       onToast(String(e), 'warning');
     } finally {
       resolvingRef.current = false;
     }
+  };
+
+  /** False (and says why) if the NovaDesk ID `id` now leads to a key other than the
+   *  one a saved PC proved for it: someone pointed the 9 digits elsewhere. */
+  const trustedPointer = (id: string, internetId: string): boolean => {
+    const proven = recentDevices.filter(d => d.deviceId === id && d.identityKey);
+    const saved = proven[0];
+    if (!saved || proven.some(d => d.identityKey === internetId)) return true;
+    onToast(`L'ID ${id.replace(/-/g, ' ')} ora porta a un PC diverso da "${saved.name}" in rubrica: per sicurezza non mi collego. Usa l'ID Internet lungo di quel PC.`, 'warning');
+    return false;
   };
 
   const submitConnect = (filesOnly: boolean) => {

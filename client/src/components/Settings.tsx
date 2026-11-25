@@ -38,6 +38,8 @@ interface InternetView {
   relay: string | null;
   /** NovaDesk ID that leads here over the Internet too, once published. */
   short_id: string | null;
+  /** Someone pointed the NovaDesk ID to another PC meanwhile (put back by the host). */
+  short_id_taken?: boolean;
 }
 
 /** Windows system service (`service/` in the repo). */
@@ -209,7 +211,9 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
     }
   };
 
-  // While going online, ask again until the relay is known and the NovaDesk ID published
+  // While going online, ask again until the relay is known and the NovaDesk ID published.
+  // Once online, the host retries the ID every 30 s (internet.rs): no point asking every 2 s
+  // while n0's ID server is unreachable, for as long as the settings stay open
   useEffect(() => {
     if (!internet?.enabled || (internet.relay && internet.short_id)) {
       setOnlineTries(0);
@@ -218,7 +222,7 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
     const timer = setTimeout(() => {
       if (!internet.relay) setOnlineTries(n => n + 1);
       invoke<InternetView>('get_internet').then(setInternet).catch(() => {});
-    }, 2000);
+    }, internet.relay ? 15000 : 2000);
     return () => clearTimeout(timer);
   }, [internet]);
 
@@ -423,6 +427,11 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                           ? `Il relay personale ${internet.relay_url} non risponde: questo PC non è raggiungibile via Internet. Controlla che sia un iroh-relay raggiungibile in https alla radice dell'indirizzo (percorsi /relay e /ping, WebSocket abilitati sul proxy), oppure svuota il campo per tornare ai relay pubblici.`
                           : 'Collegamento a Internet in corso…'}
                     </p>
+                    {internet.short_id_taken && (
+                      <p className="form-hint warning-text">
+                        Qualcuno ha fatto puntare il tuo ID NovaDesk a un altro PC: NovaDesk l'ha riportato qui, ma può succedere di nuovo. Chi conosce le 9 cifre può farlo, per questo via Internet è più sicuro dare l'ID Internet lungo (o il link/QR) e non accettare richieste di accesso che non aspetti.
+                      </p>
+                    )}
                   </div>
                 )}
                 {internet.enabled && (

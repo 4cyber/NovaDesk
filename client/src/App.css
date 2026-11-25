@@ -929,6 +929,10 @@ button {
   color: var(--text-subtle);
 }
 
+.form-hint.warning-text {
+  color: var(--warning);
+}
+
 .btn-danger {
   background: var(--danger-soft);
   color: var(--danger);

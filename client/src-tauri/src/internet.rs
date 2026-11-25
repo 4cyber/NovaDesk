@@ -154,6 +154,9 @@ pub struct InternetHost {
     pointer: tokio::task::JoinHandle<()>,
     /// The record is published: the host is reachable by its NovaDesk ID too.
     pointer_ok: Arc<std::sync::atomic::AtomicBool>,
+    /// Someone else pointed the NovaDesk ID elsewhere while this host was online.
+    pointer_taken: Arc<std::sync::atomic::AtomicBool>,
+    generation: u64,
     short_id: String,
 }
 
@@ -164,6 +167,9 @@ pub struct InternetStatus {
     pub relay: Option<String>,
     /// NovaDesk ID that also leads here over the Internet, once its record is published.
     pub short_id: Option<String>,
+    /// Someone pointed the NovaDesk ID to another PC (put back, but it may happen again):
+    /// over the Internet the long ID is the one to give out.
+    pub short_id_taken: bool,
 }
 
 impl InternetHost {
@@ -183,9 +189,11 @@ impl InternetHost {
             }
         });
         let pointer_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let pointer = tokio::spawn(keep_pointer(short_id.clone(), endpoint.id(), pointer_ok.clone()));
+        let pointer_taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let generation = POINTER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let pointer = tokio::spawn(keep_pointer(short_id.clone(), endpoint.id(), pointer_ok.clone(), pointer_taken.clone()));
         println!("🌍 [NovaDesk] Accesso via Internet attivo, ID: {}", endpoint.id());
-        Ok(Self { endpoint, task, pointer, pointer_ok, short_id })
+        Ok(Self { endpoint, task, pointer, pointer_ok, pointer_taken, generation, short_id })
     }
 
     pub fn status(&self) -> InternetStatus {
@@ -194,6 +202,7 @@ impl InternetHost {
             id: Some(self.endpoint.id().to_string()),
             relay: self.endpoint.addr().relay_urls().next().map(|u| u.to_string()),
             short_id: published.then(|| self.short_id.clone()),
+            short_id_taken: self.pointer_taken.load(std::sync::atomic::Ordering::Acquire),
         }
     }
 
@@ -201,10 +210,20 @@ impl InternetHost {
         self.task.abort();
         self.pointer.abort();
         // The NovaDesk ID stops leading here (best effort: offline, the record stays
-        // and points to an endpoint that no longer answers)
-        if let Err(e) = publish_pointer(&self.short_id, None).await {
-            eprintln!("⚠️ [NovaDesk] ID breve non ritirato: {}", e);
-        }
+        // and points to an endpoint that no longer answers). In the background: it
+        // takes an Argon2 hash and up to two HTTP requests, and the caller holds the
+        // lock of Internet access meanwhile
+        let (short_id, generation) = (self.short_id.clone(), self.generation);
+        tokio::spawn(async move {
+            let _turn = POINTER_TURN.lock().await;
+            // Internet access was turned on again meanwhile: its record must stay
+            if POINTER_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(e) = publish_pointer(&short_id, None).await {
+                eprintln!("⚠️ [NovaDesk] ID breve non ritirato: {}", e);
+            }
+        });
         self.endpoint.close().await;
         println!("🌍 [NovaDesk] Accesso via Internet disattivato");
     }
@@ -300,13 +319,85 @@ fn pointer_url(key: &iroh::PublicKey) -> String {
     format!("{}/{}", POINTER_RELAY, key.to_z32())
 }
 
+/// Record currently published for a pointer key (`None`: there is none).
+async fn fetch_pointer(client: &reqwest::Client, key: &iroh::PublicKey) -> Result<Option<iroh_dns::pkarr::SignedPacket>, String> {
+    let response = client.get(pointer_url(key)).send().await.map_err(|e| e.to_string())?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(format!("il server degli ID ha risposto {}", response.status()));
+    }
+    let payload = response.bytes().await.map_err(|e| e.to_string())?;
+    // Signed with the key of these 9 digits, or rejected
+    iroh_dns::pkarr::SignedPacket::from_relay_payload(key, &payload)
+        .map(Some)
+        .map_err(|_| "risposta del server degli ID non valida".to_string())
+}
+
+/// Endpoint a pointer record leads to (`None`: withdrawn, or not a NovaDesk record).
+fn pointer_target(packet: &iroh_dns::pkarr::SignedPacket) -> Option<EndpointId> {
+    packet
+        .txt_records(POINTER_NAME)
+        .iter()
+        .find_map(|v| v.strip_prefix("id=")?.trim().parse::<EndpointId>().ok())
+}
+
+/// `packet` signed again with timestamp `micros` (the relay keeps the newest record).
+fn with_timestamp(key: &SecretKey, packet: &iroh_dns::pkarr::SignedPacket, micros: u64) -> Result<iroh_dns::pkarr::SignedPacket, String> {
+    let encoded = packet.encoded_packet();
+    // pkarr's signed form (BEP 44): what `SignedPacket` verifies
+    let mut signable = format!("3:seqi{}e1:v{}:", micros, encoded.len()).into_bytes();
+    signable.extend_from_slice(encoded);
+    let signature = key.sign(&signable);
+    iroh_dns::pkarr::SignedPacket::from_parts_unchecked(
+        key.public().as_bytes(),
+        &signature.to_bytes(),
+        iroh_dns::pkarr::Timestamp::from_micros(micros),
+        encoded,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// What publishing found at the short ID.
+#[derive(Debug, PartialEq, Eq)]
+enum PointerOutcome {
+    Published,
+    /// Someone else had pointed this NovaDesk ID elsewhere (it now points here again).
+    Retaken,
+}
+
+/// A record dated this far ahead was not written by a clock that is merely off:
+/// it is there to make every later record look older.
+const FUTURE_SLACK_MICROS: u64 = 10 * 60 * 1_000_000;
+
 /// Points `short_id` to `target`, or to nothing (Internet access turned off).
-async fn publish_pointer(short_id: &str, target: Option<EndpointId>) -> Result<(), String> {
+/// Anyone who knows the 9 digits can write this record too: the newest one wins,
+/// so a record dated in the future is outdated by dating ours just after it.
+async fn publish_pointer(short_id: &str, target: Option<EndpointId>) -> Result<PointerOutcome, String> {
     let key = pointer_key_async(short_id).await?;
+    let client = http_client()?;
+    let current = fetch_pointer(&client, &key.public()).await.unwrap_or(None);
     let value = format!("id={}", target.map(|t| t.to_string()).unwrap_or_default());
-    let packet = iroh_dns::pkarr::SignedPacket::from_txt_strings(&key, POINTER_NAME, [value], 30)
+    let mut packet = iroh_dns::pkarr::SignedPacket::from_txt_strings(&key, POINTER_NAME, [value], 30)
         .map_err(|e| e.to_string())?;
-    let response = http_client()?
+    let mut outcome = PointerOutcome::Published;
+    if let Some(current) = &current {
+        let foreign = pointer_target(current).is_some_and(|t| Some(t) != target);
+        if foreign && target.is_some() {
+            outcome = PointerOutcome::Retaken;
+        }
+        let theirs = current.timestamp().as_micros();
+        let ours = packet.timestamp().as_micros();
+        if theirs >= ours {
+            if theirs > ours.saturating_add(FUTURE_SLACK_MICROS) && (foreign || target.is_none()) {
+                eprintln!("⚠️ [NovaDesk] Il record dell'ID {} era datato nel futuro: superato", short_id);
+            }
+            let next = theirs.checked_add(1).ok_or("il record dell'ID è stato bloccato da un altro dispositivo")?;
+            packet = with_timestamp(&key, &packet, next)?;
+        }
+    }
+    let response = client
         .put(pointer_url(&key.public()))
         .body(packet.to_relay_payload())
         .send()
@@ -315,16 +406,27 @@ async fn publish_pointer(short_id: &str, target: Option<EndpointId>) -> Result<(
     if !response.status().is_success() {
         return Err(format!("il server degli ID ha risposto {}", response.status()));
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Keeps the record of `short_id` pointing to `target` while the host is online.
-async fn keep_pointer(short_id: String, target: EndpointId, ok: Arc<std::sync::atomic::AtomicBool>) {
+async fn keep_pointer(short_id: String, target: EndpointId, ok: Arc<std::sync::atomic::AtomicBool>, taken: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
     loop {
-        let result = publish_pointer(&short_id, Some(target)).await;
-        ok.store(result.is_ok(), std::sync::atomic::Ordering::Release);
+        let result = {
+            let _turn = POINTER_TURN.lock().await;
+            publish_pointer(&short_id, Some(target)).await
+        };
+        ok.store(result.is_ok(), Ordering::Release);
         let wait = match result {
-            Ok(()) => POINTER_REPUBLISH,
+            Ok(PointerOutcome::Published) => POINTER_REPUBLISH,
+            Ok(PointerOutcome::Retaken) => {
+                // Shown in the settings: the long Internet ID is the one to trust
+                eprintln!("⚠️ [NovaDesk] Qualcuno aveva puntato l'ID {} altrove: ripristinato", short_id);
+                taken.store(true, Ordering::Release);
+                // Checked again sooner: whoever did it may be doing it on a loop
+                POINTER_RETRY
+            }
             Err(e) => {
                 eprintln!("⚠️ [NovaDesk] ID breve non pubblicato: {}", e);
                 POINTER_RETRY
@@ -334,32 +436,27 @@ async fn keep_pointer(short_id: String, target: EndpointId, ok: Arc<std::sync::a
     }
 }
 
+/// One pointer update at a time: a withdrawal still on its way (Internet access
+/// turned off) must not land after the record of the access turned on again.
+static POINTER_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Bumped at each start of Internet access: a withdrawal from an older one is skipped.
+static POINTER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Internet ID (64 hex characters) the NovaDesk ID `short_id` currently points to.
 pub async fn resolve_short_id(short_id: &str) -> Result<String, String> {
     let short_id = normalize_short_id(short_id).ok_or("ID NovaDesk non valido: sono 9 cifre")?;
     let not_online = || format!("Nessun PC con ID {} è raggiungibile via Internet adesso: deve essere acceso, con NovaDesk aperto e l'accesso via Internet attivo", short_id);
     let key = pointer_key_async(&short_id).await?.public();
-    let response = http_client()?
-        .get(pointer_url(&key))
-        .send()
-        .await
-        .map_err(|_| "Server degli ID non raggiungibile: controlla la connessione a Internet".to_string())?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(not_online());
-    }
-    if !response.status().is_success() {
-        return Err(format!("Il server degli ID ha risposto {}", response.status()));
-    }
-    let payload = response.bytes().await.map_err(|e| e.to_string())?;
-    // Signed with the key of these 9 digits, or rejected
-    let packet = iroh_dns::pkarr::SignedPacket::from_relay_payload(&key, &payload)
-        .map_err(|_| "Risposta del server degli ID non valida".to_string())?;
-    packet
-        .txt_records(POINTER_NAME)
-        .iter()
-        .find_map(|v| v.strip_prefix("id=")?.trim().parse::<EndpointId>().ok())
-        .map(|id| id.to_string())
-        .ok_or_else(not_online)
+    let packet = fetch_pointer(&http_client()?, &key).await.map_err(|e| {
+        if e.starts_with("il server") || e.starts_with("risposta") {
+            let mut e = e;
+            e[..1].make_ascii_uppercase();
+            e
+        } else {
+            "Server degli ID non raggiungibile: controlla la connessione a Internet".to_string()
+        }
+    })?;
+    packet.as_ref().and_then(pointer_target).map(|id| id.to_string()).ok_or_else(not_online)
 }
 
 // ---------------------------------------------------------------- viewer side
@@ -532,6 +629,16 @@ mod tests {
         assert_ne!(a, pointer_key("213-483-504").unwrap().public());
     }
 
+    #[test]
+    fn redated_records_verify() {
+        let key = pointer_key("213-483-503").unwrap();
+        let packet = iroh_dns::pkarr::SignedPacket::from_txt_strings(&key, POINTER_NAME, ["id=x"], 30).unwrap();
+        let later = with_timestamp(&key, &packet, packet.timestamp().as_micros() + 5).unwrap();
+        let checked = iroh_dns::pkarr::SignedPacket::from_relay_payload(&key.public(), &later.to_relay_payload()).unwrap();
+        assert_eq!(checked.timestamp().as_micros(), packet.timestamp().as_micros() + 5);
+        assert_eq!(checked.txt_records(POINTER_NAME), vec!["id=x".to_string()]);
+    }
+
     /// Publishes a record on n0's pkarr relay and reads it back, then withdraws it.
     /// Needs Internet: `cargo test --lib internet::tests::short_id_roundtrip -- --ignored --nocapture`
     #[tokio::test]
@@ -546,6 +653,23 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(resolve_short_id(&short).await.unwrap(), target.to_string());
         println!("risolto in {:?}", started.elapsed());
+
+        // Someone who knows the digits points them elsewhere, dated ten years ahead
+        let key = pointer_key(&short).unwrap();
+        let intruder = SecretKey::generate().public();
+        let fake = iroh_dns::pkarr::SignedPacket::from_txt_strings(&key, POINTER_NAME, [format!("id={}", intruder)], 30).unwrap();
+        let ahead = fake.timestamp().as_micros() + 10 * 365 * 24 * 3600 * 1_000_000;
+        let fake = with_timestamp(&key, &fake, ahead).unwrap();
+        let put = http_client().unwrap().put(pointer_url(&key.public())).body(fake.to_relay_payload()).send().await.unwrap();
+        println!("record falso: {}", put.status());
+        if put.status().is_success() {
+            assert_eq!(resolve_short_id(&short).await.unwrap(), intruder.to_string());
+            // The host takes it back at its next publish
+            assert_eq!(publish_pointer(&short, Some(target)).await.unwrap(), PointerOutcome::Retaken);
+            assert_eq!(resolve_short_id(&short).await.unwrap(), target.to_string());
+            assert_eq!(publish_pointer(&short, Some(target)).await.unwrap(), PointerOutcome::Published);
+        }
+
         publish_pointer(&short, None).await.unwrap();
         let err = resolve_short_id(&short).await.unwrap_err();
         println!("dopo il ritiro: {}", err);

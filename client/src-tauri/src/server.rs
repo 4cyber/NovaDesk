@@ -71,6 +71,10 @@ pub struct AppState {
     pub approvals: Approvals,
     /// Internet access (iroh), while it is on.
     pub internet: tokio::sync::Mutex<Option<crate::internet::InternetHost>>,
+    /// Persistent key of this host: its public half is the Internet ID, and it signs
+    /// each session (`identity_proof`) so viewers can tell this PC from one that
+    /// claims its NovaDesk ID.
+    pub identity: iroh::SecretKey,
 }
 
 /// Messages to the viewer, in the order they are sent.
@@ -289,11 +293,18 @@ pub fn generate_password() -> String {
 pub fn create_initial_state() -> Arc<AppState> {
     // The ID identifies this computer to the others (recents, LAN list): keep it
     let mut settings = Settings::load();
+    let mut changed = false;
     if settings.device_id.is_none() {
         settings.device_id = Some(generate_device_id());
-        if let Err(e) = settings.save() {
-            eprintln!("⚠️ [NovaDesk] Impossibile salvare l'ID del dispositivo ({}): cambierà al prossimo avvio", e);
-        }
+        changed = true;
+    }
+    // The identity key exists even with Internet access off: viewers recognize the PC by it
+    if settings.internet_secret.as_deref().and_then(crate::internet::secret_from_hex).is_none() {
+        settings.internet_secret = Some(crate::internet::new_secret_hex());
+        changed = true;
+    }
+    if changed && let Err(e) = settings.save() {
+        eprintln!("⚠️ [NovaDesk] Impossibile salvare l'ID del dispositivo ({}): cambierà al prossimo avvio", e);
     }
     state_with_settings(settings)
 }
@@ -302,8 +313,14 @@ pub(crate) fn state_with_settings(settings: Settings) -> Arc<AppState> {
     let ip = get_local_ip();
     let password = generate_password();
     let device_id = settings.device_id.clone().unwrap_or_else(generate_device_id);
+    let identity = settings
+        .internet_secret
+        .as_deref()
+        .and_then(crate::internet::secret_from_hex)
+        .unwrap_or_else(iroh::SecretKey::generate);
 
     Arc::new(AppState {
+        identity,
         config: RwLock::new(HostConfig {
             device_id,
             password,
@@ -1427,13 +1444,21 @@ pub async fn handle_session(
                 monitor_index = primary_index(&monitors);
                 geometry = monitors[monitor_index].geometry();
                 let keys = ex.into_keys();
-                let ok = serde_json::json!({ "type": "pake_ok", "tag": B64.encode(keys.server_tag()) });
+                let server_tag = keys.server_tag();
+                let ok = serde_json::json!({ "type": "pake_ok", "tag": B64.encode(server_tag) });
                 let _ = out_tx.send(Outgoing::Plain(ok.to_string())).await;
                 let _ = out_tx.send(Outgoing::Encrypt(CipherState::new(&keys.server_to_client))).await;
                 rx_cipher = Some(CipherState::new(&keys.client_to_server));
                 authenticated.store(true, Ordering::Relaxed);
 
-                let internet_id = state.internet.lock().await.as_ref().and_then(|h| h.status().id);
+                // From the settings, not `state.internet`: that lock is held while Internet
+                // access starts or stops, and logins must not wait for it
+                let internet_id = state
+                    .settings
+                    .read()
+                    .unwrap()
+                    .internet_enabled
+                    .then(|| state.identity.public().to_string());
                 let device_id = state.config.read().unwrap().device_id.clone();
                 let res = serde_json::json!({
                     "type": "auth_result",
@@ -1446,6 +1471,7 @@ pub async fn handle_session(
                     // Known only after authentication: the viewer remembers it to come back from outside
                     "internet_id": internet_id,
                     // The viewer keeps a saved PC by it: it stays the same when the IP changes
+                    "identity": identity_proof(&state.identity, &server_tag, &device_id),
                     "device_id": device_id,
                     // Viewers explain a missing feature instead of a button doing nothing
                     "features": HOST_FEATURES,
@@ -2739,6 +2765,23 @@ impl FrameSource {
         }
         self.dxgi_retry_at = Some(Instant::now() + Duration::from_secs(1));
     }
+}
+
+/// Proof that this session's host holds the key `identity`: its signature over the
+/// session's confirmation tag (unique to this session, so it cannot be replayed by
+/// another host) and the NovaDesk ID it claims. The viewer moves or merges saved
+/// PCs only on a proof matching the key it already knows (client/src/devices.ts).
+pub fn identity_proof(identity: &iroh::SecretKey, server_tag: &[u8; 32], device_id: &str) -> serde_json::Value {
+    let signature = identity.sign(&identity_message(server_tag, device_id));
+    serde_json::json!({ "key": identity.public().to_string(), "sig": B64.encode(signature.to_bytes()) })
+}
+
+/// What `identity_proof` signs; `client/src/identity.ts` rebuilds the same bytes.
+pub fn identity_message(server_tag: &[u8; 32], device_id: &str) -> Vec<u8> {
+    let mut msg = b"NovaDesk identity v1\0".to_vec();
+    msg.extend_from_slice(server_tag);
+    msg.extend_from_slice(device_id.as_bytes());
+    msg
 }
 
 /// Turns Internet access on or off as the settings say (creating the
