@@ -2208,7 +2208,7 @@ fn frame_hash(data: &[u8]) -> u64 {
 #[derive(Clone, Copy)]
 enum PixelOrder {
     Rgba,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     Bgra,
 }
 
@@ -2613,6 +2613,11 @@ struct FrameSource {
     /// Connection to the system service's agent, for protected desktops.
     #[cfg(windows)]
     agent: Option<crate::agent::AgentLink>,
+    /// X11 capture through shared memory; xcap when it cannot start.
+    #[cfg(target_os = "linux")]
+    x11: Option<crate::x11capture::X11Capture>,
+    #[cfg(target_os = "linux")]
+    x11_unavailable: bool,
 }
 
 impl FrameSource {
@@ -2688,10 +2693,54 @@ impl FrameSource {
             return Ok(frame);
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(frame) = self.capture_x11(geometry, cursor) {
+            return Ok(frame);
+        }
+
         Ok(capture_xcap(geometry, cursor, self.last_hash)?.map(|(frame, hash)| {
             self.last_hash = hash;
             frame
         }))
+    }
+
+    /// Frame from the X11 shared memory capture; `None`: use xcap (no X11 session,
+    /// no MIT-SHM, or it just failed: tried again from scratch on the next frame).
+    #[cfg(target_os = "linux")]
+    fn capture_x11(&mut self, geometry: ScreenGeometry, cursor: Option<(i32, i32)>) -> Option<Option<RawFrame>> {
+        // Under Wayland the X server is XWayland, which sees only its own windows
+        if self.x11_unavailable || is_wayland() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return None;
+        }
+        let ScreenGeometry { x, y, width, height } = geometry;
+        if !self.x11.as_ref().is_some_and(|c| c.covers(x, y, width, height)) {
+            self.x11 = None;
+            match crate::x11capture::X11Capture::new(x, y, width, height) {
+                Ok(capture) => self.x11 = Some(capture),
+                Err(e) => {
+                    eprintln!("ℹ️ [NovaDesk Stream] Cattura X11 a memoria condivisa non disponibile ({}), uso xcap", e);
+                    self.x11_unavailable = true;
+                    return None;
+                }
+            }
+        }
+        let (data, width, height) = match self.x11.as_mut()?.capture() {
+            Ok(captured) => captured,
+            Err(e) => {
+                // Screen resized, server gone...: a new capture next time
+                eprintln!("⚠️ [NovaDesk Stream] Cattura X11: {}", e);
+                self.x11 = None;
+                return None;
+            }
+        };
+        let cursor = cursor_in_frame(cursor, geometry, width, height);
+        let pointer = cursor.map_or(u64::MAX, |(x, y, _)| ((x as u32 as u64) << 32) | y as u32 as u64);
+        let hash = (frame_hash(&data) ^ pointer).wrapping_mul(0x0000_0100_0000_01b3) | 1;
+        if hash == self.last_hash {
+            return Some(None);
+        }
+        self.last_hash = hash;
+        Some(Some(RawFrame { data, width, height, order: PixelOrder::Bgra, cursor, changed: None }))
     }
 
     /// Frame from Desktop Duplication; `None` means "use GDI this time"
