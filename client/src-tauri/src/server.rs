@@ -1156,6 +1156,13 @@ pub async fn handle_session(
     // Host's screen blacked out for whoever sits there
     let mut privacy: Option<PrivacyScreen> = None;
     let input_blocked = Arc::new(AtomicBool::new(false));
+    // Mouse and keyboard of the viewer, applied on their own thread (see playout.rs)
+    let input = {
+        let state = state.clone();
+        crate::playout::Player::start(move |(val, geometry): (serde_json::Value, ScreenGeometry)| {
+            apply_input(&state, &val, geometry)
+        })
+    };
     // Authenticated with the temporary password (not the fixed one)
     let mut used_temporary_password = false;
     // Viewer asked for file transfer only: no screen capture, no input
@@ -1292,7 +1299,7 @@ pub async fn handle_session(
                     let allowed = state.config.read().unwrap().allow_file_transfer;
                     t.command(&val, allowed).await;
                 } else {
-                    handle_viewer_command(&state, &val, &flow, &settings, geometry, clipboard.as_deref());
+                    handle_viewer_command(&state, val, &flow, &settings, geometry, clipboard.as_deref(), &input);
                 }
             }
             continue;
@@ -1503,6 +1510,8 @@ pub async fn handle_session(
     if let Some(id) = log_id {
         state.access_log.session_ended(id);
     }
+    // What the viewer sent is applied before its keys are released
+    let _ = tokio::task::spawn_blocking(move || input.finish(Duration::from_secs(1))).await;
     // A key held when the viewer left would stay pressed
     if authenticated.load(Ordering::Relaxed) {
         state.input.release_all_keys();
@@ -1551,11 +1560,12 @@ async fn closed_by_host(kicked: &mut Option<watch::Receiver<bool>>) {
 /// Runs one command from an authenticated viewer.
 fn handle_viewer_command(
     state: &AppState,
-    val: &serde_json::Value,
+    val: serde_json::Value,
     flow: &FlowControl,
     settings: &StreamSettings,
     geometry: ScreenGeometry,
     clipboard: Option<&ClipboardSync>,
+    input: &crate::playout::Player<(serde_json::Value, ScreenGeometry)>,
 ) {
     let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match msg_type {
@@ -1585,45 +1595,55 @@ fn handle_viewer_command(
                 }),
             });
         }
-        _ => {
-            if !state.config.read().unwrap().allow_mouse_keyboard {
-                return;
-            }
-            let input = &state.input;
-            let str_field = |name: &str| val.get(name).and_then(|v| v.as_str()).unwrap_or("");
-            let button = || val.get("button").and_then(|v| v.as_i64()).unwrap_or(0);
-            match msg_type {
-                "mouse_move" => {
-                    let norm_x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let norm_y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    input.move_mouse_normalized(
-                        norm_x,
-                        norm_y,
-                        (geometry.x, geometry.y),
-                        (geometry.width, geometry.height),
-                    );
-                }
-                "mouse_move_relative" => {
-                    let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    input.move_mouse_relative(dx.round() as i32, dy.round() as i32);
-                }
-                "mouse_down" => input.mouse_down(button()),
-                "mouse_up" => input.mouse_up(button()),
-                "mouse_click" => input.mouse_click(button()),
-                "mouse_wheel" => {
-                    let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
-                    input.mouse_wheel(delta_y);
-                }
-                "key_down" => input.key_down(str_field("code"), str_field("key")),
-                "key_up" => input.key_up(str_field("code"), str_field("key")),
-                "text_input" => input.text_input(str_field("text")),
-                "special_key" => input.special_key(str_field("key")),
-                // The viewer lost the focus: releases it could not see would never come
-                "release_keys" => input.release_all_keys(),
-                _ => {}
-            }
+        // Mouse and keyboard go to the session's input thread, moves with the timing
+        // they were made with (see playout.rs)
+        "mouse_move" => {
+            let t = val.get("t").and_then(|v| v.as_f64()).filter(|t| t.is_finite());
+            input.send(crate::playout::Job::Move { job: (val, geometry), t });
         }
+        _ => input.send(crate::playout::Job::Other((val, geometry))),
+    }
+}
+
+/// Applies a mouse or keyboard message of the viewer (on the session's input thread).
+fn apply_input(state: &AppState, val: &serde_json::Value, geometry: ScreenGeometry) {
+    if !state.config.read().unwrap().allow_mouse_keyboard {
+        return;
+    }
+    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let input = &state.input;
+    let str_field = |name: &str| val.get(name).and_then(|v| v.as_str()).unwrap_or("");
+    let button = || val.get("button").and_then(|v| v.as_i64()).unwrap_or(0);
+    match msg_type {
+        "mouse_move" => {
+            let norm_x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let norm_y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            input.move_mouse_normalized(
+                norm_x,
+                norm_y,
+                (geometry.x, geometry.y),
+                (geometry.width, geometry.height),
+            );
+        }
+        "mouse_move_relative" => {
+            let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            input.move_mouse_relative(dx.round() as i32, dy.round() as i32);
+        }
+        "mouse_down" => input.mouse_down(button()),
+        "mouse_up" => input.mouse_up(button()),
+        "mouse_click" => input.mouse_click(button()),
+        "mouse_wheel" => {
+            let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
+            input.mouse_wheel(delta_y);
+        }
+        "key_down" => input.key_down(str_field("code"), str_field("key")),
+        "key_up" => input.key_up(str_field("code"), str_field("key")),
+        "text_input" => input.text_input(str_field("text")),
+        "special_key" => input.special_key(str_field("key")),
+        // The viewer lost the focus: releases it could not see would never come
+        "release_keys" => input.release_all_keys(),
+        _ => {}
     }
 }
 
@@ -1731,6 +1751,16 @@ async fn send_heartbeats(
     }
 }
 
+/// A capture of the fallback streaming loop under way, with what its frame is encoded as.
+struct Capturing {
+    task: tokio::task::JoinHandle<(FrameSource, Result<Option<RawFrame>, EncodeError>)>,
+    sharp: Picture,
+    light: Option<Picture>,
+    stretch: bool,
+    video: bool,
+    want_key: bool,
+}
+
 async fn run_streamer(
     state: Arc<AppState>,
     out_tx: mpsc::Sender<Outgoing>,
@@ -1791,6 +1821,10 @@ async fn run_streamer(
     // while the next frame is captured
     let video_worker = VideoWorker::start(video_bitrate(settings.get(), 0));
     let mut video_failures = 0;
+    // The capture under way. It runs beside the loop: frames that finish encoding
+    // meanwhile go out at once instead of waiting for it (and for the pause between
+    // two captures), up to 16 ms + a capture later than they could.
+    let mut capturing: Option<Capturing> = None;
 
     loop {
         let pending = encoding.len();
@@ -1844,12 +1878,70 @@ async fn run_streamer(
                     break;
                 }
             },
-            // Frames still encoding count against the viewer's in-flight budget
-            _ = flow.wait_slot(pending.saturating_sub(1)), if pending < encoders => {
-                let wait = MIN_CAPTURE_INTERVAL.saturating_sub(last_capture.elapsed());
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
+            captured = async { (&mut capturing.as_mut().unwrap().task).await }, if capturing.is_some() => {
+                let Capturing { sharp, light, stretch, video, want_key, .. } = capturing.take().unwrap();
+                let captured = captured.map(|(src, result)| {
+                    source = Some(src);
+                    result
+                });
+                match captured {
+                    Ok(Ok(frame)) => {
+                        // Asked of the screen as it is now: waiting for a slow link to take
+                        // the last frame says nothing about what happened meanwhile
+                        let busy = frame.as_ref().is_some_and(|f| f.moves_a_lot());
+                        if busy {
+                            last_busy = Instant::now();
+                        }
+                        // Screen unchanged since the last frame: nothing to send
+                        if let Some(frame) = frame {
+                            if video {
+                                let step = if settings.adaptive() { flow.step() } else { flow.step().min(MANUAL_STEPS) };
+                                let bitrate = video_bitrate(sharp, step);
+                                encoding.push_back(video_worker.encode(move |encoder| {
+                                    encoder.set_bitrate(bitrate);
+                                    if want_key {
+                                        encoder.request_keyframe();
+                                    }
+                                    let encoded = frame.encode_video(sharp.1, encoder);
+                                    // Key frames are heavy by design, like whole JPEG pictures:
+                                    // measured, one would step down, which starts a new encoder,
+                                    // which sends another key frame
+                                    let key = matches!(&encoded, Ok((Encoded::Video(bytes), _)) if is_key_frame(bytes));
+                                    (encoded, !key)
+                                }));
+                            } else {
+                                // Whole pictures sent on purpose are heavy by design: they do not measure the link
+                                let measured = !stretch || frame.changed.is_some();
+                                encoding.push_back(blocking_task(move || (frame.encode(sharp, light), measured)));
+                            }
+                        } else if want_key {
+                            // Nothing captured this time: still owed
+                            settings.keyframe.store(true, Ordering::Release);
+                        }
+                        if let Some(area) = left_light.filter(|_| !busy && encoding.is_empty() && last_busy.elapsed() >= REFINE_AFTER)
+                            && let Some(frame) = source.as_ref().and_then(|src| src.previous.clone())
+                        {
+                            // Calm again: what went lighter, sharp, from the frame the viewer has
+                            left_light = None;
+                            encoding.push_back(blocking_task(move || (frame.encode_area(sharp, area), false)));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("⚠️ [NovaDesk Stream] Errore cattura frame: {}", e);
+                        // The next capture in 200 ms
+                        last_capture = Instant::now() + Duration::from_millis(200) - MIN_CAPTURE_INTERVAL;
+                    }
+                    Err(e) => {
+                        eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
+                        break;
+                    }
                 }
+            }
+            // Frames still encoding count against the viewer's in-flight budget
+            _ = async {
+                flow.wait_slot(pending.saturating_sub(1)).await;
+                tokio::time::sleep_until((last_capture + MIN_CAPTURE_INTERVAL).into()).await;
+            }, if pending < encoders && capturing.is_none() => {
                 last_capture = Instant::now();
 
                 let mut src = source.take().unwrap_or_default();
@@ -1888,68 +1980,14 @@ async fn run_streamer(
                 let input_state = state.clone();
 
                 // The capture state (DXGI duplication on Windows) travels with the task
-                let captured = tokio::task::spawn_blocking(move || {
+                let task = tokio::task::spawn_blocking(move || {
                     // Hidden for the viewer, but shown once someone over there moves it
                     let visible = |pos: (i32, i32)| show_cursor || input_state.input.moved_on_host(pos);
                     let cursor = input_state.input.cursor_position().filter(|&pos| visible(pos));
                     let result = src.capture(geometry, cursor, &visible);
                     (src, result)
-                }).await.map(|(src, result)| {
-                    source = Some(src);
-                    result
                 });
-
-                match captured {
-                    Ok(Ok(frame)) => {
-                        // Asked of the screen as it is now: waiting for a slow link to take
-                        // the last frame says nothing about what happened meanwhile
-                        let busy = frame.as_ref().is_some_and(|f| f.moves_a_lot());
-                        if busy {
-                            last_busy = Instant::now();
-                        }
-                        // Screen unchanged since the last frame: nothing to send
-                        if let Some(frame) = frame {
-                            if video {
-                                let step = if settings.adaptive() { flow.step() } else { flow.step().min(MANUAL_STEPS) };
-                                let bitrate = video_bitrate(sharp, step);
-                                encoding.push_back(video_worker.encode(move |encoder| {
-                                    encoder.set_bitrate(bitrate);
-                                    if want_key {
-                                        encoder.request_keyframe();
-                                    }
-                                    let encoded = frame.encode_video(sharp.1, encoder);
-                                    // Key frames are heavy by design, like whole JPEG pictures:
-                                    // measured, one would step down, which starts a new encoder,
-                                    // which sends another key frame
-                                    let key = matches!(&encoded, Ok((Encoded::Video(bytes), _)) if is_key_frame(bytes));
-                                    (encoded, !key)
-                                }));
-                            } else {
-                                // Whole pictures sent on purpose are heavy by design: they do not measure the link
-                                let measured = !stretch || frame.changed.is_some();
-                                encoding.push_back(blocking_task(move || (frame.encode(sharp, light), measured)));
-                            }
-                        } else if want_key {
-                            // Nothing captured this time: still owed
-                            settings.keyframe.store(true, Ordering::Release);
-                        }
-                        if let Some(area) = left_light.filter(|_| !busy && pending == 0 && last_busy.elapsed() >= REFINE_AFTER)
-                            && let Some(frame) = source.as_ref().and_then(|src| src.previous.clone())
-                        {
-                            // Calm again: what went lighter, sharp, from the frame the viewer has
-                            left_light = None;
-                            encoding.push_back(blocking_task(move || (frame.encode_area(sharp, area), false)));
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        eprintln!("⚠️ [NovaDesk Stream] Errore cattura frame: {}", e);
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    Err(e) => {
-                        eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
-                        break;
-                    }
-                }
+                capturing = Some(Capturing { task, sharp, light, stretch, video, want_key });
             }
         }
     }
@@ -2179,24 +2217,30 @@ fn draw_cursor(buf: &mut [u8], width: u32, height: u32, x: i32, y: i32, factor: 
     }
 }
 
-/// Fast non-cryptographic hash used to skip unchanged frames.
+/// Fast non-cryptographic hash used to skip unchanged frames. Four independent lanes:
+/// one chain of multiplications took 2.6 ms per 2160x1440 frame, this 1.1 ms (it runs
+/// up to 60 times a second on a still screen).
 fn frame_hash(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let (chunks, remainder) = data.as_chunks::<8>();
+    const K: u64 = 0x0000_0100_0000_01b3;
+    let mut h = [0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9];
+    let (chunks, remainder) = data.as_chunks::<32>();
     for c in chunks {
-        let v = u64::from_le_bytes(*c);
-        h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+        for (i, lane) in h.iter_mut().enumerate() {
+            let v = u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap());
+            *lane = (*lane ^ v).wrapping_mul(K).rotate_left(29);
+        }
     }
+    let mut out = h[0] ^ h[1].rotate_left(16) ^ h[2].rotate_left(32) ^ h[3].rotate_left(48);
     for &b in remainder {
-        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        out = (out ^ b as u64).wrapping_mul(K);
     }
-    h | 1
+    out | 1
 }
 
 #[derive(Clone, Copy)]
 enum PixelOrder {
     Rgba,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     Bgra,
 }
 
@@ -2601,6 +2645,11 @@ struct FrameSource {
     /// Connection to the system service's agent, for protected desktops.
     #[cfg(windows)]
     agent: Option<crate::agent::AgentLink>,
+    /// X11 capture through shared memory; xcap when it cannot start.
+    #[cfg(target_os = "linux")]
+    x11: Option<crate::x11capture::X11Capture>,
+    #[cfg(target_os = "linux")]
+    x11_unavailable: bool,
 }
 
 impl FrameSource {
@@ -2676,10 +2725,56 @@ impl FrameSource {
             return Ok(frame);
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(frame) = self.capture_x11(geometry, cursor) {
+            return Ok(frame);
+        }
+
         Ok(capture_xcap(geometry, cursor, self.last_hash)?.map(|(frame, hash)| {
             self.last_hash = hash;
             frame
         }))
+    }
+
+    /// Frame from the X11 shared memory capture; `None`: use xcap (no X11 session,
+    /// no MIT-SHM, or it just failed: tried again from scratch on the next frame).
+    #[cfg(target_os = "linux")]
+    fn capture_x11(&mut self, geometry: ScreenGeometry, cursor: Option<(i32, i32)>) -> Option<Option<RawFrame>> {
+        // Under Wayland the X server is XWayland, which sees only its own windows
+        if self.x11_unavailable || is_wayland() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return None;
+        }
+        let ScreenGeometry { x, y, width, height } = geometry;
+        if !self.x11.as_ref().is_some_and(|c| c.covers(x, y, width, height)) {
+            self.x11 = None;
+            match crate::x11capture::X11Capture::new(x, y, width, height) {
+                Ok(capture) => self.x11 = Some(capture),
+                Err(e) => {
+                    eprintln!("ℹ️ [NovaDesk Stream] Cattura X11 a memoria condivisa non disponibile ({}), uso xcap", e);
+                    self.x11_unavailable = true;
+                    return None;
+                }
+            }
+        }
+        let (data, width, height) = match self.x11.as_mut()?.capture() {
+            Ok(captured) => captured,
+            Err(e) => {
+                // Screen resized, server gone...: a new capture next time
+                eprintln!("⚠️ [NovaDesk Stream] Cattura X11: {}", e);
+                self.x11 = None;
+                return None;
+            }
+        };
+        let cursor = cursor_in_frame(cursor, geometry, width, height);
+        let pointer = cursor.map_or(u64::MAX, |(x, y, _)| ((x as u32 as u64) << 32) | y as u32 as u64);
+        let hash = (frame_hash(data) ^ pointer).wrapping_mul(0x0000_0100_0000_01b3) | 1;
+        if hash == self.last_hash {
+            // Still screen: not even copied
+            return Some(None);
+        }
+        self.last_hash = hash;
+        let data = Arc::new(data.to_vec());
+        Some(Some(RawFrame { data, width, height, order: PixelOrder::Bgra, cursor, changed: None }))
     }
 
     /// Frame from Desktop Duplication; `None` means "use GDI this time"
@@ -2857,6 +2952,12 @@ pub async fn start_server(state: Arc<AppState>) {
         }
     };
 
+    // Frames, acknowledges and pointer moves are small writes that must leave at once:
+    // with Nagle a write waits for the acknowledge of the one before, which the other
+    // side may delay (up to 200 ms on Windows), and the picture and the pointer stutter
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp: &mut tokio::net::TcpStream| {
+        let _ = tcp.set_nodelay(true);
+    });
     if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
         eprintln!("❌ [NovaDesk Host] Errore server Axum: {}", e);
     }

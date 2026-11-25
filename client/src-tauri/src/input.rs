@@ -69,14 +69,16 @@ impl MutterSession {
         if let Some(p) = self.proxy() {
             let x = norm_x.clamp(0.0, 1.0) * (w.saturating_sub(1)) as f64;
             let y = norm_y.clamp(0.0, 1.0) * (h.saturating_sub(1)) as f64;
-            let _ = p.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(stream.as_str(), x, y));
+            // No reply awaited: moves come up to 125 a second, and waiting for the
+            // compositor's main loop to answer each one held the next ones back
+            let _ = p.call_noreply("NotifyPointerMotionAbsolute", &(stream.as_str(), x, y));
         }
         true
     }
 
     fn move_mouse_relative(&self, dx: f64, dy: f64) {
         if let Some(p) = self.proxy() {
-            let _ = p.call::<_, _, ()>("NotifyPointerMotionRelative", &(dx, dy));
+            let _ = p.call_noreply("NotifyPointerMotionRelative", &(dx, dy));
         }
     }
 
@@ -319,6 +321,15 @@ impl InputController {
     pub fn move_mouse(&self, x: i32, y: i32) {
         #[cfg(target_os = "linux")]
         {
+            // X11 session: XTest puts the pointer exactly there. The relative motion below
+            // goes through pointer acceleration and from a guessed start: with GNOME on
+            // Xorg the pointer landed far from the viewer's (asked 540,360, got 1114,1233)
+            if std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "x11")
+                && self.with_enigo(|e| e.move_mouse(x, y, Coordinate::Abs).is_ok()) == Some(true)
+            {
+                *self.last_abs_pos.lock().unwrap() = (x, y);
+                return;
+            }
             // Without an absolute-capable backend, emulate absolute motion with deltas
             let (dx, dy) = {
                 let mut pos_guard = self.last_abs_pos.lock().unwrap();

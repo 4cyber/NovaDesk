@@ -28,9 +28,13 @@ pub mod inputblock;
 #[cfg(desktop)]
 pub mod internet;
 #[cfg(desktop)]
+pub mod playout;
+#[cfg(desktop)]
 pub mod privacy;
 #[cfg(target_os = "linux")]
 pub mod pwcapture;
+#[cfg(target_os = "linux")]
+pub mod x11capture;
 #[cfg(target_os = "linux")]
 pub mod screencast;
 #[cfg(desktop)]

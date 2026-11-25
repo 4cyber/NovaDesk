@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import type { DragEvent, FC, FormEvent, MouseEvent, WheelEvent, TouchEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { DragEvent, FC, FormEvent, MouseEvent, PointerEvent as ReactPointerEvent, WheelEvent, TouchEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Maximize2, Minimize2, X, MousePointer2, Hand, ShieldAlert, Command,
   Pin, PinOff, LoaderCircle, Keyboard, FolderOpen, ClipboardCopy, Lock, Monitor, EyeOff, MousePointer
@@ -95,6 +95,17 @@ interface RemoteCopy {
 }
 
 const copyLabel = (c: RemoteCopy) => (c.files.length === 1 ? c.files[0].name : `${c.files.length} elementi`);
+
+/** Shortest spacing (by the time of their events) between two pointer moves sent to the
+ *  host: 125 per second, as many as a common mouse reports. */
+const MOVE_INTERVAL_MS = 8;
+const HAS_POINTER_EVENTS = typeof window !== 'undefined' && 'PointerEvent' in window;
+/** Time of an input event on the `performance.now()` clock (older webviews stamp events
+ *  with the epoch time: then the time it is handled). */
+const eventTime = (stamp: number) => {
+  const now = performance.now();
+  return stamp > 0 && stamp <= now + 1 && now - stamp < 5000 ? stamp : now;
+};
 
 /** A mouse or trackpad shows the local pointer, so the host's one is not drawn in the frames. */
 const FINE_POINTER = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: fine)').matches;
@@ -261,53 +272,61 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     }
   }, []);
 
-  // Pointer motion is coalesced to one message per animation frame:
-  // mouse/touch events fire far more often than the remote screen can update.
-  const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
+  // Pointer motion: at most one message every MOVE_INTERVAL_MS (by the time of the
+  // events), each with the time its event happened. It used to go once per animation
+  // frame, which a busy page (decrypting and drawing frames) delays: moves then left in
+  // bunches and the host applied them that way, so what follows the pointer over there
+  // (a dragged window, a scrolled page) moved in jerks. Hosts that know `t` apply each
+  // move with the spacing it had here (src-tauri/src/playout.rs); older ones ignore it.
+  const pendingMoveRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const pendingRelRef = useRef({ dx: 0, dy: 0 });
-  const moveRafRef = useRef<number | null>(null);
+  const lastMoveAtRef = useRef(-Infinity);
+  const lastRelAtRef = useRef(-Infinity);
+  const moveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const flushMoves = useCallback(() => {
-    moveRafRef.current = null;
-    if (pendingMoveRef.current) {
-      sendWs({ type: 'mouse_move', ...pendingMoveRef.current });
+    if (moveTimerRef.current !== null) clearTimeout(moveTimerRef.current);
+    moveTimerRef.current = null;
+    const move = pendingMoveRef.current;
+    if (move) {
+      sendWs({ type: 'mouse_move', x: move.x, y: move.y, t: Math.round(move.t * 10) / 10 });
+      lastMoveAtRef.current = move.t;
       pendingMoveRef.current = null;
     }
     const rel = pendingRelRef.current;
     if (rel.dx !== 0 || rel.dy !== 0) {
       sendWs({ type: 'mouse_move_relative', dx: rel.dx, dy: rel.dy });
+      lastRelAtRef.current = performance.now();
       pendingRelRef.current = { dx: 0, dy: 0 };
     }
   }, [sendWs]);
 
-  const scheduleFlush = useCallback(() => {
-    if (moveRafRef.current === null) {
-      moveRafRef.current = requestAnimationFrame(flushMoves);
-    }
+  /** Sends now if the last move went at least MOVE_INTERVAL_MS before `since`, else soon. */
+  const flushAfter = useCallback((since: number) => {
+    if (since >= MOVE_INTERVAL_MS) flushMoves();
+    else if (moveTimerRef.current === null) moveTimerRef.current = setTimeout(flushMoves, MOVE_INTERVAL_MS - since);
   }, [flushMoves]);
 
-  const queueMove = useCallback((x: number, y: number) => {
-    pendingMoveRef.current = { x, y };
-    scheduleFlush();
-  }, [scheduleFlush]);
+  /** A pointer position (0..1) and the time of its event (`eventTime`). */
+  const queueMove = useCallback((x: number, y: number, t: number) => {
+    pendingMoveRef.current = { x, y, t };
+    flushAfter(t - lastMoveAtRef.current);
+  }, [flushAfter]);
 
   const queueRelativeMove = useCallback((dx: number, dy: number) => {
     pendingRelRef.current.dx += dx;
     pendingRelRef.current.dy += dy;
-    scheduleFlush();
-  }, [scheduleFlush]);
+    flushAfter(performance.now() - lastRelAtRef.current);
+  }, [flushAfter]);
 
   // Buttons must apply at the latest pointer position, so flush pending motion first
   const sendWithMoves = useCallback((msg: object) => {
-    if (moveRafRef.current !== null) {
-      cancelAnimationFrame(moveRafRef.current);
-    }
     flushMoves();
     sendWs(msg);
   }, [flushMoves, sendWs]);
 
   useEffect(() => () => {
-    if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
+    if (moveTimerRef.current !== null) clearTimeout(moveTimerRef.current);
   }, []);
 
   /** Client point -> normalized (0..1) position on the remote screen.
@@ -833,10 +852,21 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
 
-  // Mouse
+  // Mouse (and pen): pointer events, whose coalesced samples keep the path the pointer
+  // took while the page was busy; mouse events where there are none
   const handleMouseMove = (e: MouseEvent<HTMLCanvasElement>) => {
     const p = toRemote(e.clientX, e.clientY);
-    if (p) queueMove(p.x, p.y);
+    if (p) queueMove(p.x, p.y, eventTime(e.timeStamp));
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
+    const native = e.nativeEvent;
+    const samples = typeof native.getCoalescedEvents === 'function' ? native.getCoalescedEvents() : [];
+    for (const sample of samples.length > 0 ? samples : [native]) {
+      const p = toRemote(sample.clientX, sample.clientY);
+      if (p) queueMove(p.x, p.y, eventTime(sample.timeStamp));
+    }
   };
 
   const handleMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
@@ -1103,7 +1133,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         queueRelativeMove(dx * 1.8, dy * 1.8);
       } else {
         const p = toRemote(t.clientX, t.clientY);
-        if (p) queueMove(p.x, p.y);
+        if (p) queueMove(p.x, p.y, eventTime(e.timeStamp));
       }
 
       ts.lastX = t.clientX;
@@ -1138,7 +1168,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         // Tap -> left click
         if (touchMode === 'direct') {
           const p = toRemote(ts.startX, ts.startY);
-          if (p) queueMove(p.x, p.y);
+          if (p) queueMove(p.x, p.y, performance.now());
         }
         sendWithMoves({ type: 'mouse_click', button: 0 });
       }
@@ -1283,7 +1313,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           width={1920}
           height={1080}
           tabIndex={0}
-          onMouseMove={handleMouseMove}
+          onPointerMove={HAS_POINTER_EVENTS ? handlePointerMove : undefined}
+          onMouseMove={HAS_POINTER_EVENTS ? undefined : handleMouseMove}
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
           onWheel={handleWheel}
