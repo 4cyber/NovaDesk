@@ -2814,6 +2814,12 @@ pub async fn start_server(state: Arc<AppState>) {
         }
     };
 
+    // Frames, acknowledges and pointer moves are small writes that must leave at once:
+    // with Nagle a write waits for the acknowledge of the one before, which the other
+    // side may delay (up to 200 ms on Windows), and the picture and the pointer stutter
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp: &mut tokio::net::TcpStream| {
+        let _ = tcp.set_nodelay(true);
+    });
     if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
         eprintln!("❌ [NovaDesk Host] Errore server Axum: {}", e);
     }

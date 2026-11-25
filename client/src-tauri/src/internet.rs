@@ -414,6 +414,10 @@ pub async fn proxy() -> Result<ProxyInfo, String> {
             let app = Router::new()
                 .route("/iroh/{id}", get(proxy_handler))
                 .with_state(Arc::new(token.clone()));
+            // No Nagle between the webview and the proxy either (see `server::start_server`)
+            let listener = axum::serve::ListenerExt::tap_io(listener, |tcp: &mut tokio::net::TcpStream| {
+                let _ = tcp.set_nodelay(true);
+            });
             tokio::spawn(async move {
                 let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
             });
