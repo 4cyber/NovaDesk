@@ -8,8 +8,6 @@
 //! into a shared segment reused from frame to frame, and they are taken as they are
 //! (BGRX, 4 bytes per pixel).
 
-use std::sync::Arc;
-
 use xcb::{shm, x};
 
 pub struct X11Capture {
@@ -74,8 +72,9 @@ impl X11Capture {
         (self.x as i32, self.y as i32, self.width as u32, self.height as u32) == (x, y, width, height)
     }
 
-    /// The pixels of the area now: BGRX, packed rows, width and height.
-    pub fn capture(&mut self) -> Result<(Arc<Vec<u8>>, u32, u32), String> {
+    /// The pixels of the area now: BGRX, packed rows, width and height. They stay
+    /// valid until the next capture (copied only if the caller keeps them).
+    pub fn capture(&mut self) -> Result<(&[u8], u32, u32), String> {
         let cookie = self.conn.send_request(&shm::GetImage {
             drawable: x::Drawable::Window(self.root),
             x: self.x,
@@ -92,7 +91,7 @@ impl X11Capture {
             return Err(format!("formato dello schermo X11 non gestito (profondità {})", reply.depth()));
         }
         let pixels = unsafe { std::slice::from_raw_parts(self.addr, self.size) };
-        Ok((Arc::new(pixels.to_vec()), self.width as u32, self.height as u32))
+        Ok((pixels, self.width as u32, self.height as u32))
     }
 }
 
@@ -123,6 +122,7 @@ mod tests {
         let img = monitor.capture_image().unwrap();
         let xcap_ms = start.elapsed().as_secs_f64() * 1000.0;
         let (data, cw, ch) = cap.capture().unwrap();
+        let data = data.to_vec();
         println!("{w}x{h}: MIT-SHM {shm_ms:.1} ms, xcap {xcap_ms:.1} ms");
         assert_eq!((cw, ch), img.dimensions());
         // Same pixels (BGRX against RGBA), allowing for what changed in between
