@@ -1725,6 +1725,16 @@ async fn send_heartbeats(
     }
 }
 
+/// A capture of the fallback streaming loop under way, with what its frame is encoded as.
+struct Capturing {
+    task: tokio::task::JoinHandle<(FrameSource, Result<Option<RawFrame>, EncodeError>)>,
+    sharp: Picture,
+    light: Option<Picture>,
+    stretch: bool,
+    video: bool,
+    want_key: bool,
+}
+
 async fn run_streamer(
     state: Arc<AppState>,
     out_tx: mpsc::Sender<Outgoing>,
@@ -1785,6 +1795,10 @@ async fn run_streamer(
     // while the next frame is captured
     let video_worker = VideoWorker::start(video_bitrate(settings.get(), 0));
     let mut video_failures = 0;
+    // The capture under way. It runs beside the loop: frames that finish encoding
+    // meanwhile go out at once instead of waiting for it (and for the pause between
+    // two captures), up to 16 ms + a capture later than they could.
+    let mut capturing: Option<Capturing> = None;
 
     loop {
         let pending = encoding.len();
@@ -1838,12 +1852,70 @@ async fn run_streamer(
                     break;
                 }
             },
-            // Frames still encoding count against the viewer's in-flight budget
-            _ = flow.wait_slot(pending.saturating_sub(1)), if pending < encoders => {
-                let wait = MIN_CAPTURE_INTERVAL.saturating_sub(last_capture.elapsed());
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
+            captured = async { (&mut capturing.as_mut().unwrap().task).await }, if capturing.is_some() => {
+                let Capturing { sharp, light, stretch, video, want_key, .. } = capturing.take().unwrap();
+                let captured = captured.map(|(src, result)| {
+                    source = Some(src);
+                    result
+                });
+                match captured {
+                    Ok(Ok(frame)) => {
+                        // Asked of the screen as it is now: waiting for a slow link to take
+                        // the last frame says nothing about what happened meanwhile
+                        let busy = frame.as_ref().is_some_and(|f| f.moves_a_lot());
+                        if busy {
+                            last_busy = Instant::now();
+                        }
+                        // Screen unchanged since the last frame: nothing to send
+                        if let Some(frame) = frame {
+                            if video {
+                                let step = if settings.adaptive() { flow.step() } else { flow.step().min(MANUAL_STEPS) };
+                                let bitrate = video_bitrate(sharp, step);
+                                encoding.push_back(video_worker.encode(move |encoder| {
+                                    encoder.set_bitrate(bitrate);
+                                    if want_key {
+                                        encoder.request_keyframe();
+                                    }
+                                    let encoded = frame.encode_video(sharp.1, encoder);
+                                    // Key frames are heavy by design, like whole JPEG pictures:
+                                    // measured, one would step down, which starts a new encoder,
+                                    // which sends another key frame
+                                    let key = matches!(&encoded, Ok((Encoded::Video(bytes), _)) if is_key_frame(bytes));
+                                    (encoded, !key)
+                                }));
+                            } else {
+                                // Whole pictures sent on purpose are heavy by design: they do not measure the link
+                                let measured = !stretch || frame.changed.is_some();
+                                encoding.push_back(blocking_task(move || (frame.encode(sharp, light), measured)));
+                            }
+                        } else if want_key {
+                            // Nothing captured this time: still owed
+                            settings.keyframe.store(true, Ordering::Release);
+                        }
+                        if let Some(area) = left_light.filter(|_| !busy && encoding.is_empty() && last_busy.elapsed() >= REFINE_AFTER)
+                            && let Some(frame) = source.as_ref().and_then(|src| src.previous.clone())
+                        {
+                            // Calm again: what went lighter, sharp, from the frame the viewer has
+                            left_light = None;
+                            encoding.push_back(blocking_task(move || (frame.encode_area(sharp, area), false)));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("⚠️ [NovaDesk Stream] Errore cattura frame: {}", e);
+                        // The next capture in 200 ms
+                        last_capture = Instant::now() + Duration::from_millis(200) - MIN_CAPTURE_INTERVAL;
+                    }
+                    Err(e) => {
+                        eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
+                        break;
+                    }
                 }
+            }
+            // Frames still encoding count against the viewer's in-flight budget
+            _ = async {
+                flow.wait_slot(pending.saturating_sub(1)).await;
+                tokio::time::sleep_until((last_capture + MIN_CAPTURE_INTERVAL).into()).await;
+            }, if pending < encoders && capturing.is_none() => {
                 last_capture = Instant::now();
 
                 let mut src = source.take().unwrap_or_default();
@@ -1882,68 +1954,14 @@ async fn run_streamer(
                 let input_state = state.clone();
 
                 // The capture state (DXGI duplication on Windows) travels with the task
-                let captured = tokio::task::spawn_blocking(move || {
+                let task = tokio::task::spawn_blocking(move || {
                     // Hidden for the viewer, but shown once someone over there moves it
                     let visible = |pos: (i32, i32)| show_cursor || input_state.input.moved_on_host(pos);
                     let cursor = input_state.input.cursor_position().filter(|&pos| visible(pos));
                     let result = src.capture(geometry, cursor, &visible);
                     (src, result)
-                }).await.map(|(src, result)| {
-                    source = Some(src);
-                    result
                 });
-
-                match captured {
-                    Ok(Ok(frame)) => {
-                        // Asked of the screen as it is now: waiting for a slow link to take
-                        // the last frame says nothing about what happened meanwhile
-                        let busy = frame.as_ref().is_some_and(|f| f.moves_a_lot());
-                        if busy {
-                            last_busy = Instant::now();
-                        }
-                        // Screen unchanged since the last frame: nothing to send
-                        if let Some(frame) = frame {
-                            if video {
-                                let step = if settings.adaptive() { flow.step() } else { flow.step().min(MANUAL_STEPS) };
-                                let bitrate = video_bitrate(sharp, step);
-                                encoding.push_back(video_worker.encode(move |encoder| {
-                                    encoder.set_bitrate(bitrate);
-                                    if want_key {
-                                        encoder.request_keyframe();
-                                    }
-                                    let encoded = frame.encode_video(sharp.1, encoder);
-                                    // Key frames are heavy by design, like whole JPEG pictures:
-                                    // measured, one would step down, which starts a new encoder,
-                                    // which sends another key frame
-                                    let key = matches!(&encoded, Ok((Encoded::Video(bytes), _)) if is_key_frame(bytes));
-                                    (encoded, !key)
-                                }));
-                            } else {
-                                // Whole pictures sent on purpose are heavy by design: they do not measure the link
-                                let measured = !stretch || frame.changed.is_some();
-                                encoding.push_back(blocking_task(move || (frame.encode(sharp, light), measured)));
-                            }
-                        } else if want_key {
-                            // Nothing captured this time: still owed
-                            settings.keyframe.store(true, Ordering::Release);
-                        }
-                        if let Some(area) = left_light.filter(|_| !busy && pending == 0 && last_busy.elapsed() >= REFINE_AFTER)
-                            && let Some(frame) = source.as_ref().and_then(|src| src.previous.clone())
-                        {
-                            // Calm again: what went lighter, sharp, from the frame the viewer has
-                            left_light = None;
-                            encoding.push_back(blocking_task(move || (frame.encode_area(sharp, area), false)));
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        eprintln!("⚠️ [NovaDesk Stream] Errore cattura frame: {}", e);
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    Err(e) => {
-                        eprintln!("⚠️ [NovaDesk Stream] Task error: {}", e);
-                        break;
-                    }
-                }
+                capturing = Some(Capturing { task, sharp, light, stretch, video, want_key });
             }
         }
     }
