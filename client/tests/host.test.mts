@@ -220,6 +220,7 @@ test('un messaggio enorme prima della password chiude la connessione', async () 
 
 test('auth_result con versione, funzioni e monitor; scelta del monitor', async () => {
   const s = await connect(PASSWORD);
+  assert.ok(s.channel.verified, 'the host proved the password');
   const auth = s.messages.find(m => m.type === 'auth_result');
   assert.match(auth.version, /^\d+\.\d+\.\d+$/);
   assert.ok(auth.features.includes('files_sha256'));

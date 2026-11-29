@@ -175,6 +175,10 @@ export class SecureChannel {
   private credential: SavedCredential | null = null;
   /** The host's confirmation tag: unique to this session, the host signs it (`verifyIdentity`). */
   private binding: Uint8Array | null = null;
+  /** The host proved it knows a password (`session` or `unattended`); false for an
+   *  access request, where nothing proves who the host is (the code can be matched by
+   *  someone in between, see secure.rs). */
+  verified = false;
   /** Ask for file transfer only (no screen, no input); set before the first message. */
   filesOnly = false;
   /** Opens the host's messages off the main thread, see `useWorker`. */
@@ -467,6 +471,7 @@ export class SecureChannel {
       return;
     }
     if (kind === 'unattended' && this.credential) this.handlers.onCredential?.(this.credential);
+    this.verified = kind !== 'request';
     this.binding = tag;
     this.tx = new CipherState(keys.c2s);
     this.rx = new CipherState(keys.s2c);

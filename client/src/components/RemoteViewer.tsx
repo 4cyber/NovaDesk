@@ -573,8 +573,12 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       onReady: () => {
         setPhase(p => (p === 'live' ? p : 'waiting'));
         if (DESKTOP_APP && !filesOnly) {
-          // What was copied before connecting can be pasted on the host right away
-          pollClipboard();
+          // What was copied before connecting can be pasted on the host right away, if
+          // the host proved it knows the password. Without one (access request) nothing
+          // proves who it is: only what is copied during the session goes there, not a
+          // password copied a minute ago
+          if (channel.verified) pollClipboard();
+          else invoke<string | null>('clipboard_get').then(text => { clipLast = text ?? null; }, () => {});
           clipTimer = setInterval(pollClipboard, CLIPBOARD_POLL_MS);
         }
       },
@@ -674,7 +678,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         if (transfers?.handleJson(msg)) return;
         if (msg?.type === 'clipboard_files' && DESKTOP_APP) {
           const copy = msg as RemoteCopy;
-          if (port !== INTERNET_PORT && copy.total <= AUTO_FETCH_BYTES) void fetchCopyRef.current(copy, false);
+          // Fetched right away only on a LAN and from a host that proved the password
+          if (port !== INTERNET_PORT && channel.verified && copy.total <= AUTO_FETCH_BYTES) void fetchCopyRef.current(copy, false);
           else setRemoteCopy(copy);
           return;
         }
