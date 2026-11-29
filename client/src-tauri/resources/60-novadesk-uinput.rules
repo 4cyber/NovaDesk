@@ -1,2 +1,2 @@
 # NovaDesk uinput permissions rule for Wayland and X11 mouse/keyboard remote control
-KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0666", OPTIONS+="static_node=uinput"
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", TAG+="uaccess", OPTIONS+="static_node=uinput"
