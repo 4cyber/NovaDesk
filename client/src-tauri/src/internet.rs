@@ -498,8 +498,14 @@ pub async fn resolve_short_id(short_id: &str) -> Result<String, String> {
 
 // ---------------------------------------------------------------- viewer side
 
-/// The viewer's endpoint (no fixed key: a viewer needs no identity).
-static CLIENT: OnceCell<Endpoint> = OnceCell::const_new();
+/// The viewer's endpoint (no fixed key: a viewer needs no identity), with the relay
+/// it was made with.
+static CLIENT: tokio::sync::Mutex<Option<(Option<String>, Endpoint)>> = tokio::sync::Mutex::const_new(None);
+/// Endpoints made for a relay changed since: kept, so that the connections still open
+/// on them (a session in progress) are not cut.
+static RETIRED: std::sync::Mutex<Vec<Endpoint>> = std::sync::Mutex::new(Vec::new());
+/// The relay of the settings, for the viewer's endpoint too (`set_viewer_relay`).
+static VIEWER_RELAY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static PROXY: OnceCell<ProxyInfo> = OnceCell::const_new();
 /// Open connections of the viewer, by host: the viewer shows which path they take.
 static LINKS: std::sync::Mutex<Vec<(EndpointId, iroh::endpoint::Connection)>> = std::sync::Mutex::new(Vec::new());
@@ -529,10 +535,30 @@ pub struct ProxyInfo {
     pub token: String,
 }
 
-async fn client_endpoint() -> Result<&'static Endpoint, String> {
-    CLIENT
-        .get_or_try_init(|| async { Endpoint::bind(presets::N0).await.map_err(|e| e.to_string()) })
+/// The relay of one's own in the settings (`None`: n0's): used from the next
+/// connection the viewer opens, as the host does (`InternetHost::start`), so the way
+/// back from a host reaches this computer through it too.
+pub fn set_viewer_relay(relay: Option<String>) {
+    *VIEWER_RELAY.lock().unwrap() = relay.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+}
+
+async fn client_endpoint() -> Result<Endpoint, String> {
+    let relay = VIEWER_RELAY.lock().unwrap().clone();
+    let mut client = CLIENT.lock().await;
+    if let Some((made_for, endpoint)) = client.as_ref()
+        && *made_for == relay
+    {
+        return Ok(endpoint.clone());
+    }
+    let endpoint = Endpoint::builder(presets::N0)
+        .relay_mode(relay_mode(relay.as_deref())?)
+        .bind()
         .await
+        .map_err(|e| e.to_string())?;
+    if let Some((_, old)) = client.replace((relay, endpoint.clone())) {
+        RETIRED.lock().unwrap().push(old);
+    }
+    Ok(endpoint)
 }
 
 /// Starts the local proxy (once) and tells the webview where it is.

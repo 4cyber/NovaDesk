@@ -2845,6 +2845,7 @@ pub async fn apply_internet_settings(state: &Arc<AppState>) -> Result<crate::int
         }
         (settings.internet_enabled, settings.internet_secret.clone(), settings.relay_url.clone())
     };
+    crate::internet::set_viewer_relay(relay.clone());
     if !enabled {
         return Ok(Default::default());
     }
@@ -2860,6 +2861,7 @@ pub async fn start_server(state: Arc<AppState>) {
     // Cisco's H.264 library, downloaded once: ready before the first viewer if possible
     crate::video::set_enabled(state.settings.read().unwrap().video_codec);
     crate::video::prepare();
+    crate::internet::set_viewer_relay(state.settings.read().unwrap().relay_url.clone());
     if state.settings.read().unwrap().internet_enabled {
         let state = state.clone();
         tokio::spawn(async move {
