@@ -424,7 +424,14 @@ impl Transfers {
         }
         let paths: Vec<PathBuf> = val["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(PathBuf::from).collect();
         let state = self.state.clone();
-        let ok = tokio::task::spawn_blocking(move || clip.remote_files(&state.clipboard, paths)).await.unwrap_or(false);
+        let ok = tokio::task::spawn_blocking(move || {
+            // Only files received from the viewer (fs_paste_dir)
+            !paths.is_empty()
+                && paths.iter().all(|p| crate::clipboard::in_paste_area(p))
+                && clip.remote_files(&state.clipboard, paths)
+        })
+        .await
+        .unwrap_or(false);
         if ok { Ok(String::new()) } else { Err("Impossibile mettere i file negli appunti".into()) }
     }
 
