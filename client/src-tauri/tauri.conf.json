@@ -60,11 +60,17 @@
         },
         "depends": [
           "libayatana-appindicator3-1"
+        ],
+        "recommends": [
+          "gstreamer1.0-libav"
         ]
       },
       "rpm": {
         "depends": [
           "libayatana-appindicator-gtk3"
+        ],
+        "recommends": [
+          "gstreamer1-plugin-openh264"
         ]
       }
     },
