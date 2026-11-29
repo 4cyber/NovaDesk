@@ -79,7 +79,7 @@ const LAN_CONNECT_MS = 5000;
 const DESKTOP_APP = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
   && !/Android|iPhone|iPad/i.test(navigator.userAgent);
 const CLIPBOARD_POLL_MS = 500;
-/** Files copied on the remote PC up to this size are fetched right away, ready to paste here. */
+/** Files copied on the remote PC up to this size are fetched right away on a LAN, ready to paste here. */
 const AUTO_FETCH_BYTES = 20 * 1024 * 1024;
 /** Pings tell the host the viewer is alive; the same timer checks the host. */
 const WATCH_INTERVAL_MS = 2000;
@@ -627,7 +627,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         if (transfers?.handleJson(msg)) return;
         if (msg?.type === 'clipboard_files' && DESKTOP_APP) {
           const copy = msg as RemoteCopy;
-          if (copy.total <= AUTO_FETCH_BYTES) void fetchCopyRef.current(copy, false);
+          if (port !== INTERNET_PORT && copy.total <= AUTO_FETCH_BYTES) void fetchCopyRef.current(copy, false);
           else setRemoteCopy(copy);
           return;
         }
