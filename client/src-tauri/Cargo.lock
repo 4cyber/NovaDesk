@@ -991,6 +991,7 @@ dependencies = [
  "libc",
  "mdns-sd",
  "openh264",
+ "openh264-sys2",
  "pipewire",
  "qrcode",
  "rand 0.9.5",

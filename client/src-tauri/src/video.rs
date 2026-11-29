@@ -84,7 +84,7 @@ impl VideoFrame {
 pub struct VideoEncoder {
     encoder: Option<Encoder>,
     yuv: Option<YUVBuffer>,
-    /// Target in kbit/s; changing it starts a new encoder (and a key frame).
+    /// Target in kbit/s, changed on the running encoder (`set_bitrate`).
     bitrate_kbps: u32,
     key_wanted: bool,
     started: Instant,
@@ -99,12 +99,19 @@ impl VideoEncoder {
         self.bitrate_kbps
     }
 
-    /// New target: OpenH264's wrapper cannot change it on a running encoder, so the
-    /// next frame starts a new one, as a key frame.
+    /// New target, set on the running encoder: no new encoder and no key frame, which
+    /// would cost 20-40 P frames just when the link got slower. If OpenH264 refuses
+    /// it, the next frame starts a new encoder at the new target, as a key frame.
     pub fn set_bitrate(&mut self, kbps: u32) {
         let kbps = kbps.max(100);
-        if kbps != self.bitrate_kbps {
-            self.bitrate_kbps = kbps;
+        if kbps == self.bitrate_kbps {
+            return;
+        }
+        let raising = kbps > self.bitrate_kbps;
+        self.bitrate_kbps = kbps;
+        if let Some(encoder) = &mut self.encoder
+            && !apply_bitrate(encoder, kbps, raising)
+        {
             self.encoder = None;
         }
     }
@@ -133,8 +140,11 @@ impl VideoEncoder {
         let yuv = match &mut self.yuv {
             Some(yuv) if yuv_size(yuv) == size => yuv,
             slot => {
-                // A new size: OpenH264 starts over by itself, with a key frame
+                // A new size: a new encoder, with a key frame. The wrapper would start the
+                // old one over by itself, but at the target it was created with, not the
+                // one set since then (`set_bitrate`)
                 self.key_wanted = true;
+                self.encoder = None;
                 slot.insert(YUVBuffer::new(size.0, size.1))
             }
         };
@@ -292,6 +302,24 @@ fn download(path: &std::path::Path) -> Result<(), String> {
     std::fs::rename(&partial, path).map_err(|e| e.to_string())
 }
 
+/// Sets `kbps` as the target and the limit of a running encoder, as `new_encoder` sets
+/// them (the limit of the only layer equal to the target): the limit first when raising,
+/// the target first when lowering, so the target is never above the limit. False if
+/// OpenH264 refused either.
+fn apply_bitrate(encoder: &mut Encoder, kbps: u32, raising: bool) -> bool {
+    use openh264_sys2::{ENCODER_OPTION, ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrateInfo, SPATIAL_LAYER_0, SPATIAL_LAYER_ALL};
+    let Ok(bps) = i32::try_from(kbps as u64 * 1000) else { return false };
+    let target = (ENCODER_OPTION_BITRATE, SPATIAL_LAYER_ALL);
+    let limit = (ENCODER_OPTION_MAX_BITRATE, SPATIAL_LAYER_0);
+    let order: [(ENCODER_OPTION, _); 2] = if raising { [limit, target] } else { [target, limit] };
+    order.into_iter().all(|(option, layer)| {
+        let mut info = SBitrateInfo { iLayer: layer, iBitrate: bps };
+        // SAFETY: the encoder is initialized (it encoded a frame: `encoder` is set only
+        // in `encode`) and OpenH264 reads an SBitrateInfo for these two options
+        unsafe { encoder.raw_api().set_option(option, (&raw mut info).cast()) == 0 }
+    })
+}
+
 fn new_encoder(bitrate_kbps: u32) -> Result<Encoder, String> {
     let path = LIBRARY.get().ok_or("codec H.264 non ancora scaricato")?;
     let api = OpenH264API::from_blob_path(path).map_err(|e| format!("Codec H.264 non caricabile: {}", e))?;
@@ -363,8 +391,40 @@ mod tests {
         enc.request_keyframe();
         assert!(enc.encode(&picture(w, h, 8), w, h, Pixels::Rgba).unwrap().key);
         enc.set_bitrate(500);
-        assert!(enc.encode(&picture(w, h, 12), w, h, Pixels::Bgra).unwrap().key);
+        assert!(!enc.encode(&picture(w, h, 12), w, h, Pixels::Bgra).unwrap().key, "no key frame for a new target");
         assert!(!enc.encode(&picture(w, h, 16), w, h, Pixels::Bgra).unwrap().key);
+    }
+
+    /// Bytes of `frames` P frames of scrolling at `kbps`, after a key frame at 2000.
+    fn scrolled_bytes(enc: &mut VideoEncoder, kbps: u32, from: u32, frames: u32) -> usize {
+        let (w, h) = (640, 480);
+        enc.set_bitrate(kbps);
+        (from..from + frames)
+            .filter_map(|i| {
+                let f = enc.encode(&picture(w, h, i * 6), w, h, Pixels::Rgba).unwrap();
+                // The first one shows the new target did not start over; later key frames
+                // are OpenH264's own scene changes, left out of the sum
+                assert!(!(f.key && i == from), "the first frame at {kbps} kbit/s is a key frame");
+                (!f.key).then_some(f.data.len())
+            })
+            .sum()
+    }
+
+    #[test]
+    fn bitrate_changes_take_effect_on_the_running_encoder() {
+        if !ready() {
+            return;
+        }
+        let mut enc = VideoEncoder::new(2000);
+        let (w, h) = (640, 480);
+        assert!(enc.encode(&picture(w, h, 0), w, h, Pixels::Rgba).unwrap().key);
+        let high = scrolled_bytes(&mut enc, 2000, 1, 30);
+        let low = scrolled_bytes(&mut enc, 200, 31, 30);
+        let again = scrolled_bytes(&mut enc, 4000, 61, 30);
+        assert!(low * 2 < high, "lower target, smaller frames: {low} vs {high}");
+        assert!(again > low * 2, "raised again above the first target: {again} vs {low}");
+        // A new size still starts with a key frame, at the target set last
+        assert!(enc.encode(&picture(320, 240, 0), 320, 240, Pixels::Rgba).unwrap().key);
     }
 
     #[test]

@@ -1970,8 +1970,7 @@ async fn run_streamer(
                                     }
                                     let encoded = frame.encode_video(sharp.1, encoder);
                                     // Key frames are heavy by design, like whole JPEG pictures:
-                                    // measured, one would step down, which starts a new encoder,
-                                    // which sends another key frame
+                                    // measured, one would step down the link for nothing
                                     let key = matches!(&encoded, Ok((Encoded::Video(bytes), _)) if is_key_frame(bytes));
                                     (encoded, !key)
                                 }));

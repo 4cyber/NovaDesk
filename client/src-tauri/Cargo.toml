@@ -59,6 +59,7 @@ iroh = "1.4"
 iroh-dns = "1.4"
 # H.264 stream (video.rs): Cisco's library, downloaded and loaded at run time
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+openh264-sys2 = { version = "0.9", default-features = false }
 bzip2 = "0.6"
 reqwest = { version = "0.13", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
