@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -394,6 +394,22 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+/// Brings the main window up for an incoming access request without stealing
+/// keyboard focus from whatever the user is currently typing in.
+fn alert_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if !window.is_visible().unwrap_or(true) {
+            let _ = window.unminimize();
+            let _ = window.show();
+        } else if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        if !window.is_focused().unwrap_or(false) {
+            let _ = window.request_user_attention(Some(UserAttentionType::Critical));
+        }
+    }
+}
+
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Apri NovaDesk", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
@@ -588,7 +604,7 @@ fn run_gui() {
             // Access requests (temporary password) come up even with the window in the tray
             let handle = app.handle().clone();
             app.state::<Arc<AppState>>().approvals.set_notifier(move |request| {
-                show_main_window(&handle);
+                alert_main_window(&handle);
                 let _ = handle.emit("access-request", request.clone());
             });
             let tray_ok = match build_tray(app) {
