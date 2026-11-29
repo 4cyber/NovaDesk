@@ -124,6 +124,78 @@ pub fn part_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+const CONFIG_DENIED: &str = "Accesso alla cartella di configurazione di NovaDesk non consentito";
+
+/// Canonicalizes the deepest existing prefix of `path` and appends any remaining components,
+/// so paths to files or folders that do not exist yet still resolve symbolic links above them.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(canon) = cur.canonicalize() {
+            let mut out = canon;
+            for part in parts.into_iter().rev() {
+                if part == "." {
+                    continue;
+                } else if part == ".." {
+                    out.pop();
+                } else {
+                    out.push(part);
+                }
+            }
+            return Some(out);
+        }
+        let last = cur.components().next_back()?;
+        match last {
+            Component::Normal(c) => parts.push(c.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => parts.push("..".into()),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn config_dirs() -> Vec<PathBuf> {
+    let Some(base) = dirs::config_dir() else { return Vec::new() };
+    ["novadesk", "novadesk-beta"]
+        .into_iter()
+        .filter_map(|name| resolve_path(&base.join(name)))
+        .collect()
+}
+
+fn is_within(path: &Path, dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p = path.to_string_lossy().to_lowercase();
+        let d = dir.to_string_lossy().to_lowercase();
+        p == d || p.starts_with(&format!("{}\\", d.trim_end_matches('\\')))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(dir)
+    }
+}
+
+/// True if `path` (after resolving symbolic links) is NovaDesk's config folder or inside it.
+pub fn is_config_path(path: &Path) -> bool {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return true;
+    };
+    let Some(resolved) = resolve_path(&abs) else { return true };
+    config_dirs().iter().any(|cfg| is_within(&resolved, cfg))
+}
+
+fn reject_config_path(path: &Path) -> Result<(), String> {
+    if is_config_path(path) { Err(CONFIG_DENIED.into()) } else { Ok(()) }
+}
+
 /// Target folder of an upload: an absolute path, or `@desktop` (files dropped on the screen).
 fn resolve_dir(dir: &str) -> PathBuf {
     match dir {
@@ -208,6 +280,7 @@ pub fn collect(paths: &[PathBuf]) -> Result<(Vec<(String, PathBuf, u64)>, Vec<St
     }
     stack.reverse();
     while let Some((rel, path, top)) = stack.pop() {
+        reject_config_path(&path)?;
         let meta = if top { std::fs::metadata(&path) } else { std::fs::symlink_metadata(&path) };
         let Ok(meta) = meta else { continue };
         if !top && meta.file_type().is_symlink() {
@@ -311,7 +384,12 @@ impl Transfers {
                     Some(p) => PathBuf::from(p),
                     None => dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
                 };
-                let result = tokio::task::spawn_blocking(move || list_dir(&path)).await.unwrap_or_else(|e| Err(e.to_string()));
+                let result = tokio::task::spawn_blocking(move || {
+                    reject_config_path(&path)?;
+                    list_dir(&path)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
                 match result {
                     Ok(mut listing) => {
                         listing["type"] = "fs_list".into();
@@ -323,9 +401,13 @@ impl Transfers {
             }
             "fs_mkdir" => {
                 let path = PathBuf::from(val["path"].as_str().unwrap_or(""));
-                let reply = match tokio::fs::create_dir(&path).await {
-                    Ok(()) => json!({ "type": "fs_ok", "req": req, "path": path_string(&path) }),
-                    Err(e) => json!({ "type": "fs_error", "req": req, "error": format!("Impossibile creare la cartella: {}", e) }),
+                let reply = if let Err(error) = reject_config_path(&path) {
+                    json!({ "type": "fs_error", "req": req, "error": error })
+                } else {
+                    match tokio::fs::create_dir(&path).await {
+                        Ok(()) => json!({ "type": "fs_ok", "req": req, "path": path_string(&path) }),
+                        Err(e) => json!({ "type": "fs_error", "req": req, "error": format!("Impossibile creare la cartella: {}", e) }),
+                    }
                 };
                 self.reply(reply).await;
             }
@@ -335,6 +417,10 @@ impl Transfers {
                 let result = async {
                     if !dir.is_absolute() || !dir.is_dir() {
                         return Err(format!("Cartella di destinazione non valida: {}", dir.display()));
+                    }
+                    reject_config_path(&dir)?;
+                    for rel in &rels {
+                        reject_config_path(&dir.join(rel))?;
                     }
                     for rel in rels {
                         tokio::fs::create_dir_all(dir.join(rel)).await.map_err(|e| format!("Impossibile creare la cartella: {}", e))?;
@@ -374,8 +460,10 @@ impl Transfers {
                     if up.written != up.size {
                         return Err(format!("File incompleto ({} di {} byte)", up.written, up.size));
                     }
+                    reject_config_path(&up.part)?;
                     // The name was free at the start; take another one if it got used meanwhile
                     let dest = if up.dest.exists() { unique_path(&up.dest) } else { up.dest.clone() };
+                    reject_config_path(&dest)?;
                     tokio::fs::rename(&up.part, &dest).await.map_err(|e| e.to_string())?;
                     Ok(dest)
                 }
@@ -383,7 +471,9 @@ impl Transfers {
                 match result {
                     Ok(dest) => self.reply(json!({ "type": "upload_done", "id": id, "path": path_string(&dest) })).await,
                     Err(error) => {
-                        let _ = tokio::fs::remove_file(&up.part).await;
+                        if !is_config_path(&up.part) {
+                            let _ = tokio::fs::remove_file(&up.part).await;
+                        }
                         self.reply(json!({ "type": "upload_error", "id": id, "error": error })).await;
                     }
                 }
@@ -391,7 +481,9 @@ impl Transfers {
             "upload_cancel" => {
                 if let Some(up) = self.uploads.remove(&id) {
                     drop(up.file);
-                    let _ = tokio::fs::remove_file(&up.part).await;
+                    if !is_config_path(&up.part) {
+                        let _ = tokio::fs::remove_file(&up.part).await;
+                    }
                 }
             }
             "download_start" => {
@@ -440,12 +532,17 @@ impl Transfers {
         if !dir.is_absolute() || !dir.is_dir() {
             return Err(format!("Cartella di destinazione non valida: {}", dir.display()));
         }
+        reject_config_path(dir)?;
         let dest = dir.join(&rel);
+        reject_config_path(&dest)?;
         if let Some(parent) = dest.parent() {
+            reject_config_path(parent)?;
             tokio::fs::create_dir_all(parent).await.map_err(|e| format!("Impossibile creare {}: {}", parent.display(), e))?;
         }
         let dest = unique_path(&dest);
         let part = part_path(&dest);
+        reject_config_path(&dest)?;
+        reject_config_path(&part)?;
         let file = tokio::fs::File::create(&part).await.map_err(|e| format!("Impossibile scrivere {}: {}", dest.display(), e))?;
         Ok(Upload { file, part, dest, size, written: 0 })
     }
@@ -464,7 +561,9 @@ impl Transfers {
             Err(error) => {
                 let up = self.uploads.remove(&id).unwrap();
                 drop(up.file);
-                let _ = tokio::fs::remove_file(&up.part).await;
+                if !is_config_path(&up.part) {
+                    let _ = tokio::fs::remove_file(&up.part).await;
+                }
                 self.reply(json!({ "type": "upload_error", "id": id, "error": error })).await;
             }
         }
@@ -478,7 +577,9 @@ impl Drop for Transfers {
             task.abort();
         }
         for up in self.uploads.values() {
-            let _ = std::fs::remove_file(&up.part);
+            if !is_config_path(&up.part) {
+                let _ = std::fs::remove_file(&up.part);
+            }
         }
     }
 }
@@ -518,6 +619,12 @@ async fn send_files(id: u32, paths: Vec<PathBuf>, out_tx: mpsc::Sender<Outgoing>
 
     let mut buf = vec![0u8; CHUNK_SIZE];
     for (index, (_, path, _)) in files.iter().enumerate() {
+        if let Err(error) = reject_config_path(path) {
+            if !send(json!({ "type": "download_skip", "id": id, "index": index, "error": error })).await {
+                return;
+            }
+            continue;
+        }
         let mut file = match tokio::fs::File::open(path).await {
             Ok(f) => f,
             Err(e) => {
@@ -637,5 +744,27 @@ mod tests {
         let p = file_payload(7, b"ciao");
         assert_eq!(split_payload(&p), Some((7, &b"ciao"[..])));
         assert_eq!(split_payload(&[1, 2]), None);
+    }
+
+    #[test]
+    fn config_folder_is_refused() {
+        let Some(base) = dirs::config_dir() else { return };
+        let cfg = base.join(crate::channel::DIR_NAME);
+        assert!(is_config_path(&cfg));
+        assert!(is_config_path(&cfg.join("settings.json")));
+        assert!(is_config_path(&cfg.join("nuova/sottocartella.txt")));
+        assert!(!is_config_path(&base.join("altra-app/settings.json")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let tmp = std::env::temp_dir().join(format!("novadesk-cfg-link-{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            if cfg.exists() && symlink(&cfg, &tmp).is_ok() {
+                assert!(is_config_path(&tmp));
+                assert!(is_config_path(&tmp.join("settings.json")));
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 }
