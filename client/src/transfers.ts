@@ -7,8 +7,11 @@
 import type { SecureChannel } from './secure/channel';
 
 export const CHUNK_SIZE = 64 * 1024;
-/** Upload pauses while this much is still queued on the WebSocket. */
-const MAX_BUFFERED = 256 * 1024;
+/** Upload pauses while this much is still queued on the WebSocket, checked every 20 ms:
+ *  2 MiB keeps a LAN at ~100 MB/s (256 KiB held it near 13). Over the Internet the
+ *  local proxy empties the WebSocket into the QUIC stream at once, so a smaller value
+ *  would not shorten the queue there. */
+const MAX_BUFFERED = 2 * 1024 * 1024;
 
 export interface FsEntry {
   name: string;
