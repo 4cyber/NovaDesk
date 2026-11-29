@@ -20,7 +20,17 @@ interface Session {
   credential?: SavedCredential;
 }
 
-const savedCredential = () => loadDevices().find(d => d.id === DEVICE_ID)?.credential;
+/** The fixed password is remembered only on a secure origin. Over plain http the
+ *  origin is just an address (http://192.168.1.20:7860): on another network the same
+ *  address can be another computer, whose page would read what this one saved, and
+ *  with it log into this PC without the password. */
+const KEEP_CREDENTIAL = window.isSecureContext;
+if (!KEEP_CREDENTIAL && loadDevices().some(d => d.id === DEVICE_ID && d.credential)) {
+  // Saved by an older version
+  rememberCredential(HOST, PORT, null);
+}
+
+const savedCredential = () => (KEEP_CREDENTIAL ? loadDevices().find(d => d.id === DEVICE_ID)?.credential : undefined);
 
 export function WebApp() {
   const [password, setPassword] = useState('');
@@ -46,6 +56,7 @@ export function WebApp() {
   };
 
   const onCredential = useCallback((c: SavedCredential | null) => {
+    if (!KEEP_CREDENTIAL) return;
     rememberCredential(HOST, PORT, c);
     setCredential(c ?? undefined);
   }, []);
