@@ -45,7 +45,7 @@ use crate::clipboard::{paste_dir, ClipboardSync};
 use crate::server::{AppState, Outgoing};
 
 /// Bytes of file content per message (well below the WebSocket message limit).
-pub const CHUNK_SIZE: usize = 192 * 1024;
+pub const CHUNK_SIZE: usize = 64 * 1024;
 
 /// Suffix of a file being received: renamed to its real name once complete.
 const PART_SUFFIX: &str = ".novadesk-part";

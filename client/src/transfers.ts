@@ -6,9 +6,9 @@
  */
 import type { SecureChannel } from './secure/channel';
 
-export const CHUNK_SIZE = 192 * 1024;
+export const CHUNK_SIZE = 64 * 1024;
 /** Upload pauses while this much is still queued on the WebSocket. */
-const MAX_BUFFERED = 8 * 1024 * 1024;
+const MAX_BUFFERED = 256 * 1024;
 
 export interface FsEntry {
   name: string;
