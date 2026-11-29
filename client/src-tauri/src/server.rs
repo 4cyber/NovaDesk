@@ -1705,7 +1705,7 @@ async fn sync_host_clipboard(
             Some(match clip.local_change(&state.clipboard)? {
                 Content::Text(text) => serde_json::json!({ "type": "clipboard", "text": text }),
                 // Announced only: the viewer fetches them if they are to be pasted there
-                Content::Files(paths) => crate::transfer::describe_files(&paths),
+                Content::Files(paths) => crate::transfer::describe_files(&paths)?,
             })
         });
         let Ok(Some(msg)) = change.await else { continue };

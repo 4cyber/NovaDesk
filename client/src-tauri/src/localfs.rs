@@ -57,7 +57,7 @@ pub async fn local_mkdir(path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn local_collect(paths: Vec<String>) -> Result<Value, String> {
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let (files, dirs) = tauri::async_runtime::spawn_blocking(move || collect(&paths)).await.map_err(|e| e.to_string())?;
+    let (files, dirs) = tauri::async_runtime::spawn_blocking(move || collect(&paths)).await.map_err(|e| e.to_string())??;
     let files: Vec<Value> = files
         .into_iter()
         .map(|(rel, path, size)| json!({ "rel": rel, "path": path.to_string_lossy(), "size": size }))

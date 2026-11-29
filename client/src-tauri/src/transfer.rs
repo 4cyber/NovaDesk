@@ -53,6 +53,9 @@ const PART_SUFFIX: &str = ".novadesk-part";
 /// Folders listed above more entries than this are cut short.
 const MAX_ENTRIES: usize = 5000;
 
+/// Maximum files and folders collected in one transfer, so a huge tree cannot exhaust memory.
+const MAX_COLLECT_ENTRIES: usize = 100_000;
+
 #[derive(Serialize)]
 struct Entry {
     name: String,
@@ -190,45 +193,68 @@ pub fn list_dir(path: &Path) -> Result<Value, String> {
 }
 
 /// Files and folders under the picked paths, as (relative path, absolute path, size).
-pub fn collect(paths: &[PathBuf]) -> (Vec<(String, PathBuf, u64)>, Vec<String>) {
+/// Top-level picked paths may be symbolic links; symbolic links inside folders are skipped
+/// so cycles cannot loop forever.
+#[allow(clippy::type_complexity)]
+pub fn collect(paths: &[PathBuf]) -> Result<(Vec<(String, PathBuf, u64)>, Vec<String>), String> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
-    let mut stack: Vec<(String, PathBuf)> = paths
+    let mut stack: Vec<(String, PathBuf, bool)> = paths
         .iter()
-        .filter_map(|p| Some((p.file_name()?.to_string_lossy().into_owned(), p.clone())))
+        .filter_map(|p| Some((p.file_name()?.to_string_lossy().into_owned(), p.clone(), true)))
         .collect();
+    if stack.len() > MAX_COLLECT_ENTRIES {
+        return Err(format!("Troppi elementi selezionati (oltre {})", MAX_COLLECT_ENTRIES));
+    }
     stack.reverse();
-    while let Some((rel, path)) = stack.pop() {
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+    while let Some((rel, path, top)) = stack.pop() {
+        let meta = if top { std::fs::metadata(&path) } else { std::fs::symlink_metadata(&path) };
+        let Ok(meta) = meta else { continue };
+        if !top && meta.file_type().is_symlink() {
+            continue;
+        }
+        if files.len() + dirs.len() >= MAX_COLLECT_ENTRIES {
+            return Err(format!("Troppi elementi selezionati (oltre {})", MAX_COLLECT_ENTRIES));
+        }
         if meta.is_dir() {
             dirs.push(rel.clone());
             let Ok(read) = std::fs::read_dir(&path) else { continue };
-            let mut children: Vec<_> = read.filter_map(|e| e.ok()).collect();
+            let mut children = Vec::new();
+            for child in read.flatten() {
+                let child_path = child.path();
+                if std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
+                if files.len() + dirs.len() + stack.len() + children.len() >= MAX_COLLECT_ENTRIES {
+                    return Err(format!("Troppi elementi selezionati (oltre {})", MAX_COLLECT_ENTRIES));
+                }
+                children.push(child);
+            }
             children.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
             for child in children {
                 let name = child.file_name().to_string_lossy().into_owned();
-                stack.push((format!("{}/{}", rel, name), child.path()));
+                stack.push((format!("{}/{}", rel, name), child.path(), false));
             }
         } else {
             files.push((rel, path, meta.len()));
         }
     }
-    (files, dirs)
+    Ok((files, dirs))
 }
 
-/// `clipboard_files` message for files copied on the host.
-pub fn describe_files(paths: &[PathBuf]) -> Value {
-    let (files, _) = collect(paths);
+/// `clipboard_files` message for files copied on the host (`None` if the tree exceeds the limit).
+pub fn describe_files(paths: &[PathBuf]) -> Option<Value> {
+    let (files, _) = collect(paths).ok()?;
     let items: Vec<Value> = paths
         .iter()
         .map(|p| json!({ "path": path_string(p), "name": p.file_name().map(|n| n.to_string_lossy()), "dir": p.is_dir() }))
         .collect();
-    json!({
+    Some(json!({
         "type": "clipboard_files",
         "files": items,
         "count": files.len(),
         "total": files.iter().map(|f| f.2).sum::<u64>(),
-    })
+    }))
 }
 
 struct Upload {
@@ -462,13 +488,20 @@ async fn send_files(id: u32, paths: Vec<PathBuf>, out_tx: mpsc::Sender<Outgoing>
         async move { out_tx.send(Outgoing::Json(msg.to_string())).await.is_ok() }
     };
     // Items picked in a listing that is no longer current: say so instead of an empty success
-    let Ok(((files, dirs), missing)) = tokio::task::spawn_blocking(move || {
+    let Ok((collected, missing)) = tokio::task::spawn_blocking(move || {
         let missing: Vec<String> = paths.iter().filter(|p| std::fs::symlink_metadata(p).is_err()).map(|p| path_string(p)).collect();
         (collect(&paths), missing)
     })
     .await
     else {
         return;
+    };
+    let (files, dirs) = match collected {
+        Ok(res) => res,
+        Err(error) => {
+            let _ = send(json!({ "type": "download_end", "id": id, "error": error })).await;
+            return;
+        }
     };
     let total: u64 = files.iter().map(|f| f.2).sum();
     let list: Vec<Value> = files.iter().map(|(rel, _, size)| json!({ "rel": rel, "size": size })).collect();
@@ -558,10 +591,37 @@ mod tests {
         std::fs::write(dir.join("Album/b.txt"), "bb").unwrap();
         std::fs::write(dir.join("Album/a.txt"), "a").unwrap();
         std::fs::write(dir.join("solo.txt"), "123").unwrap();
-        let (files, dirs) = collect(&[dir.join("Album"), dir.join("solo.txt")]);
+        let (files, dirs) = collect(&[dir.join("Album"), dir.join("solo.txt")]).unwrap();
         let files: Vec<_> = files.iter().map(|(rel, _, size)| (rel.as_str(), *size)).collect();
         assert_eq!(files, [("Album/a.txt", 1), ("Album/b.txt", 2), ("solo.txt", 3)]);
         assert_eq!(dirs, ["Album", "Album/vuota"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_skips_nested_symlinks_and_follows_picked_ones() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("novadesk-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Album")).unwrap();
+        std::fs::write(dir.join("Album/a.txt"), "a").unwrap();
+        // Circular link back to the parent folder and a nested file link
+        symlink(&dir, dir.join("Album/ciclo")).unwrap();
+        symlink(dir.join("Album/a.txt"), dir.join("Album/copia.txt")).unwrap();
+        // Top-level link picked explicitly by the user
+        symlink(dir.join("Album"), dir.join("scelto")).unwrap();
+
+        let (files, dirs) = collect(&[dir.join("Album")]).unwrap();
+        let files: Vec<_> = files.iter().map(|(rel, _, size)| (rel.as_str(), *size)).collect();
+        assert_eq!(files, [("Album/a.txt", 1)]);
+        assert_eq!(dirs, ["Album"]);
+
+        let (files, dirs) = collect(&[dir.join("scelto")]).unwrap();
+        let files: Vec<_> = files.iter().map(|(rel, _, size)| (rel.as_str(), *size)).collect();
+        assert_eq!(files, [("scelto/a.txt", 1)]);
+        assert_eq!(dirs, ["scelto"]);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
