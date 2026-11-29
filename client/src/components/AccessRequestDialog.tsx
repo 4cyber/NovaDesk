@@ -17,11 +17,14 @@ interface AccessRequest {
 }
 
 const POLL_MS = 2000;
+const ACCEPT_DELAY_S = 2;
 
 /** "Accetta / Rifiuta" for whoever sits at this PC (desktop app only). */
 export const AccessRequestDialog: FC<{ onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void }> = ({ onToast }) => {
   const [request, setRequest] = useState<AccessRequest | null>(null);
   const [now, setNow] = useState(() => Date.now() / 1000);
+  const [openedId, setOpenedId] = useState<number | null>(null);
+  const [waitLeft, setWaitLeft] = useState(ACCEPT_DELAY_S);
 
   useEffect(() => {
     let alive = true;
@@ -45,12 +48,21 @@ export const AccessRequestDialog: FC<{ onToast: (msg: string, type?: 'info' | 's
 
   useEffect(() => {
     if (!request) return;
-    const timer = setInterval(() => setNow(Date.now() / 1000), 500);
-    return () => clearInterval(timer);
-  }, [request]);
+    setOpenedId(request.id);
+    setWaitLeft(ACCEPT_DELAY_S);
+    setNow(Date.now() / 1000);
+    const openedAt = Date.now();
+    const tick = setInterval(() => {
+      const elapsed = (Date.now() - openedAt) / 1000;
+      setWaitLeft(Math.max(0, Math.ceil(ACCEPT_DELAY_S - elapsed)));
+      setNow(Date.now() / 1000);
+    }, 250);
+    return () => clearInterval(tick);
+  }, [request?.id]);
 
   if (!request) return null;
   const left = Math.max(0, Math.ceil(request.time + request.timeout - now));
+  const acceptWait = openedId === request.id ? waitLeft : ACCEPT_DELAY_S;
 
   const answer = async (accept: boolean) => {
     const current = request;
@@ -66,7 +78,7 @@ export const AccessRequestDialog: FC<{ onToast: (msg: string, type?: 'info' | 's
 
   return (
     <div className="modal-backdrop access-request-backdrop">
-      <div className="modal access-request" role="alertdialog" aria-modal="true" aria-labelledby="access-request-title">
+      <div key={request.id} className="modal access-request" role="alertdialog" aria-modal="true" aria-labelledby="access-request-title">
         <div className="access-request-icon">
           <ShieldQuestionMark size={28} />
         </div>
@@ -84,8 +96,10 @@ export const AccessRequestDialog: FC<{ onToast: (msg: string, type?: 'info' | 's
         )}
         <p className="form-hint">Accetta solo se sai chi è. Senza risposta, tra {left} s la richiesta viene rifiutata.</p>
         <div className="form-actions">
-          <button className="btn btn-danger" onClick={() => answer(false)}>Rifiuta</button>
-          <button className="btn btn-primary" autoFocus onClick={() => answer(true)}>Accetta</button>
+          <button className="btn btn-danger" autoFocus onClick={() => answer(false)}>Rifiuta</button>
+          <button className="btn btn-primary" disabled={acceptWait > 0} onClick={() => answer(true)}>
+            {acceptWait > 0 ? `Accetta (${acceptWait} s)` : 'Accetta'}
+          </button>
         </div>
       </div>
     </div>
