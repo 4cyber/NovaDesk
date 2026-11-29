@@ -88,10 +88,10 @@ impl MutterSession {
         }
     }
 
-    /// Discrete wheel clicks on the vertical axis (positive = down).
-    fn mouse_wheel_steps(&self, steps: i32) {
+    /// Discrete wheel clicks (`axis`: 0 = vertical with positive down, 1 = horizontal with positive right).
+    fn mouse_wheel_axis(&self, axis: u32, steps: i32) {
         if let Some(p) = self.proxy() {
-            let _ = p.call::<_, _, ()>("NotifyPointerAxisDiscrete", &(0u32, steps));
+            let _ = p.call::<_, _, ()>("NotifyPointerAxisDiscrete", &(axis, steps));
         }
     }
 
@@ -108,6 +108,48 @@ const MAX_HELD_KEYS: usize = 32;
 /// How long after a viewer's move the reported pointer may still lag behind it.
 const POINTER_SETTLE: Duration = Duration::from_millis(150);
 
+/// Trackpad pixels corresponding to one discrete mouse-wheel notch (~3 lines).
+const WHEEL_STEP_PX: f64 = 120.0;
+/// Idle gap after which sub-step scroll remainders are cleared.
+const WHEEL_RESET_IDLE: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct WheelAccumulator {
+    rem_x: f64,
+    rem_y: f64,
+    last_at: Option<Instant>,
+}
+
+impl WheelAccumulator {
+    fn push(&mut self, px_x: f64, px_y: f64, now: Instant) -> (i64, i64) {
+        if self.last_at.is_some_and(|t| now.saturating_duration_since(t) > WHEEL_RESET_IDLE) {
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+        }
+        if px_x != 0.0 || px_y != 0.0 {
+            self.last_at = Some(now);
+        }
+        (Self::step(&mut self.rem_x, px_x), Self::step(&mut self.rem_y, px_y))
+    }
+
+    fn step(rem: &mut f64, delta: f64) -> i64 {
+        if !delta.is_finite() || delta == 0.0 {
+            return 0;
+        }
+        // Reversing scroll direction starts fresh instead of cancelling leftover pixels
+        if *rem != 0.0 && delta.signum() != rem.signum() {
+            *rem = 0.0;
+        }
+        let total = *rem + delta;
+        let steps = ((total + total.signum() * 1e-6) / WHEEL_STEP_PX).trunc() as i64;
+        *rem = total - (steps as f64) * WHEEL_STEP_PX;
+        if rem.abs() < 1e-6 {
+            *rem = 0.0;
+        }
+        steps
+    }
+}
+
 pub struct InputController {
     #[cfg(target_os = "linux")]
     mutter: Mutex<Option<MutterSession>>,
@@ -123,6 +165,8 @@ pub struct InputController {
     last_abs_pos: Mutex<(i32, i32)>,
     /// Where the viewer last put the pointer, and when (`None`: moved by deltas).
     viewer_pointer: Mutex<Option<((i32, i32), Instant)>>,
+    /// Sub-step pixel remainders from smooth trackpad / wheel scrolling.
+    wheel_accum: Mutex<WheelAccumulator>,
     /// Desktop agent of the system service: when it runs, input goes through
     /// it and also reaches the UAC prompt, the lock screen and admin windows.
     #[cfg(windows)]
@@ -176,6 +220,7 @@ impl InputController {
             held_keys: Mutex::new(Vec::new()),
             last_abs_pos: Mutex::new((960, 540)),
             viewer_pointer: Mutex::new(None),
+            wheel_accum: Mutex::new(WheelAccumulator::default()),
             #[cfg(windows)]
             agent: crate::agent::AgentLink::new(),
             #[cfg(windows)]
@@ -461,9 +506,12 @@ impl InputController {
     }
 
     pub fn mouse_wheel(&self, delta_y: i64) {
+        if delta_y == 0 {
+            return;
+        }
         #[cfg(target_os = "linux")]
         {
-            if self.with_mutter(|m| m.mouse_wheel_steps(-delta_y as i32)).is_some() {
+            if self.with_mutter(|m| m.mouse_wheel_axis(0, -delta_y as i32)).is_some() {
                 return;
             }
 
@@ -481,6 +529,39 @@ impl InputController {
         self.with_enigo(|e| {
             let _ = e.scroll(-delta_y as i32, Axis::Vertical);
         });
+    }
+
+    pub fn mouse_wheel_horizontal(&self, delta_x: i64) {
+        if delta_x == 0 {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.with_mutter(|m| m.mouse_wheel_axis(1, delta_x as i32)).is_some() {
+                return;
+            }
+
+            let ev = InputEvent::new(EventType::RELATIVE.0, RelativeAxisCode::REL_HWHEEL.0, delta_x as i32);
+            if self.emit_uinput(&[ev]) {
+                return;
+            }
+        }
+
+        // Positive delta_x scrolls right on both the wire and enigo's Horizontal axis
+        self.with_enigo(|e| {
+            let _ = e.scroll(delta_x as i32, Axis::Horizontal);
+        });
+    }
+
+    /// Accumulates smooth wheel/trackpad pixel deltas (120 px per step) and injects discrete steps.
+    pub fn mouse_wheel_pixels(&self, px_x: f64, px_y: f64) {
+        let (steps_x, steps_y) = self.wheel_accum.lock().unwrap().push(px_x, px_y, Instant::now());
+        if steps_y != 0 {
+            self.mouse_wheel(steps_y);
+        }
+        if steps_x != 0 {
+            self.mouse_wheel_horizontal(steps_x);
+        }
     }
 
     pub fn text_input(&self, text: &str) {
@@ -796,5 +877,34 @@ impl InputController {
 impl Default for InputController {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_accumulator_converts_trackpad_pixels_and_classic_notches() {
+        let mut acc = WheelAccumulator::default();
+        let t0 = Instant::now();
+
+        // Small trackpad deltas accumulate until 120 px (~1 wheel notch)
+        assert_eq!(acc.push(0.0, 40.0, t0), (0, 0));
+        assert_eq!(acc.push(0.0, 40.0, t0 + Duration::from_millis(16)), (0, 0));
+        assert_eq!(acc.push(0.0, 40.0, t0 + Duration::from_millis(32)), (0, 1));
+
+        // Classic mouse wheel notches (120 px) always yield 1 exact step per notch
+        assert_eq!(acc.push(0.0, -120.0, t0 + Duration::from_millis(48)), (0, -1));
+        assert_eq!(acc.push(0.0, -120.0, t0 + Duration::from_millis(64)), (0, -1));
+        assert_eq!(acc.push(120.0, 0.0, t0 + Duration::from_millis(80)), (1, 0));
+
+        // Direction change discards old remainder instead of opposing the new gesture
+        assert_eq!(acc.push(0.0, 90.0, t0 + Duration::from_millis(96)), (0, 0));
+        assert_eq!(acc.push(0.0, -120.0, t0 + Duration::from_millis(112)), (0, -1));
+
+        // Idle timeout discards stale sub-step remainder
+        assert_eq!(acc.push(0.0, 90.0, t0 + Duration::from_millis(128)), (0, 0));
+        assert_eq!(acc.push(0.0, 50.0, t0 + Duration::from_millis(800)), (0, 0));
     }
 }

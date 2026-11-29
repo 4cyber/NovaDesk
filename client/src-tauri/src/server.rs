@@ -1672,8 +1672,14 @@ fn apply_input(state: &AppState, val: &serde_json::Value, geometry: ScreenGeomet
         "mouse_up" => input.mouse_up(button()),
         "mouse_click" => input.mouse_click(button()),
         "mouse_wheel" => {
-            let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
-            input.mouse_wheel(delta_y);
+            let px_x = val.get("px_x").and_then(|v| v.as_f64());
+            let px_y = val.get("px_y").and_then(|v| v.as_f64());
+            if px_x.is_some() || px_y.is_some() {
+                input.mouse_wheel_pixels(px_x.unwrap_or(0.0), px_y.unwrap_or(0.0));
+            } else {
+                let delta_y = val.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0);
+                input.mouse_wheel(delta_y);
+            }
         }
         "key_down" => input.key_down(str_field("code"), str_field("key")),
         "key_up" => input.key_up(str_field("code"), str_field("key")),

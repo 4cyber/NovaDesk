@@ -100,6 +100,12 @@ const copyLabel = (c: RemoteCopy) => (c.files.length === 1 ? c.files[0].name : `
 /** Shortest spacing (by the time of their events) between two pointer moves sent to the
  *  host: 125 per second, as many as a common mouse reports. */
 const MOVE_INTERVAL_MS = 8;
+/** Shortest spacing between two scroll messages, and pixels per discrete wheel step. */
+const WHEEL_INTERVAL_MS = 16;
+const WHEEL_STEP_PX = 120;
+const WHEEL_LINE_PX = 16;
+/** Pixels of scroll sent per pixel of a two-finger drag (one step every 15 px). */
+const TOUCH_SCROLL_GAIN = WHEEL_STEP_PX / 15;
 const HAS_POINTER_EVENTS = typeof window !== 'undefined' && 'PointerEvent' in window;
 /** Time of an input event on the `performance.now()` clock (older webviews stamp events
  *  with the epoch time: then the time it is handled). */
@@ -255,7 +261,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     startTime: number;
     longPressTimer: ReturnType<typeof setTimeout> | null;
     isTwoFinger: boolean;
-    twoFingerStartY: number;
+    twoFingerLastX: number;
+    twoFingerLastY: number;
   }>({
     lastX: 0,
     lastY: 0,
@@ -264,7 +271,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     startTime: 0,
     longPressTimer: null,
     isTwoFinger: false,
-    twoFingerStartY: 0
+    twoFingerLastX: 0,
+    twoFingerLastY: 0
   });
 
   const sendWs = useCallback((msg: object) => {
@@ -326,8 +334,47 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     sendWs(msg);
   }, [flushMoves, sendWs]);
 
+  // Wheel / trackpad scrolling: accumulate pixel deltas and send at most every 16 ms.
+  // `delta_y` keeps integer steps for older hosts while `px_y` / `px_x` carry smooth pixels.
+  const pendingWheelRef = useRef({ x: 0, y: 0 });
+  const legacyWheelRemRef = useRef(0);
+  const lastWheelAtRef = useRef(-Infinity);
+  const wheelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushWheel = useCallback(() => {
+    if (wheelTimerRef.current !== null) clearTimeout(wheelTimerRef.current);
+    wheelTimerRef.current = null;
+    const { x, y } = pendingWheelRef.current;
+    if (x === 0 && y === 0) return;
+    pendingWheelRef.current = { x: 0, y: 0 };
+    const now = performance.now();
+    if (now - lastWheelAtRef.current > 500 || (y !== 0 && y * legacyWheelRemRef.current < 0)) {
+      legacyWheelRemRef.current = 0;
+    }
+    lastWheelAtRef.current = now;
+    const totalY = legacyWheelRemRef.current + y;
+    const stepsY = Math.trunc(totalY / WHEEL_STEP_PX) || 0;
+    legacyWheelRemRef.current = totalY - stepsY * WHEEL_STEP_PX;
+    sendWs({
+      type: 'mouse_wheel',
+      delta_y: stepsY,
+      px_y: Math.round(y * 10) / 10,
+      ...(x !== 0 ? { px_x: Math.round(x * 10) / 10 } : {}),
+    });
+  }, [sendWs]);
+
+  const queueWheel = useCallback((pxX: number, pxY: number) => {
+    if (pxX === 0 && pxY === 0) return;
+    pendingWheelRef.current.x += pxX;
+    pendingWheelRef.current.y += pxY;
+    const since = performance.now() - lastWheelAtRef.current;
+    if (since >= WHEEL_INTERVAL_MS) flushWheel();
+    else if (wheelTimerRef.current === null) wheelTimerRef.current = setTimeout(flushWheel, WHEEL_INTERVAL_MS - since);
+  }, [flushWheel]);
+
   useEffect(() => () => {
     if (moveTimerRef.current !== null) clearTimeout(moveTimerRef.current);
+    if (wheelTimerRef.current !== null) clearTimeout(wheelTimerRef.current);
   }, []);
 
   /** Client point -> normalized (0..1) position on the remote screen.
@@ -888,8 +935,25 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   };
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>) => {
-    if (e.deltaY === 0) return;
-    sendWs({ type: 'mouse_wheel', delta_y: e.deltaY > 0 ? -1 : 1 });
+    if (e.deltaX === 0 && e.deltaY === 0) return;
+    const pageH = canvasRef.current?.clientHeight || window.innerHeight || 800;
+    const scale = e.deltaMode === 1 ? WHEEL_LINE_PX : e.deltaMode === 2 ? pageH : 1;
+    const native = e.nativeEvent as WheelEvent['nativeEvent'] & { wheelDeltaX?: number; wheelDeltaY?: number };
+    const toPx = (delta: number, wd?: number) => {
+      if (delta === 0) return 0;
+      const px = delta * scale;
+      // Classic notched mouse wheels report exact multiples of 120 in wheelDelta, while
+      // their deltaY varies by engine (~100 px in Chromium/WebView2, less in WebKitGTK):
+      // counted as whole notches so each one stays one step, as before
+      if (typeof wd === 'number' && wd !== 0 && wd % WHEEL_STEP_PX === 0 && Math.abs(px) >= 1) {
+        return -wd;
+      }
+      return px;
+    };
+    const pxX = toPx(e.deltaX, native.wheelDeltaX);
+    const pxY = toPx(e.deltaY, native.wheelDeltaY);
+    // Positive wire `px_y` / `delta_y` scrolls up; DOM `deltaY > 0` scrolls down
+    queueWheel(pxX, -pxY);
   };
 
   /** Brings files copied on the remote PC here and puts them on this clipboard. */
@@ -1118,7 +1182,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       }, 500);
     } else if (e.touches.length === 2) {
       ts.isTwoFinger = true;
-      ts.twoFingerStartY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      ts.twoFingerLastX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      ts.twoFingerLastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
       if (ts.longPressTimer) clearTimeout(ts.longPressTimer);
     }
   };
@@ -1147,12 +1212,14 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       ts.lastX = t.clientX;
       ts.lastY = t.clientY;
     } else if (e.touches.length === 2) {
+      const currentX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
       const currentY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-      const deltaY = currentY - ts.twoFingerStartY;
-      if (Math.abs(deltaY) > 15) {
-        sendWs({ type: 'mouse_wheel', delta_y: deltaY > 0 ? 1 : -1 });
-        ts.twoFingerStartY = currentY;
-      }
+      const dx = currentX - ts.twoFingerLastX;
+      const dy = currentY - ts.twoFingerLastY;
+      ts.twoFingerLastX = currentX;
+      ts.twoFingerLastY = currentY;
+      // 15 px of finger made one step before: the same speed in pixels
+      queueWheel(-dx * TOUCH_SCROLL_GAIN, dy * TOUCH_SCROLL_GAIN);
     }
   };
 
