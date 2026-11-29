@@ -243,11 +243,39 @@ fn is_local_request(addr: &SocketAddr, headers: &HeaderMap) -> bool {
     }
 }
 
+/// Host part of `host[:port]`, without brackets for IPv6.
+fn host_name(host: &str) -> Option<&str> {
+    let host = host.trim();
+    if let Some(rest) = host.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        let port_ok = tail.is_empty()
+            || tail.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        return port_ok.then_some(h);
+    }
+    if host.bytes().filter(|&b| b == b':').count() > 1 {
+        return Some(host);
+    }
+    match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => Some(h),
+        Some(_) => None,
+        None => Some(host),
+    }
+}
+
+/// Literal IP address or mDNS `.local` name: not a public domain that could be
+/// rebound to a local address (DNS rebinding).
+fn is_lan_host(host: &str) -> bool {
+    let Some(name) = host_name(host) else { return false };
+    name.parse::<IpAddr>().is_ok()
+        || (name.len() > 6 && name.as_bytes()[name.len() - 6..].eq_ignore_ascii_case(b".local"))
+}
+
 /// Who may open a viewer WebSocket: the NovaDesk apps, programs that send no
-/// Origin, the browser client served by this host (same origin) and pages
-/// served on this machine. Any other web page is refused: otherwise a site
-/// opened in a browser on the LAN, or on this PC, could send access requests
-/// that look like they come from a known computer.
+/// Origin, the browser client served by this host on a literal IP or `.local`
+/// name (same origin, excluding public domains that could use DNS rebinding)
+/// and pages served on this machine. Any other web page is refused: otherwise a
+/// site opened in a browser on the LAN, or on this PC, could send access
+/// requests that look like they come from a known computer.
 fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
     let header = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
     let Some(origin) = header(header::ORIGIN) else { return true };
@@ -255,7 +283,9 @@ fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
         return true;
     }
     let Some(authority) = origin_authority(origin) else { return false };
-    loopback_host(authority) || header(header::HOST).is_some_and(|host| host.trim().eq_ignore_ascii_case(authority))
+    loopback_host(authority)
+        || (is_lan_host(authority)
+            && header(header::HOST).is_some_and(|host| host.trim().eq_ignore_ascii_case(authority)))
 }
 
 pub fn get_local_ip() -> String {
@@ -3198,8 +3228,13 @@ mod tests {
         assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://tauri.localhost"))));
         // Browser client served by this host, also by name; the dev server
         assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:7860"))));
+        assert!(is_allowed_ws_origin(&req("192.168.1.5:7860", Some("http://192.168.1.5:7860"))));
+        assert!(is_allowed_ws_origin(&req("[fd00::1]:7860", Some("http://[fd00::1]:7860"))));
         assert!(is_allowed_ws_origin(&req("Ufficio.local:7860", Some("http://ufficio.local:7860"))));
         assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://localhost:1420"))));
+        // DNS rebinding (matching Host and Origin on a public domain)
+        assert!(!is_allowed_ws_origin(&req("attacker.com:7860", Some("http://attacker.com:7860"))));
+        assert!(!is_allowed_ws_origin(&req(".local:7860", Some("http://.local:7860"))));
         // Any other site, and opaque origins
         assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("https://evil.example"))));
         assert!(!is_allowed_ws_origin(&req("127.0.0.1:7860", Some("http://evil.example"))));
