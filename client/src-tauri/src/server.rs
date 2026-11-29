@@ -62,10 +62,12 @@ pub struct AppState {
     pub clipboard: SystemClipboard,
     /// Failed logins per address, to slow down password guessing.
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-    /// Failed logins from every address in the current window.
-    auth_failures_total: Mutex<(u32, Instant)>,
-    /// Connections that have not authenticated yet.
-    pending_auth: AtomicUsize,
+    /// Failed logins from every address in the current window, apart for the LAN and
+    /// for the Internet (`[LAN, INTERNET]`): anyone who knows the Internet ID can use up
+    /// the Internet ones, but that must not lock out the computers here.
+    auth_failures_total: Mutex<[(u32, Instant); 2]>,
+    /// Connections that have not authenticated yet, apart in the same way.
+    pending_auth: [AtomicUsize; 2],
     pub access_log: AccessLog,
     /// Requests waiting for someone at the host (temporary password).
     pub approvals: Approvals,
@@ -105,6 +107,12 @@ const AUTH_MAX_FAILURES_TOTAL: u32 = 30;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 /// Connections allowed to be in the handshake at the same time.
 const MAX_PENDING_AUTH: usize = 32;
+/// Index of the LAN and of the Internet in the limits shared by every address.
+const LAN: usize = 0;
+const INTERNET: usize = 1;
+const fn path_index(internet: bool) -> usize {
+    if internet { INTERNET } else { LAN }
+}
 
 /// The address the limits apply to: a whole IPv6 /64 counts as one address,
 /// since a single machine can pick any address inside its prefix.
@@ -141,8 +149,8 @@ impl Drop for PendingAuth<'_> {
 impl AppState {
     /// Counts a login attempt before checking it, so parallel connections cannot
     /// get more guesses than allowed. Returns false while the address, or the
-    /// host as a whole, is locked out.
-    fn begin_auth_attempt(&self, ip: IpAddr) -> bool {
+    /// host as a whole on that path (`internet`: through iroh), is locked out.
+    fn begin_auth_attempt(&self, ip: IpAddr, internet: bool) -> bool {
         let ip = auth_key(ip);
         let mut failures = self.auth_failures.lock().unwrap();
         if failures.len() > 1024 {
@@ -155,7 +163,8 @@ impl AppState {
         if entry.0 >= AUTH_MAX_FAILURES {
             return false;
         }
-        let mut total = self.auth_failures_total.lock().unwrap();
+        let mut totals = self.auth_failures_total.lock().unwrap();
+        let total = &mut totals[path_index(internet)];
         if total.1.elapsed() >= AUTH_LOCKOUT {
             *total = (0, Instant::now());
         }
@@ -168,16 +177,18 @@ impl AppState {
         true
     }
 
-    fn auth_succeeded(&self, ip: IpAddr) {
+    fn auth_succeeded(&self, ip: IpAddr, internet: bool) {
         self.auth_failures.lock().unwrap().remove(&auth_key(ip));
-        let mut total = self.auth_failures_total.lock().unwrap();
+        let mut totals = self.auth_failures_total.lock().unwrap();
+        let total = &mut totals[path_index(internet)];
         total.0 = total.0.saturating_sub(1);
     }
 
     /// Reserves a handshake slot; `None` if too many connections are already waiting.
-    fn begin_pending_auth(&self) -> Option<PendingAuth<'_>> {
-        let previous = self.pending_auth.fetch_add(1, Ordering::AcqRel);
-        let guard = PendingAuth(Some(&self.pending_auth));
+    fn begin_pending_auth(&self, internet: bool) -> Option<PendingAuth<'_>> {
+        let count = &self.pending_auth[path_index(internet)];
+        let previous = count.fetch_add(1, Ordering::AcqRel);
+        let guard = PendingAuth(Some(count));
         (previous < MAX_PENDING_AUTH).then_some(guard)
     }
 }
@@ -365,8 +376,8 @@ pub(crate) fn state_with_settings(settings: Settings) -> Arc<AppState> {
         input: InputController::new(),
         clipboard: SystemClipboard::default(),
         auth_failures: Mutex::new(HashMap::new()),
-        auth_failures_total: Mutex::new((0, Instant::now())),
-        pending_auth: AtomicUsize::new(0),
+        auth_failures_total: Mutex::new([(0, Instant::now()); 2]),
+        pending_auth: [AtomicUsize::new(0), AtomicUsize::new(0)],
         // Tests must not touch the real log
         access_log: AccessLog::open(if cfg!(test) { None } else { AccessLog::default_path() }),
         internet: tokio::sync::Mutex::new(None),
@@ -423,13 +434,18 @@ async fn handle_get_config(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+) -> Response {
+    // Only the dashboard outside the app reads it (Dashboard.tsx), from this machine:
+    // to anyone else it would give away the NovaDesk ID even with "Visibile nella rete" off
+    if !is_local_request(&addr, &headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut cfg = state.config.read().unwrap().clone();
     cfg.host_ip = get_local_ip();
-    if !(LOCAL_HTTP_API && is_local_request(&addr, &headers)) {
+    if !LOCAL_HTTP_API {
         cfg.password.clear();
     }
-    Json(cfg)
+    Json(cfg).into_response()
 }
 
 async fn handle_regen_password(
@@ -1086,8 +1102,10 @@ pub async fn handle_session(
     peer: IpAddr,
     label: Option<String>,
 ) {
+    // Viewers through iroh come with a label (internet.rs)
+    let internet = label.is_some();
     // Too many connections still in the handshake: refuse before doing any work
-    let Some(mut pending) = state.begin_pending_auth() else { return };
+    let Some(mut pending) = state.begin_pending_auth(internet) else { return };
 
     let expected_password = {
         state.config.read().unwrap().password.clone()
@@ -1359,7 +1377,7 @@ pub async fn handle_session(
                 break;
             }
             ("pake_init", false) => {
-                if !state.begin_auth_attempt(peer) {
+                if !state.begin_auth_attempt(peer, internet) {
                     state.access_log.failure(&peer_text, Outcome::LockedOut);
                     let _ = out_tx.send(fail("Troppi tentativi errati: riprova tra un minuto")).await;
                     break;
@@ -1429,14 +1447,14 @@ pub async fn handle_session(
                 let is_request = kind == CredentialKind::Request;
                 if files_only && !state.config.read().unwrap().allow_file_transfer {
                     if !is_request {
-                        state.auth_succeeded(peer);
+                        state.auth_succeeded(peer, internet);
                     }
                     let _ = out_tx.send(fail("Il PC remoto non permette il trasferimento file")).await;
                     break;
                 }
                 // A request is not a right password: the failure count stays until it is accepted
                 if !is_request {
-                    state.auth_succeeded(peer);
+                    state.auth_succeeded(peer, internet);
                 }
                 // Someone at the host accepts first (approval.rs): always for a request,
                 // for passwords only with "Chiedi conferma per ogni connessione"
@@ -1468,7 +1486,7 @@ pub async fn handle_session(
                         break;
                     }
                     if is_request {
-                        state.auth_succeeded(peer);
+                        state.auth_succeeded(peer, internet);
                     }
                 }
                 pending.done();
@@ -3256,46 +3274,56 @@ mod tests {
         let b: IpAddr = "192.168.1.21".parse().unwrap();
         // Attempts are counted when they start, so parallel ones are limited too
         for _ in 0..AUTH_MAX_FAILURES {
-            assert!(state.begin_auth_attempt(a));
+            assert!(state.begin_auth_attempt(a, false));
         }
-        assert!(!state.begin_auth_attempt(a));
-        assert!(state.begin_auth_attempt(b));
-        state.auth_succeeded(b);
-        assert!(state.begin_auth_attempt(b));
+        assert!(!state.begin_auth_attempt(a, false));
+        assert!(state.begin_auth_attempt(b, false));
+        state.auth_succeeded(b, false);
+        assert!(state.begin_auth_attempt(b, false));
     }
 
     #[test]
     fn login_attempts_are_limited_per_ipv6_prefix_and_in_total() {
         let state = state_with_settings(Settings::default());
         for i in 0..AUTH_MAX_FAILURES {
-            assert!(state.begin_auth_attempt(format!("2001:db8:1:2::{:x}", i + 1).parse().unwrap()));
+            assert!(state.begin_auth_attempt(format!("2001:db8:1:2::{:x}", i + 1).parse().unwrap(), false));
         }
         // Another address of the same /64 is the same machine
-        assert!(!state.begin_auth_attempt("2001:db8:1:2::ffff".parse().unwrap()));
+        assert!(!state.begin_auth_attempt("2001:db8:1:2::ffff".parse().unwrap(), false));
         // An IPv4-mapped address counts as the IPv4 one
         for _ in 0..AUTH_MAX_FAILURES {
-            assert!(state.begin_auth_attempt("10.0.0.9".parse().unwrap()));
+            assert!(state.begin_auth_attempt("10.0.0.9".parse().unwrap(), false));
         }
-        assert!(!state.begin_auth_attempt("::ffff:10.0.0.9".parse().unwrap()));
+        assert!(!state.begin_auth_attempt("::ffff:10.0.0.9".parse().unwrap(), false));
 
         // Many addresses together: the total limit stops them
         let state = state_with_settings(Settings::default());
         for i in 0..AUTH_MAX_FAILURES_TOTAL {
-            assert!(state.begin_auth_attempt(format!("2001:db8:{:x}::1", i + 1).parse().unwrap()));
+            assert!(state.begin_auth_attempt(format!("2001:db8:{:x}::1", i + 1).parse().unwrap(), false));
         }
-        assert!(!state.begin_auth_attempt("192.168.1.50".parse().unwrap()));
+        assert!(!state.begin_auth_attempt("192.168.1.50".parse().unwrap(), false));
+        // ...on that path only: new Internet IDs do not lock out the LAN, and back
+        let state = state_with_settings(Settings::default());
+        for i in 0..AUTH_MAX_FAILURES_TOTAL {
+            assert!(state.begin_auth_attempt(format!("fd{:02x}::", i).parse().unwrap(), true));
+        }
+        assert!(!state.begin_auth_attempt("fdee::".parse().unwrap(), true));
+        assert!(state.begin_auth_attempt("192.168.1.50".parse().unwrap(), false));
     }
 
     #[test]
     fn handshakes_in_progress_are_limited() {
         let state = state_with_settings(Settings::default());
-        let mut slots: Vec<_> = (0..MAX_PENDING_AUTH).map(|_| state.begin_pending_auth().unwrap()).collect();
-        assert!(state.begin_pending_auth().is_none());
+        let mut slots: Vec<_> = (0..MAX_PENDING_AUTH).map(|_| state.begin_pending_auth(true).unwrap()).collect();
+        assert!(state.begin_pending_auth(true).is_none());
+        // Handshakes from the Internet leave the LAN's free
+        assert!(state.begin_pending_auth(false).is_some());
         slots.pop();
-        assert!(state.begin_pending_auth().is_some());
+        assert!(state.begin_pending_auth(true).is_some());
         slots[0].done();
         drop(slots);
-        assert_eq!(state.pending_auth.load(Ordering::Acquire), 0);
+        assert_eq!(state.pending_auth[INTERNET].load(Ordering::Acquire), 0);
+        assert_eq!(state.pending_auth[LAN].load(Ordering::Acquire), 0);
     }
 
     /// Moves the real pointer: run by hand with `--ignored`.
