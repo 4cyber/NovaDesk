@@ -367,6 +367,41 @@ enum PointerOutcome {
     Retaken,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PointerError {
+    /// Another device locked the record at the maximum timestamp, so it cannot be superseded.
+    Blocked,
+    Other(String),
+}
+
+impl std::fmt::Display for PointerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blocked => f.write_str("il record dell'ID è stato bloccato da un altro dispositivo"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Picks the timestamp needed to supersede `current` when publishing `target`.
+fn next_pointer_timestamp(
+    current: &iroh_dns::pkarr::SignedPacket,
+    ours: u64,
+    target: Option<EndpointId>,
+) -> Result<Option<u64>, PointerError> {
+    let theirs = current.timestamp().as_micros();
+    if theirs < ours {
+        return Ok(None);
+    }
+    theirs.checked_add(1).map(Some).ok_or_else(|| {
+        if pointer_target(current) != target {
+            PointerError::Blocked
+        } else {
+            PointerError::Other("il record dell'ID è stato bloccato da un altro dispositivo".into())
+        }
+    })
+}
+
 /// A record dated this far ahead was not written by a clock that is merely off:
 /// it is there to make every later record look older.
 const FUTURE_SLACK_MICROS: u64 = 10 * 60 * 1_000_000;
@@ -374,13 +409,13 @@ const FUTURE_SLACK_MICROS: u64 = 10 * 60 * 1_000_000;
 /// Points `short_id` to `target`, or to nothing (Internet access turned off).
 /// Anyone who knows the 9 digits can write this record too: the newest one wins,
 /// so a record dated in the future is outdated by dating ours just after it.
-async fn publish_pointer(short_id: &str, target: Option<EndpointId>) -> Result<PointerOutcome, String> {
-    let key = pointer_key_async(short_id).await?;
-    let client = http_client()?;
+async fn publish_pointer(short_id: &str, target: Option<EndpointId>) -> Result<PointerOutcome, PointerError> {
+    let key = pointer_key_async(short_id).await.map_err(PointerError::Other)?;
+    let client = http_client().map_err(PointerError::Other)?;
     let current = fetch_pointer(&client, &key.public()).await.unwrap_or(None);
     let value = format!("id={}", target.map(|t| t.to_string()).unwrap_or_default());
     let mut packet = iroh_dns::pkarr::SignedPacket::from_txt_strings(&key, POINTER_NAME, [value], 30)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| PointerError::Other(e.to_string()))?;
     let mut outcome = PointerOutcome::Published;
     if let Some(current) = &current {
         let foreign = pointer_target(current).is_some_and(|t| Some(t) != target);
@@ -389,12 +424,11 @@ async fn publish_pointer(short_id: &str, target: Option<EndpointId>) -> Result<P
         }
         let theirs = current.timestamp().as_micros();
         let ours = packet.timestamp().as_micros();
-        if theirs >= ours {
+        if let Some(next) = next_pointer_timestamp(current, ours, target)? {
             if theirs > ours.saturating_add(FUTURE_SLACK_MICROS) && (foreign || target.is_none()) {
                 eprintln!("⚠️ [NovaDesk] Il record dell'ID {} era datato nel futuro: superato", short_id);
             }
-            let next = theirs.checked_add(1).ok_or("il record dell'ID è stato bloccato da un altro dispositivo")?;
-            packet = with_timestamp(&key, &packet, next)?;
+            packet = with_timestamp(&key, &packet, next).map_err(PointerError::Other)?;
         }
     }
     let response = client
@@ -402,9 +436,9 @@ async fn publish_pointer(short_id: &str, target: Option<EndpointId>) -> Result<P
         .body(packet.to_relay_payload())
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| PointerError::Other(e.to_string()))?;
     if !response.status().is_success() {
-        return Err(format!("il server degli ID ha risposto {}", response.status()));
+        return Err(PointerError::Other(format!("il server degli ID ha risposto {}", response.status())));
     }
     Ok(outcome)
 }
@@ -428,6 +462,9 @@ async fn keep_pointer(short_id: String, target: EndpointId, ok: Arc<std::sync::a
                 POINTER_RETRY
             }
             Err(e) => {
+                if e == PointerError::Blocked {
+                    taken.store(true, Ordering::Release);
+                }
                 eprintln!("⚠️ [NovaDesk] ID breve non pubblicato: {}", e);
                 POINTER_RETRY
             }
@@ -641,6 +678,14 @@ mod tests {
         let checked = iroh_dns::pkarr::SignedPacket::from_relay_payload(&key.public(), &later.to_relay_payload()).unwrap();
         assert_eq!(checked.timestamp().as_micros(), packet.timestamp().as_micros() + 5);
         assert_eq!(checked.txt_records(POINTER_NAME), vec!["id=x".to_string()]);
+
+        // A foreign record at u64::MAX cannot be superseded and is flagged as blocked
+        let ours = SecretKey::generate().public();
+        let theirs = SecretKey::generate().public();
+        let foreign = iroh_dns::pkarr::SignedPacket::from_txt_strings(&key, POINTER_NAME, [format!("id={}", theirs)], 30).unwrap();
+        let locked = with_timestamp(&key, &foreign, u64::MAX).unwrap();
+        assert_eq!(next_pointer_timestamp(&locked, 1000, Some(ours)), Err(PointerError::Blocked));
+        assert!(matches!(next_pointer_timestamp(&locked, 1000, Some(theirs)), Err(PointerError::Other(_))));
     }
 
     /// Publishes a record on n0's pkarr relay and reads it back, then withdraws it.
