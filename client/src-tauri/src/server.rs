@@ -700,6 +700,10 @@ const VIDEO_STEPS: [f32; LINK_STEPS.len()] = [1.0, 0.55, 0.3, 0.17, 0.09];
 /// not only single frames slower than `SLOW_FRAME`: between the two the window stayed
 /// small with the bitrate unchanged, and the stream crawled (~17 fps over a relay).
 const QUEUED_LIGHTER_AFTER: Duration = Duration::from_secs(1);
+/// Step of `LINK_STEPS` an Internet session starts from: at the full target (8.5 Mbit/s
+/// for "Alta") a relay carrying ~110 KB/s spent its first 4-5 s at 2-16 fps stepping
+/// down one step a second; a direct link climbs back up in ~16 s (`HEAVIER_AFTER`).
+const INTERNET_START_STEP: usize = 2;
 
 /// Target of the H.264 stream (kbit/s) for a profile at a step of the link. "Alta"
 /// (quality 85, full size) gets 8.5 Mbit/s, the lowest step of "Auto" ~1.3 (~160 KB/s,
@@ -847,6 +851,12 @@ impl FlowControl {
             notify: Notify::new(),
             link: Mutex::new(LinkState::new(Instant::now())),
         }
+    }
+
+    /// Starts `step` steps down instead of at the viewer's profile (sessions over the
+    /// Internet): it goes back up by itself once the link has carried it for a while.
+    fn start_lighter(&self, step: usize) {
+        self.link.lock().unwrap().step = step.min(LINK_STEPS.len() - 1);
     }
 
     /// The stream is video (small frames) or JPEG pictures.
@@ -1189,6 +1199,9 @@ pub async fn handle_session(
     // Matches the viewer's default "balanced" profile
     let settings = Arc::new(StreamSettings::new(65, 0.75));
     let flow = Arc::new(FlowControl::new());
+    if internet {
+        flow.start_lighter(INTERNET_START_STEP);
+    }
     let authenticated = Arc::new(AtomicBool::new(false));
     let (stop_tx, stop_rx) = watch::channel(false);
 
