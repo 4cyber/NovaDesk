@@ -15,7 +15,7 @@ con un ID di 9 cifre e una password. Senza server del progetto, senza limiti di 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
 ![Android](https://img.shields.io/badge/Android-7%2B-3DDC84?logo=android&logoColor=white)
 
-**[⬇️ Scarica](https://github.com/4cyber/NovaDesk/releases/latest)** · [Come si usa](#-come-si-usa) · [Via Internet](#-via-internet) · [Sicurezza](#-sicurezza) · [Compilare](#%EF%B8%8F-compilare-dai-sorgenti)
+**[⬇️ Scarica](https://github.com/4cyber/NovaDesk/releases/latest)** · [🌐 Sito](https://4cyber.github.io/NovaDesk/) · [Come si usa](#-come-si-usa) · [Via Internet](#-via-internet) · [Sicurezza](#-sicurezza) · [Compilare](#%EF%B8%8F-compilare-dai-sorgenti)
 
 </div>
 
