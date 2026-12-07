@@ -5,7 +5,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { compareVersions } from '../changelog';
 import {
   Copy, Check, RefreshCw, Globe, ArrowRight, Trash2, Monitor, Smartphone, Clock, Plug, LockKeyhole,
-  Download, LoaderCircle, Wifi, Star, Pencil, Plus, BookUser, FolderOpen, Sparkles, X
+  Download, LoaderCircle, Wifi, Star, Pencil, Plus, BookUser, FolderOpen, Sparkles, X, ScanQrCode
 } from 'lucide-react';
 import { SavedDevice, LocalHostConfig } from '../types';
 import type { SavedCredential } from '../secure/channel';
@@ -13,7 +13,7 @@ import { lanAddressOf, lanReachable, loadDevices, storeDevices } from '../device
 import { Header } from './Header';
 import { Settings } from './Settings';
 import { ActiveSessions } from './ActiveSessions';
-import { INTERNET_PORT, parseInternetId, shortInternetId } from '../internetId';
+import { INTERNET_PORT, parseConnectLink, parseInternetId, shortInternetId } from '../internetId';
 import { LOCAL_PORT } from '../channel';
 
 const IN_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -25,6 +25,71 @@ const SEEN_VERSION_KEY = 'novadesk-seen-version';
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 
 const LAN_POLL_INTERVAL = 3000;
+
+interface PasswordPromptTarget {
+  host: string;
+  port: number;
+  filesOnly: boolean;
+  name?: string;
+  /** How the PC is called in the dialog. */
+  label: string;
+}
+
+/** Password of the PC about to be reached; an empty one sends an access request instead. */
+const PasswordPrompt: FC<{ target: PasswordPromptTarget; onCancel(): void; onConnect(password: string): void }> = ({ target, onCancel, onConnect }) => {
+  const [password, setPassword] = useState('');
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onCancel(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onCancel]);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (password) onConnect(password);
+  };
+  return (
+    <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
+      <form className="modal password-prompt" role="dialog" aria-modal="true" aria-labelledby="password-prompt-title" onSubmit={submit}>
+        <div className="modal-head">
+          <h2 id="password-prompt-title">{target.filesOnly ? 'File di ' : 'Connetti a '}{target.label}</h2>
+          <button type="button" className="icon-btn" aria-label="Chiudi" onClick={onCancel}>
+            <X size={18} />
+          </button>
+        </div>
+        <div className="modal-body">
+          <div className="input-group">
+            <label htmlFor="prompt-password">Password</label>
+            <input
+              id="prompt-password"
+              type="password"
+              className="input"
+              placeholder="Temporanea o fissa"
+              autoFocus
+              autoComplete="off"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+            <p className="password-prompt-hint">È la password mostrata da NovaDesk su quel PC.</p>
+          </div>
+          <div className="password-prompt-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              title="Senza password: chi è davanti a quel PC deve accettare"
+              onClick={() => onConnect('')}
+            >
+              Chiedi di accettare
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={!password}>
+              <span>Connetti</span>
+              <ArrowRight size={16} />
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+};
 
 /** A NovaDesk host announced on the local network (mDNS). */
 interface LanDevice {
@@ -122,9 +187,11 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const [isServerRunning, setIsServerRunning] = useState(false);
   const [recentDevices, setRecentDevices] = useState<SavedDevice[]>(loadDevices);
   const [controlledBy, setControlledBy] = useState(0);
-  /** This PC's Internet ID while Internet access is on. */
-  const [internetId, setInternetId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** QR code of this PC for the phone app (SVG made by the app itself, see `connect_qr`). */
+  const [connectQr, setConnectQr] = useState<string | null>(null);
+  /** "Connetti" with no password typed nor saved: asked before connecting. */
+  const [prompt, setPrompt] = useState<PasswordPromptTarget | null>(null);
   const [settingsNews, setSettingsNews] = useState(false);
   // Shown once after an update: the version is new compared to the last one seen
   const [updatedTo, setUpdatedTo] = useState<string | null>(null);
@@ -195,9 +262,8 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
       const cfg = await invoke<LocalHostConfig>('get_host_config');
       if (cfg && cfg.device_id) {
         setLocalConfig(cfg);
-        invoke<{ enabled: boolean; id: string | null }>('get_internet')
-          .then(i => setInternetId(i.enabled ? i.id : null))
-          .catch(() => {});
+        // Rebuilt every time: the password may have changed, the Internet ID come online
+        invoke<string>('connect_qr').then(setConnectQr, () => setConnectQr(null));
         setIsServerRunning(true);
         return;
       }
@@ -290,7 +356,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const addDevice = async (e: FormEvent) => {
     e.preventDefault();
     const raw = newAddress.trim();
-    // By NovaDesk ID: the PC on this network, or (computer app) the Internet ID it points to
+    // By NovaDesk ID: the PC on this network, or the Internet ID it points to
     let deviceId: string | undefined;
     let addr: { host: string; port: number } | null;
     if (/^\d{3}[-\s]?\d{3}[-\s]?\d{3}$/.test(raw)) {
@@ -298,7 +364,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
       const lan = lanDevices.find(d => d.id === deviceId);
       if (lan) {
         addr = { host: lan.host, port: lan.port };
-      } else if (DESKTOP_APP) {
+      } else if (IN_TAURI) {
         try {
           addr = { host: await invoke<string>('resolve_short_id', { id: deviceId }), port: INTERNET_PORT };
           if (!trustedPointer(deviceId, addr.host)) return;
@@ -334,35 +400,89 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     onToast(`${name} salvato in rubrica`, 'success');
   };
 
-  /** Uses the typed password, or the fixed one remembered for this device. */
-  const connectTo = async (host: string, port: number, filesOnly = false, name?: string) => {
+  /** Uses the typed password, or the fixed one remembered for this device. With neither,
+   *  the password is asked first: "Chiedi accesso" (someone over there accepts) is a choice
+   *  in that dialog, no longer what an empty field silently meant. */
+  const connectTo = async (host: string, port: number, filesOnly = false, name?: string, password: string | null = null) => {
     const lan = lanDevices.find(d => d.host === host && d.port === port);
     const saved = recentDevices.find(d => d.id === `${host}:${port}`);
     const credential = saved?.credential;
+    if (password === null) {
+      if (!targetPassword && !credential) {
+        const label = lan?.name ?? saved?.name ?? name ?? (port === INTERNET_PORT ? `PC ${shortInternetId(host)}` : host);
+        setPrompt({ host, port, filesOnly, name, label });
+        return;
+      }
+      password = targetPassword;
+    }
     // A saved PC that discovery sees at another address (new IP from the router): tried
     // there, and the card moves only once the host proves the identity key saved with it
     // (App.tsx). Discovery alone proves nothing: anyone on the LAN can announce any ID
     const moved = saved && lanAddressOf(saved, lanDevices);
     if (saved && moved) {
       saveDevice(host, port, name);
-      onConnect(moved.host, moved.port, targetPassword, credential, { host, port }, filesOnly, false, saved.identityKey);
+      onConnect(moved.host, moved.port, password, credential, { host, port }, filesOnly, false, saved.identityKey);
       return;
     }
     // Without a password the viewer asks whoever sits at that PC to accept
     saveDevice(host, port, lan?.name ?? name);
     // Its Internet ID (announced over the LAN) is only for when the address does not
     // answer: discovery alone missed PCs that were there, and they went the slow way.
-    // Desktop only: the phone app has no Internet access.
-    if (DESKTOP_APP && (saved?.internetId || saved?.deviceId) && port !== INTERNET_PORT && !lan && !(await lanReachable(host, port))) {
+    if (IN_TAURI && (saved?.internetId || saved?.deviceId) && port !== INTERNET_PORT && !lan && !(await lanReachable(host, port))) {
       // Its NovaDesk ID leads to its current Internet ID even if it was never saved
       const internetId = saved.internetId ?? await invoke<string>('resolve_short_id', { id: saved.deviceId }).catch(() => null);
       if (internetId && (saved.internetId || trustedPointer(saved.deviceId!, internetId))) {
         onToast('Non risponde nella rete locale: collegamento via Internet', 'info');
-        onConnect(internetId, INTERNET_PORT, targetPassword, credential, { host, port }, filesOnly);
+        onConnect(internetId, INTERNET_PORT, password, credential, { host, port }, filesOnly);
         return;
       }
     }
-    onConnect(host, port, targetPassword, credential, undefined, filesOnly);
+    onConnect(host, port, password, credential, undefined, filesOnly);
+  };
+
+  /** Phone app: reads a PC's QR code (sidebar of the computer app) and connects with
+   *  its password: on the same Wi-Fi by address, otherwise by its Internet ID. */
+  const scanQr = async () => {
+    let text: string;
+    try {
+      const scanner = await import('@tauri-apps/plugin-barcode-scanner');
+      if ((await scanner.checkPermissions()) !== 'granted' && (await scanner.requestPermissions()) !== 'granted') {
+        onToast('Serve il permesso della fotocamera per leggere il QR', 'warning');
+        return;
+      }
+      text = (await scanner.scan({ formats: [scanner.Format.QRCode], windowed: false })).content;
+    } catch (e) {
+      // Closed with the back button: nothing to say
+      if (!/cancel/i.test(String(e))) onToast(`QR non letto: ${String(e)}`, 'warning');
+      return;
+    }
+    const link = parseConnectLink(text);
+    if (!link) {
+      onToast('Non è un QR di NovaDesk: inquadra quello nella colonna a sinistra del PC', 'warning');
+      return;
+    }
+    const name = `PC ${link.deviceId.replace(/-/g, ' ')}`;
+    setTargetHost(link.deviceId.replace(/-/g, ' '));
+    const lan = lanDevices.find(d => d.id === link.deviceId);
+    if (lan) {
+      void connectTo(lan.host, lan.port, false, lan.name, link.password);
+      return;
+    }
+    if (link.address && await lanReachable(link.address.host, link.address.port)) {
+      void connectTo(link.address.host, link.address.port, false, name, link.password);
+      return;
+    }
+    if (link.internetId) {
+      onToast('Non è nella tua rete: collegamento via Internet', 'info');
+      void connectTo(link.internetId, INTERNET_PORT, false, name, link.password);
+      return;
+    }
+    try {
+      const internetId = await invoke<string>('resolve_short_id', { id: link.deviceId });
+      if (trustedPointer(link.deviceId, internetId)) void connectTo(internetId, INTERNET_PORT, false, name, link.password);
+    } catch (e) {
+      onToast(String(e), 'warning');
+    }
   };
 
   const handleSubmitConnect = (e: FormEvent) => {
@@ -384,12 +504,12 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     // can point them elsewhere (internet.rs), the key saved here cannot be faked
     const claims = recentDevices.filter(d => d.deviceId === id && (d.port === INTERNET_PORT || d.internetId));
     // Two saved PCs that claim these digits with different keys: the pointer decides
-    const known = DESKTOP_APP && new Set(claims.map(d => d.identityKey ?? d.internetId ?? d.host)).size === 1 ? claims[0] : undefined;
+    const known = IN_TAURI && new Set(claims.map(d => d.identityKey ?? d.internetId ?? d.host)).size === 1 ? claims[0] : undefined;
     if (known) {
       connectTo(known.host, known.port, filesOnly);
       return;
     }
-    if (!DESKTOP_APP) {
+    if (!IN_TAURI) {
       onToast(`Nessun PC con ID ${id} in questa rete. Da qui l'ID funziona solo nella stessa rete: per gli altri usa l'indirizzo IP`, 'warning');
       return;
     }
@@ -578,16 +698,6 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
             </div>
           </div>
 
-          {internetId && (
-            <div className="field-block">
-              <span className="field-name">ID Internet</span>
-              <div className="value-row">
-                <span className="value mono" title={internetId}>{shortInternetId(internetId)}</span>
-                <CopyButton text={internetId} label="ID Internet" onToast={onToast} />
-              </div>
-            </div>
-          )}
-
           <div className="field-block">
             <span className="field-name">Password temporanea</span>
             <div className="value-row">
@@ -604,6 +714,17 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
               </button>
             )}
           </div>
+
+          {DESKTOP_APP && connectQr && (
+            <div className="field-block">
+              <span className="field-name">Dal telefono</span>
+              <div className="sidebar-qr">
+                {/* Generated by the app (internet.rs), not by the network */}
+                <div className="sidebar-qr-code" dangerouslySetInnerHTML={{ __html: connectQr }} />
+                <span>Inquadralo con "Scansiona QR" nell'app NovaDesk per Android: ID e password si compilano da soli.</span>
+              </div>
+            </div>
+          )}
 
           <div className="hint-card">
             <Smartphone size={16} />
@@ -661,7 +782,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                     <input
                       id="target-host"
                       className="input mono"
-                      placeholder={DESKTOP_APP ? '213 483 503 o 192.168.1.50' : '192.168.1.50'}
+                      placeholder={IN_TAURI ? '213 483 503 o 192.168.1.50' : '192.168.1.50'}
                       autoComplete="off"
                       spellCheck={false}
                       value={targetHost}
@@ -676,13 +797,24 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                       ref={passwordRef}
                       type="password"
                       className="input"
-                      placeholder="Vuota: chiedi l'accesso"
+                      placeholder="Temporanea o fissa"
                       value={targetPassword}
                       onChange={(e) => setTargetPassword(e.target.value)}
                     />
                   </div>
 
                   <div className="connect-buttons">
+                    {MOBILE_APP && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        title="Inquadra il QR code mostrato da NovaDesk sul PC"
+                        onClick={() => void scanQr()}
+                      >
+                        <ScanQrCode size={16} />
+                        <span>QR</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-secondary"
@@ -832,6 +964,17 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
           </div>
         </main>
       </div>
+
+      {prompt && (
+        <PasswordPrompt
+          target={prompt}
+          onCancel={() => setPrompt(null)}
+          onConnect={password => {
+            setPrompt(null);
+            void connectTo(prompt.host, prompt.port, prompt.filesOnly, prompt.name, password);
+          }}
+        />
+      )}
 
       {settingsOpen && (
         <Settings

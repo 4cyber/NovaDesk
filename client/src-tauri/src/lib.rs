@@ -25,7 +25,6 @@ pub mod dxgi;
 pub mod input;
 #[cfg(desktop)]
 pub mod inputblock;
-#[cfg(desktop)]
 pub mod internet;
 #[cfg(desktop)]
 pub mod playout;

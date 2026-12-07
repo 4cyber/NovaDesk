@@ -23,6 +23,9 @@
 //! length, payload. The viewer opens the stream with a `FRAME_OPEN` frame
 //! (QUIC streams only reach the other side once something is written).
 
+// The phone app is a viewer only: the host side and the short ID publishing are unused there
+#![cfg_attr(mobile, allow(dead_code, unused_imports))]
+
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -40,9 +43,14 @@ use rand::Rng;
 use serde::Serialize;
 use tokio::sync::OnceCell;
 
+#[cfg(desktop)]
 use crate::server::AppState;
 
 pub const ALPN: &[u8] = b"novadesk/1";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
 
 const FRAME_TEXT: u8 = 0;
 const FRAME_BINARY: u8 = 1;
@@ -99,7 +107,7 @@ pub fn secret_from_hex(hex: &str) -> Option<SecretKey> {
 }
 
 pub fn new_secret_hex() -> String {
-    crate::transfer::hex(&SecretKey::generate().to_bytes())
+    hex(&SecretKey::generate().to_bytes())
 }
 
 /// Relay of one's own, or n0's public ones.
@@ -139,13 +147,41 @@ pub fn link(id: &str) -> String {
     format!("novadesk:{}", id)
 }
 
+#[cfg(desktop)]
 /// QR code of the link, as SVG (dark modules on white, for any phone camera).
 pub fn qr_svg(id: &str) -> Result<String, String> {
+    text_qr_svg(&link(id))
+}
+
+#[cfg(desktop)]
+/// QR code of any text, as SVG.
+pub fn text_qr_svg(text: &str) -> Result<String, String> {
     use qrcode::render::svg;
-    let code = qrcode::QrCode::new(link(id).as_bytes()).map_err(|e| e.to_string())?;
+    let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(code.render::<svg::Color>().min_dimensions(200, 200).quiet_zone(true).build())
 }
 
+/// What the QR code in the sidebar holds, read by the phone app (`parseConnectLink`
+/// in internetId.ts): `novadesk:<9 digits>?a=<ip:port>&i=<Internet ID>&p=<password>`.
+/// The address is tried on the same Wi-Fi, the Internet ID otherwise (the key itself:
+/// it cannot be pointed elsewhere like the 9 digits). The password is the one shown
+/// next to it on the screen.
+pub fn connect_link(device_id: &str, address: &str, internet_id: Option<&str>, password: &str) -> String {
+    let enc = |v: &str| -> String {
+        v.bytes()
+            .map(|b| if b.is_ascii_alphanumeric() || b"-._~:".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) })
+            .collect()
+    };
+    let digits: String = device_id.chars().filter(|c| c.is_ascii_digit()).collect();
+    let mut link = format!("novadesk:{}?a={}", digits, enc(address));
+    if let Some(id) = internet_id {
+        link.push_str(&format!("&i={}", enc(id)));
+    }
+    link.push_str(&format!("&p={}", enc(password)));
+    link
+}
+
+#[cfg(desktop)]
 /// The host side, while Internet access is on.
 pub struct InternetHost {
     endpoint: Endpoint,
@@ -172,6 +208,7 @@ pub struct InternetStatus {
     pub short_id_taken: bool,
 }
 
+#[cfg(desktop)]
 impl InternetHost {
     pub async fn start(state: Arc<AppState>, secret: SecretKey, relay: Option<&str>) -> Result<Self, String> {
         let endpoint = Endpoint::builder(presets::N0)
@@ -229,9 +266,12 @@ impl InternetHost {
     }
 }
 
+#[cfg(desktop)]
 type BoxSink = Pin<Box<dyn Sink<Message, Error = axum::Error> + Send>>;
+#[cfg(desktop)]
 type BoxStream = Pin<Box<dyn Stream<Item = Result<Message, axum::Error>> + Send>>;
 
+#[cfg(desktop)]
 /// One viewer coming in over iroh: the same session as over the LAN.
 async fn serve_incoming(incoming: iroh::endpoint::Incoming, state: Arc<AppState>) {
     let Ok(conn) = incoming.await else { return };
@@ -567,7 +607,7 @@ pub async fn proxy() -> Result<ProxyInfo, String> {
         .get_or_try_init(|| async {
             let token: String = {
                 let bytes: [u8; 24] = rand::rng().random();
-                crate::transfer::hex(&bytes)
+                hex(&bytes)
             };
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| e.to_string())?;
             let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -678,9 +718,18 @@ async fn bridge(socket: WebSocket, id: String) {
     conn.close(0u32.into(), b"fine");
 }
 
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_link_form() {
+        assert_eq!(
+            connect_link("213-483-503", "192.168.1.5:7860", Some("abc"), "x y&z"),
+            "novadesk:213483503?a=192.168.1.5:7860&i=abc&p=x%20y%26z"
+        );
+        assert_eq!(connect_link("213-483-503", "10.0.0.2:7860", None, "pw"), "novadesk:213483503?a=10.0.0.2:7860&p=pw");
+    }
 
     #[test]
     fn short_id_forms() {
@@ -824,7 +873,7 @@ mod tests {
         let hex = new_secret_hex();
         assert_eq!(hex.len(), 64);
         let key = secret_from_hex(&hex).unwrap();
-        assert_eq!(crate::transfer::hex(&key.to_bytes()), hex);
+        assert_eq!(super::hex(&key.to_bytes()), hex);
         assert!(secret_from_hex("zz").is_none());
         assert!(validate_relay("https://relay.example.org").is_ok());
         assert!(validate_relay("https://relay.example.org:8443/").is_ok());

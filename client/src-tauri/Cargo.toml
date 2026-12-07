@@ -27,19 +27,26 @@ serde_json = "1"
 # LAN discovery (discovery.rs): the phone app browses too
 mdns-sd = "0.21.6"
 gethostname = "1.1.0"
+# Internet connections (internet.rs): the phone app dials hosts by their 9-digit ID too
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+rand = "0.9"
+futures-util = { version = "0.3.34", features = ["sink"] }
+argon2 = "0.5"
+# Connections over the Internet (internet.rs)
+iroh = "1.4"
+# Signed record that points the 9-digit NovaDesk ID to the Internet ID (internet.rs)
+iroh-dns = "1.4"
+reqwest = { version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 # Host side and desktop integration: not built for the mobile (viewer-only) app
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tokio = { version = "1", features = ["full"] }
-axum = { version = "0.8", features = ["ws"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 jpeg-encoder = { version = "0.7", features = ["simd"] }
-rand = "0.9"
 xcap = "0.9"
 enigo = { version = "0.6.1", features = ["serde"] }
-futures-util = { version = "0.3.34", features = ["sink"] }
-argon2 = "0.5"
 dirs = "6"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
@@ -53,21 +60,19 @@ base64 = "0.22"
 rand_core = { version = "0.6", features = ["getrandom"] }
 arboard = { version = "3", default-features = false }
 fast_image_resize = { version = "6.1", features = ["rayon", "only_u8x4"] }
-# Connections over the Internet (internet.rs)
-iroh = "1.4"
-# Signed record that points the 9-digit NovaDesk ID to the Internet ID (internet.rs)
-iroh-dns = "1.4"
 # H.264 stream (video.rs): Cisco's library, downloaded and loaded at run time
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }
 bzip2 = "0.6"
-reqwest = { version = "0.13", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dev-dependencies]
 # WebSocket client for the Internet end-to-end test (internet.rs)
 tokio-tungstenite = "0.29"
+
+# QR code of a PC (sidebar on the computer) read with the phone's camera
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13"

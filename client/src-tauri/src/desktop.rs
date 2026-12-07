@@ -26,10 +26,10 @@ async fn clipboard_get(state: State<'_, Arc<AppState>>) -> Result<Option<String>
 }
 
 #[tauri::command]
-async fn clipboard_set(state: State<'_, Arc<AppState>>, text: String) -> Result<(), ()> {
+async fn clipboard_set(state: State<'_, Arc<AppState>>, text: String) -> Result<(), String> {
     let state = state.inner().clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || state.clipboard.set_text(&text)).await;
-    Ok(())
+    let ok = tauri::async_runtime::spawn_blocking(move || state.clipboard.set_text(&text)).await.unwrap_or(false);
+    if ok { Ok(()) } else { Err("Impossibile scrivere il testo copiato negli appunti di questo PC".into()) }
 }
 
 /// Files copied on this computer (empty if the clipboard holds something else).
@@ -261,6 +261,18 @@ async fn set_internet(state: State<'_, Arc<AppState>>, enabled: bool, relay_url:
 async fn internet_qr(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     let id = state.internet.lock().await.as_ref().and_then(|h| h.status().id).ok_or("Accesso via Internet spento")?;
     crate::internet::qr_svg(&id)
+}
+
+/// QR code (SVG) for the sidebar: ID, address, Internet ID and the temporary password,
+/// read by the phone app to connect without typing (`internet::connect_link`).
+#[tauri::command]
+async fn connect_qr(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let internet_id = state.internet.lock().await.as_ref().and_then(|h| h.status().id);
+    let link = {
+        let cfg = state.config.read().unwrap();
+        crate::internet::connect_link(&cfg.device_id, &format!("{}:{}", cfg.host_ip, cfg.port), internet_id.as_deref(), &cfg.password)
+    };
+    crate::internet::text_qr_svg(&link)
 }
 
 /// Where the viewer's local proxy to Internet hosts listens (started on first use).
@@ -632,6 +644,9 @@ fn run_gui() {
                 if tray_ok && close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                    // The window is closed for whoever uses it: a remote session it shows
+                    // ends here too, instead of going on unseen behind the tray icon
+                    let _ = app.emit("hidden-to-tray", ());
                 }
             }
         })
@@ -652,6 +667,7 @@ fn run_gui() {
             internet_link,
             resolve_short_id,
             internet_qr,
+            connect_qr,
             clear_access_log,
             disconnect_session,
             set_system_service,

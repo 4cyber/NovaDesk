@@ -57,10 +57,24 @@ impl SystemClipboard {
         self.with(|c| c.get_text()).filter(|t| !t.is_empty() && t.len() <= MAX_TEXT_LEN)
     }
 
-    pub fn set_text(&self, text: &str) {
-        if text.len() <= MAX_TEXT_LEN {
-            self.with(|c| c.set_text(text));
+    /// False if the text could not be written. On Windows another program may hold
+    /// the clipboard open for a moment (clipboard history, the app that just copied):
+    /// arboard waits only ~25 ms for it, so a few more attempts follow.
+    pub fn set_text(&self, text: &str) -> bool {
+        if text.len() > MAX_TEXT_LEN {
+            return false;
         }
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            match self.with(|c| Ok(c.set_text(text))) {
+                Some(Ok(())) => return true,
+                Some(Err(e)) => eprintln!("⚠️ [NovaDesk Appunti] Testo non scritto negli appunti: {}", e),
+                None => return false,
+            }
+        }
+        false
     }
 
     fn get(&self) -> Option<Content> {

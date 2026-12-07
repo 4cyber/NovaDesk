@@ -1,4 +1,5 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import './App.css';
 import { Dashboard } from './components/Dashboard';
 import { RemoteViewer } from './components/RemoteViewer';
@@ -83,6 +84,14 @@ export function App() {
     setActiveSession(null);
   }, []);
 
+  // Closing the window keeps the app in the tray (desktop.rs): the remote session ends
+  // with it, so the other PC is not left connected to a window nobody sees
+  useEffect(() => {
+    if (!DESKTOP_APP) return;
+    const unlisten = listen('hidden-to-tray', () => setActiveSession(null));
+    return () => void unlisten.then(f => f());
+  }, []);
+
   return (
     <>
       {!activeSession && (
@@ -124,9 +133,9 @@ export function App() {
           }}
           onUnreachable={() => {
             // A saved PC that does not answer at its address: through its Internet ID, if
-            // it announced one (desktop only: the phone app has no Internet access)
+            // it announced one
             const { host, port, password, credential, filesOnly, lanOnly } = activeSession;
-            const internetId = DESKTOP_APP && !lanOnly && port !== INTERNET_PORT
+            const internetId = IN_TAURI && !lanOnly && port !== INTERNET_PORT
               ? loadDevices().find(d => d.id === `${host}:${port}`)?.internetId
               : undefined;
             if (!internetId) return false;

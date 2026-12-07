@@ -23,7 +23,7 @@ import { SecureChannel } from '../secure/channel';
 import { startDecryptWorker } from '../secure/startDecryptWorker';
 import type { SavedCredential } from '../secure/channel';
 import { TransferClient, baseName, droppedFiles, filesSource, formatSize, joinPath } from '../transfers';
-import type { UploadSource } from '../transfers';
+import type { Transfer, UploadSource } from '../transfers';
 import { localSink, localSource } from '../localFiles';
 import { FileManager } from './FileManager';
 
@@ -106,6 +106,10 @@ const WHEEL_STEP_PX = 120;
 const WHEEL_LINE_PX = 16;
 /** Pixels of scroll sent per pixel of a two-finger drag (one step every 15 px). */
 const TOUCH_SCROLL_GAIN = WHEEL_STEP_PX / 15;
+/** A finger held still this long is a right click; lifted sooner, a left click. */
+const LONG_PRESS_MS = 500;
+/** Mouse events this soon after a touch come from the browser emulating a mouse. */
+const TOUCH_MOUSE_GUARD_MS = 800;
 const HAS_POINTER_EVENTS = typeof window !== 'undefined' && 'PointerEvent' in window;
 /** Time of an input event on the `performance.now()` clock (older webviews stamp events
  *  with the epoch time: then the time it is handled). */
@@ -227,6 +231,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
   // Copy and paste of files (desktop app)
   const [remoteCopy, setRemoteCopy] = useState<RemoteCopy | null>(null);
+  /** Transfers in progress, shown over the screen while the file manager is closed. */
+  const [activeTransfers, setActiveTransfers] = useState<Transfer[]>([]);
   const [fetchingCopy, setFetchingCopy] = useState(false);
   /** Files fetched from the remote PC and put on this clipboard: pasting them back needs no upload. */
   const fetchedLocalRef = useRef<string[]>([]);
@@ -263,6 +269,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     isTwoFinger: boolean;
     twoFingerLastX: number;
     twoFingerLastY: number;
+    /** The right click of a held finger was sent: lifting it clicks nothing more. */
+    longPressed: boolean;
+    /** Last touch event: mouse events right after it are the browser's emulation. */
+    lastTouch: number;
   }>({
     lastX: 0,
     lastY: 0,
@@ -272,7 +282,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     longPressTimer: null,
     isTwoFinger: false,
     twoFingerLastX: 0,
-    twoFingerLastY: 0
+    twoFingerLastY: 0,
+    longPressed: false,
+    lastTouch: -Infinity,
   });
 
   const sendWs = useCallback((msg: object) => {
@@ -419,7 +431,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const isInternet = port === INTERNET_PORT;
   const relayed = !!link && !link.direct;
   useEffect(() => {
-    if (!DESKTOP_APP || !isInternet || phase !== 'live') return;
+    if (!isInternet || phase !== 'live') return;
     const poll = () => {
       invoke<{ direct: boolean; rtt_ms: number } | null>('internet_link', { id: host }).then(setLink, () => {});
     };
@@ -686,7 +698,11 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         // auth_result / screen_info: the canvas follows the size of the frames
         if (msg?.type === 'clipboard' && typeof msg.text === 'string' && DESKTOP_APP) {
           clipLast = msg.text;
-          invoke('clipboard_set', { text: msg.text }).catch(() => {});
+          // Said every time: copying over there with nothing to see here looked like it did not work
+          invoke('clipboard_set', { text: msg.text }).then(
+            () => onToastRef.current('Testo copiato dal PC remoto: incollalo qui con Ctrl+V', 'success'),
+            e => onToastRef.current(String(e), 'warning'),
+          );
         }
       },
       onCredential: c => onCredentialRef.current?.(c),
@@ -929,13 +945,20 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     }
   };
 
+  /** Mouse events the browser makes up after a tap: the touch handlers already clicked. */
+  const fromTouch = (e: MouseEvent<HTMLCanvasElement>) =>
+    (e.nativeEvent as globalThis.MouseEvent & { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities?.firesTouchEvents === true
+    || performance.now() - touchStateRef.current.lastTouch < TOUCH_MOUSE_GUARD_MS;
+
   const handleMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    if (fromTouch(e)) return;
     sendWithMoves({ type: 'mouse_down', button: e.button });
   };
 
   const handleMouseUp = (e: MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    if (fromTouch(e)) return;
     sendWithMoves({ type: 'mouse_up', button: e.button });
   };
 
@@ -1023,6 +1046,33 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   };
   const pasteFilesRef = useRef(pasteFiles);
   pasteFilesRef.current = pasteFiles;
+
+  useEffect(() => {
+    if (!transferClient) return;
+    // Every 64 KiB piece is a change: the viewer redraws a few times per second,
+    // at once only when a transfer starts or ends
+    let latest: Transfer[] = [];
+    let shown = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const show = () => {
+      timer = null;
+      shown = latest.length;
+      setActiveTransfers(latest);
+    };
+    const unsubscribe = transferClient.subscribe(list => {
+      latest = list.filter(t => t.status === 'running');
+      if (latest.length !== shown) {
+        if (timer) clearTimeout(timer);
+        show();
+      } else if (!timer) {
+        timer = setTimeout(show, 250);
+      }
+    });
+    return () => {
+      unsubscribe();
+      if (timer) clearTimeout(timer);
+    };
+  }, [transferClient]);
 
   // Files dropped on the window go to the folder open in the file manager,
   // or to the remote desktop when it is closed
@@ -1171,6 +1221,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   // Touch (direct touch and trackpad modes)
   const handleTouchStart = (e: TouchEvent<HTMLCanvasElement>) => {
     const ts = touchStateRef.current;
+    ts.lastTouch = performance.now();
     if (e.touches.length === 1) {
       ts.isTwoFinger = false;
       const t = e.touches[0];
@@ -1181,10 +1232,18 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       ts.startTime = performance.now();
 
       if (ts.longPressTimer) clearTimeout(ts.longPressTimer);
+      // Held still: right click where the finger is (direct) or where the pointer is (trackpad)
       ts.longPressTimer = setTimeout(() => {
+        ts.longPressTimer = null;
+        ts.longPressed = true;
+        if (touchMode === 'direct') {
+          const p = toRemote(ts.startX, ts.startY);
+          if (p) queueMove(p.x, p.y, performance.now());
+        }
         sendWithMoves({ type: 'mouse_click', button: 2 });
-        onToast('Click destro', 'info');
-      }, 500);
+        navigator.vibrate?.(30);
+      }, LONG_PRESS_MS);
+      ts.longPressed = false;
     } else if (e.touches.length === 2) {
       ts.isTwoFinger = true;
       ts.twoFingerLastX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
@@ -1195,6 +1254,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
   const handleTouchMove = (e: TouchEvent<HTMLCanvasElement>) => {
     const ts = touchStateRef.current;
+    ts.lastTouch = performance.now();
 
     if (e.touches.length === 1 && !ts.isTwoFinger) {
       const t = e.touches[0];
@@ -1230,6 +1290,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
   const handleTouchEnd = (e: TouchEvent<HTMLCanvasElement>) => {
     const ts = touchStateRef.current;
+    ts.lastTouch = performance.now();
+    // No mousedown/mouseup/click made up by the browser: the tap is clicked here, once
+    if (e.cancelable) e.preventDefault();
     if (ts.longPressTimer) {
       clearTimeout(ts.longPressTimer);
       ts.longPressTimer = null;
@@ -1244,7 +1307,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
       if (wantKeyboardRef.current) softKeyboardRef.current?.focus();
 
-      if (duration < 350 && dist < 10) {
+      if (!ts.longPressed && duration < LONG_PRESS_MS && dist < 10) {
         // Tap -> left click
         if (touchMode === 'direct') {
           const p = toRemote(ts.startX, ts.startY);
@@ -1253,6 +1316,15 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         sendWithMoves({ type: 'mouse_click', button: 0 });
       }
     }
+  };
+
+  /** The system took the touch over (a gesture of its own): nothing pending is clicked. */
+  const handleTouchCancel = () => {
+    const ts = touchStateRef.current;
+    ts.lastTouch = performance.now();
+    if (ts.longPressTimer) clearTimeout(ts.longPressTimer);
+    ts.longPressTimer = null;
+    ts.longPressed = true;
   };
 
   /** On-screen keyboard: text goes as text_input, editing keys as key presses. */
@@ -1402,6 +1474,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchCancel}
         />
       </div>
 
@@ -1635,6 +1708,25 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             <span>{fetchingCopy ? 'Copia in corso…' : 'Copia anche qui'}</span>
           </button>
           <button className="icon-btn" title="Ignora" aria-label="Ignora" onClick={() => setRemoteCopy(null)}><X size={15} /></button>
+        </div>
+      )}
+
+      {!filesOpen && activeTransfers.length > 0 && (
+        <div className="viewer-transfers" role="status">
+          {activeTransfers.map(t => {
+            const pct = t.total > 0 ? Math.min(100, Math.floor((t.done / t.total) * 100)) : 0;
+            return (
+              <div key={t.id} className="viewer-transfer">
+                <span className="viewer-transfer-name" title={t.label}>
+                  {t.direction === 'up' ? 'Invio' : 'Ricezione'} di {t.label}
+                </span>
+                <span className="viewer-transfer-pct">{pct}%</span>
+                <button className="icon-btn" title="Annulla" aria-label="Annulla" onClick={() => transferClient?.cancel(t.id)}><X size={14} /></button>
+                <div className="fm-progress"><div style={{ width: `${pct}%` }} /></div>
+                <span className="viewer-transfer-size">{formatSize(t.done)} di {formatSize(t.total)}</span>
+              </div>
+            );
+          })}
         </div>
       )}
 
