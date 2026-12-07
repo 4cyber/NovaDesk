@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://4cyber.github.io/NovaDesk/sitemap.xml
