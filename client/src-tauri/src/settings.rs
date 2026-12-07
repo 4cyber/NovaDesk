@@ -74,16 +74,113 @@ fn settings_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join(crate::channel::DIR_NAME).join("settings.json"))
 }
 
+/// The secrets of the file (fixed password's hash, Internet key) as they are written
+/// there. On Windows they are sealed with DPAPI for this user: a copy of the file
+/// (a backup, the disk read from another system, another user of the PC) does not
+/// let anyone log in. Programs running as this same user can still unseal them
+/// (SECURITY.md). Elsewhere the file stays readable only by its owner (0600).
+mod sealed {
+    const PREFIX: &str = "dpapi:";
+
+    #[cfg(windows)]
+    mod dpapi {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        };
+        use windows::core::PCWSTR;
+
+        /// Ties the sealed values to NovaDesk: another program's DPAPI blob does not open here.
+        const ENTROPY: &[u8] = b"NovaDesk settings v1";
+
+        fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+            CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
+        }
+
+        fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+            unsafe {
+                let data = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+                let _ = LocalFree(Some(HLOCAL(out.pbData as *mut core::ffi::c_void)));
+                data
+            }
+        }
+
+        pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+            let mut out = CRYPT_INTEGER_BLOB::default();
+            let entropy = blob(ENTROPY);
+            unsafe { CryptProtectData(&blob(data), PCWSTR::null(), Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out) }.ok()?;
+            Some(take(out))
+        }
+
+        pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+            let mut out = CRYPT_INTEGER_BLOB::default();
+            let entropy = blob(ENTROPY);
+            unsafe { CryptUnprotectData(&blob(data), None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out) }.ok()?;
+            Some(take(out))
+        }
+    }
+
+    /// As written in the file. Where sealing is not available the value stays as it is.
+    pub fn seal(value: &str) -> String {
+        #[cfg(windows)]
+        {
+            use base64::Engine;
+            if let Some(sealed) = dpapi::protect(value.as_bytes()) {
+                return format!("{}{}", PREFIX, base64::engine::general_purpose::STANDARD.encode(sealed));
+            }
+            eprintln!("⚠️ [NovaDesk] DPAPI non disponibile: segreti salvati in chiaro");
+        }
+        value.to_string()
+    }
+
+    /// As read from the file: `None` if it was sealed and cannot be opened here
+    /// (another user, another PC, a damaged file).
+    pub fn open(stored: &str) -> Option<String> {
+        let Some(sealed) = stored.strip_prefix(PREFIX) else { return Some(stored.to_string()) };
+        #[cfg(windows)]
+        {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(sealed).ok()?;
+            dpapi::unprotect(&bytes).and_then(|b| String::from_utf8(b).ok())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sealed;
+            None
+        }
+    }
+
+    /// True if the value is still in clear where it could be sealed.
+    pub fn needs_sealing(stored: &str) -> bool {
+        cfg!(windows) && !stored.starts_with(PREFIX)
+    }
+}
+
 impl Settings {
     pub fn load() -> Self {
         let Some(path) = settings_path() else { return Self::default() };
-        match std::fs::read_to_string(&path) {
+        let mut settings: Self = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
                 eprintln!("⚠️ [NovaDesk] Impostazioni non valide in {} ({}), uso i valori predefiniti", path.display(), e);
                 Self::default()
             }),
-            Err(_) => Self::default(),
+            Err(_) => return Self::default(),
+        };
+        let mut reseal = false;
+        for (name, field) in [("password fissa", &mut settings.unattended_password_hash), ("chiave Internet", &mut settings.internet_secret)] {
+            if let Some(stored) = field.take() {
+                reseal |= sealed::needs_sealing(&stored);
+                *field = sealed::open(&stored);
+                if field.is_none() {
+                    eprintln!("⚠️ [NovaDesk] {} illeggibile in {} (salvata da un altro utente o PC): va impostata di nuovo", name, path.display());
+                }
+            }
         }
+        // Files from before: sealed right away
+        if reseal && let Err(e) = settings.save() {
+            eprintln!("⚠️ [NovaDesk] Impostazioni non risalvate: {}", e);
+        }
+        settings
     }
 
     /// Writes the file atomically, readable only by the user (it holds a password hash).
@@ -92,7 +189,10 @@ impl Settings {
         let dir = path.parent().ok_or("percorso impostazioni non valido")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut stored = self.clone();
+        stored.unattended_password_hash = stored.unattended_password_hash.as_deref().map(sealed::seal);
+        stored.internet_secret = stored.internet_secret.as_deref().map(sealed::seal);
+        let text = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
         {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
@@ -153,6 +253,18 @@ mod tests {
         assert!(crate::secure::UnattendedSecret::from_phc(&hash).is_some());
         s.set_unattended_password(None).unwrap();
         assert!(!s.unattended_enabled());
+    }
+
+    #[test]
+    fn sealed_secrets_roundtrip() {
+        let stored = sealed::seal("$argon2id$v=19$abc");
+        assert_eq!(sealed::open(&stored).as_deref(), Some("$argon2id$v=19$abc"));
+        // Values written before sealing existed are read as they are
+        assert_eq!(sealed::open("0123abcd").as_deref(), Some("0123abcd"));
+        #[cfg(windows)]
+        assert!(stored.starts_with("dpapi:") && !stored.contains("argon2"));
+        // A sealed value that does not open is dropped, not used as it is
+        assert_eq!(sealed::open("dpapi:AAAA"), None);
     }
 
     #[test]
