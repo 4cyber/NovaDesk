@@ -108,3 +108,9 @@ jobs:
       - name: Clippy dell'app
         working-directory: client/src-tauri
         run: cargo clippy --all-targets -- -D warnings
+
+      # Codice che su Linux non gira mai: il sigillo DPAPI di settings.json (un errore lì
+      # farebbe perdere password fissa e ID Internet a chi aggiorna), indirizzi e clipboard
+      - name: Test dell'app su Windows (DPAPI e altro codice solo Windows)
+        working-directory: client/src-tauri
+        run: cargo test --lib -- settings::tests viewer_websocket_refuses_other_sites

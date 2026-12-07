@@ -84,6 +84,8 @@ struct SettingsView {
     video_codec: bool,
     web_client: bool,
     files_only_read_only: bool,
+    /// The fixed password or the Internet key in settings.json could not be unsealed.
+    secrets_unreadable: bool,
 }
 
 /// Whether the tray icon exists (needs AppIndicator support on Linux).
@@ -105,6 +107,7 @@ fn get_settings(app: AppHandle, state: State<Arc<AppState>>, tray: State<TrayAva
         video_codec: s.video_codec,
         web_client: s.web_client,
         files_only_read_only: s.files_only_read_only,
+        secrets_unreadable: s.secrets_unreadable(),
     }
 }
 

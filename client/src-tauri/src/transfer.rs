@@ -158,12 +158,28 @@ fn resolve_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// NovaDesk's own folders, normal and beta: settings, the downloaded H.264 codec (loaded
+/// without checking its hash again), and the webview's data with the fixed passwords
+/// saved for other PCs (`com.novadesk.*`, where Tauri keeps it). Not `cache/novadesk`:
+/// on Linux the files pasted from the viewer are received there (clipboard.rs).
 fn config_dirs() -> Vec<PathBuf> {
-    let Some(base) = dirs::config_dir() else { return Vec::new() };
-    ["novadesk", "novadesk-beta"]
+    const OURS: [&str; 4] = ["novadesk", "novadesk-beta", "com.novadesk.app", "com.novadesk.beta"];
+    const WEBVIEW: [&str; 2] = ["com.novadesk.app", "com.novadesk.beta"];
+    let folders = [
+        (dirs::config_dir(), &OURS[..]),
+        (dirs::data_local_dir(), &OURS[..]),
+        (dirs::data_dir(), &OURS[..]),
+        (dirs::cache_dir(), &WEBVIEW[..]),
+    ];
+    let mut dirs: Vec<PathBuf> = folders
         .into_iter()
-        .filter_map(|name| resolve_path(&base.join(name)))
-        .collect()
+        .filter_map(|(base, names)| Some((base?, names)))
+        .flat_map(|(base, names)| names.iter().map(move |name| base.join(name)))
+        .filter_map(|dir| resolve_path(&dir))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 fn is_within(path: &Path, dir: &Path) -> bool {
@@ -794,6 +810,15 @@ mod tests {
         assert!(is_config_path(&cfg.join("settings.json")));
         assert!(is_config_path(&cfg.join("nuova/sottocartella.txt")));
         assert!(!is_config_path(&base.join("altra-app/settings.json")));
+        // The downloaded codec and the webview's saved passwords too; the paste folder is not
+        if let Some(local) = dirs::data_local_dir() {
+            assert!(is_config_path(&local.join("novadesk/codec/libopenh264.so")));
+            assert!(is_config_path(&local.join("com.novadesk.app/EBWebView/Local Storage")));
+        }
+        if let Ok(paste) = crate::clipboard::paste_dir() {
+            assert!(!is_config_path(&paste.join("foto.jpg")));
+            let _ = std::fs::remove_dir(&paste);
+        }
 
         #[cfg(unix)]
         {

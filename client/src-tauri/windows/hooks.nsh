@@ -12,8 +12,9 @@
 ; "Installed apps" it first copies itself to %TEMP% and runs from there. So a
 ; real uninstall leaves nothing behind that could bring the service back.
 ; The note holds the wall-clock time (seconds): after a restart it still means
-; the same thing, unlike the uptime counter used by 1.0.13 (its note, still
-; there after an uninstall of 1.0.13, is ignored and deleted).
+; the same thing, unlike the uptime counter used by 1.0.13. That one's uninstaller
+; still writes the old note when 1.0.13 is updated by hand, so it is read too,
+; with its own rule (uptime in milliseconds, no restart in between).
 
 !define NOVADESK_SERVICE_KEY "SYSTEM\CurrentControlSet\Services\NovaDeskService"
 !define NOVADESK_MARK_KEY "SOFTWARE\NovaDesk\Installer"
@@ -21,6 +22,8 @@
 !define NOVADESK_OLD_MARK_VALUE "ServiceRemovedTick"
 ; Seconds: an install later than this after the uninstall is not an update
 !define NOVADESK_MARK_MAX_S 600
+; The same for the old note of 1.0.13, in milliseconds of uptime
+!define NOVADESK_OLD_MARK_MAX_MS 600000
 
 ; Wall-clock seconds (since 1601) into $R9
 !macro NOVADESK_NOW
@@ -60,6 +63,20 @@
       ${AndIf} $1 = 1
         nsExec::Exec '"$INSTDIR\novadesk-service.exe" install'
         Pop $0
+      ${EndIf}
+    ${Else}
+      ; Updating 1.0.13 by hand: its uninstaller wrote the uptime in milliseconds
+      ClearErrors
+      ReadRegStr $1 HKLM "${NOVADESK_MARK_KEY}" "${NOVADESK_OLD_MARK_VALUE}"
+      ${IfNot} ${Errors}
+      ${AndIf} $1 != ""
+        System::Call 'kernel32::GetTickCount()i.r2'
+        ; Wraps around like the counter does; after a restart it comes out huge
+        IntOp $3 $2 - $1
+        ${If} $3 U< ${NOVADESK_OLD_MARK_MAX_MS}
+          nsExec::Exec '"$INSTDIR\novadesk-service.exe" install'
+          Pop $0
+        ${EndIf}
       ${EndIf}
     ${EndIf}
     DeleteRegValue HKLM "${NOVADESK_MARK_KEY}" "${NOVADESK_MARK_VALUE}"

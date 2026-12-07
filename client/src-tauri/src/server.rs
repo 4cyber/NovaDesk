@@ -309,7 +309,9 @@ fn is_own_address(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
     };
-    ip.is_loopback() || ip.is_unspecified() || get_local_ip().parse::<IpAddr>().is_ok_and(|own| own == ip)
+    // Binding works only to an address of this machine: every network card, VPN or
+    // virtual adapter (WSL, Hyper-V), not just the one of the default route
+    ip.is_loopback() || ip.is_unspecified() || UdpSocket::bind((ip, 0)).is_ok()
 }
 
 pub fn get_local_ip() -> String {
@@ -3345,6 +3347,7 @@ mod tests {
         assert!(is_own_address("::ffff:127.0.0.1".parse().unwrap()));
         assert!(is_own_address(get_local_ip().parse().unwrap()));
         assert!(!is_own_address("203.0.113.9".parse().unwrap()));
+        assert!(!is_own_address("192.0.2.77".parse().unwrap()));
         // Browser client off: its pages from the LAN are refused, the app and this PC are not
         assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:7860")), false));
         assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("tauri://localhost")), false));

@@ -29,6 +29,7 @@ interface SettingsView {
   video_codec: boolean;
   web_client: boolean;
   files_only_read_only: boolean;
+  secrets_unreadable?: boolean;
 }
 
 /** Internet access (src-tauri/src/internet.rs). */
@@ -290,6 +291,14 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
           <div className="modal-body muted">Caricamento…</div>
         ) : (
           <div className="modal-body">
+            {settings.secrets_unreadable && (
+              <p className="form-hint warning-text">
+                Windows non riesce ad aprire la password fissa o la chiave dell'ID Internet salvate da NovaDesk
+                (succede se la password dell'account è stata reimpostata da un amministratore o se il file viene da
+                un altro PC). Sono conservate così come sono; intanto la password fissa non funziona e l'ID Internet
+                è provvisorio. Reimposta la password fissa qui sotto per tornare ad usarla.
+              </p>
+            )}
             <section className="settings-section">
               <h3 className="section-label">Avvio</h3>
               <Row

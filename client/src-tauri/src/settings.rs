@@ -52,6 +52,15 @@ pub struct Settings {
     /// uploads, new folders or pasted files (writing a file into an autostart folder
     /// would be enough to run code at the next login).
     pub files_only_read_only: bool,
+    /// Sealed values that do not open here (DPAPI of another user or PC, a damaged
+    /// key, a bug): kept as they were and written back untouched by `save`, so that
+    /// nothing is lost for good if they open again later (another update, the right
+    /// account). Meanwhile the fixed password does not work and the Internet ID in use
+    /// is a temporary one.
+    #[serde(skip)]
+    unreadable_password: Option<String>,
+    #[serde(skip)]
+    unreadable_internet: Option<String>,
 }
 
 impl Default for Settings {
@@ -71,6 +80,8 @@ impl Default for Settings {
             video_codec: true,
             web_client: false,
             files_only_read_only: false,
+            unreadable_password: None,
+            unreadable_internet: None,
         }
     }
 }
@@ -171,15 +182,9 @@ impl Settings {
             }),
             Err(_) => return Self::default(),
         };
-        let mut reseal = false;
-        for (name, field) in [("password fissa", &mut settings.unattended_password_hash), ("chiave Internet", &mut settings.internet_secret)] {
-            if let Some(stored) = field.take() {
-                reseal |= sealed::needs_sealing(&stored);
-                *field = sealed::open(&stored);
-                if field.is_none() {
-                    eprintln!("⚠️ [NovaDesk] {} illeggibile in {} (salvata da un altro utente o PC): va impostata di nuovo", name, path.display());
-                }
-            }
+        let reseal = settings.open_secrets();
+        if settings.secrets_unreadable() {
+            eprintln!("⚠️ [NovaDesk] Password fissa o chiave Internet illeggibili in {}: conservate come sono", path.display());
         }
         // Files from before: sealed right away
         if reseal && let Err(e) = settings.save() {
@@ -188,16 +193,54 @@ impl Settings {
         settings
     }
 
+    /// Opens the sealed secrets as read from the file. True if some were still in clear
+    /// and all of them opened: the file can be written again sealed.
+    fn open_secrets(&mut self) -> bool {
+        let mut in_clear = false;
+        let mut failed = false;
+        for (field, unreadable) in [
+            (&mut self.unattended_password_hash, &mut self.unreadable_password),
+            (&mut self.internet_secret, &mut self.unreadable_internet),
+        ] {
+            if let Some(stored) = field.take() {
+                in_clear |= sealed::needs_sealing(&stored);
+                *field = sealed::open(&stored);
+                if field.is_none() {
+                    failed = true;
+                    *unreadable = Some(stored);
+                }
+            }
+        }
+        in_clear && !failed
+    }
+
+    /// A sealed secret did not open (see `unreadable_password`).
+    pub fn secrets_unreadable(&self) -> bool {
+        self.unreadable_password.is_some() || self.unreadable_internet.is_some()
+    }
+
+    /// What `save` writes: secrets sealed, the ones that did not open as they were.
+    fn stored(&self) -> Self {
+        let mut stored = self.clone();
+        stored.unattended_password_hash = match (&self.unattended_password_hash, &self.unreadable_password) {
+            (Some(hash), _) => Some(sealed::seal(hash)),
+            (None, kept) => kept.clone(),
+        };
+        // The key in use meanwhile is a temporary one: the sealed one stays in the file
+        stored.internet_secret = match &self.unreadable_internet {
+            Some(kept) => Some(kept.clone()),
+            None => self.internet_secret.as_deref().map(sealed::seal),
+        };
+        stored
+    }
+
     /// Writes the file atomically, readable only by the user (it holds a password hash).
     pub fn save(&self) -> Result<(), String> {
         let path = settings_path().ok_or("cartella di configurazione non trovata")?;
         let dir = path.parent().ok_or("percorso impostazioni non valido")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
-        let mut stored = self.clone();
-        stored.unattended_password_hash = stored.unattended_password_hash.as_deref().map(sealed::seal);
-        stored.internet_secret = stored.internet_secret.as_deref().map(sealed::seal);
-        let text = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&self.stored()).map_err(|e| e.to_string())?;
         {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
@@ -220,6 +263,8 @@ impl Settings {
     /// Sets (or with `None` removes) the unattended-access password.
     pub fn set_unattended_password(&mut self, password: Option<&str>) -> Result<(), String> {
         self.unattended_password_strong = password.is_some_and(|p| p.chars().count() >= MIN_SERVICE_PASSWORD_LEN);
+        // Set or removed on purpose: the old sealed one is no longer wanted
+        self.unreadable_password = None;
         self.unattended_password_hash = match password {
             None => None,
             Some(p) if p.chars().count() < MIN_PASSWORD_LEN => {
@@ -270,6 +315,28 @@ mod tests {
         assert!(stored.starts_with("dpapi:") && !stored.contains("argon2"));
         // A sealed value that does not open is dropped, not used as it is
         assert_eq!(sealed::open("dpapi:AAAA"), None);
+    }
+
+    /// A sealed value that does not open is never lost: written back as it was, even
+    /// when a temporary Internet key is in use and the file is saved again.
+    #[test]
+    fn unreadable_secrets_are_kept() {
+        let mut s: Settings = serde_json::from_str(r#"{"unattended_password_hash":"dpapi:AAAA","internet_secret":"dpapi:BBBB","device_id":"111-222-333"}"#).unwrap();
+        assert!(!s.open_secrets());
+        assert!(s.secrets_unreadable());
+        assert!(s.unattended_password_hash.is_none() && s.internet_secret.is_none());
+        s.internet_secret = Some("00".repeat(32));
+        s.video_codec = false;
+        let stored = s.stored();
+        assert_eq!(stored.unattended_password_hash.as_deref(), Some("dpapi:AAAA"));
+        assert_eq!(stored.internet_secret.as_deref(), Some("dpapi:BBBB"));
+        // A new fixed password replaces the unreadable one on purpose
+        s.set_unattended_password(Some("una-password-nuova")).unwrap();
+        assert_ne!(s.stored().unattended_password_hash.as_deref(), Some("dpapi:AAAA"));
+        // Values in clear from before open as they are
+        let mut old: Settings = serde_json::from_str(r#"{"internet_secret":"abcd"}"#).unwrap();
+        assert_eq!(old.open_secrets(), cfg!(windows));
+        assert_eq!(old.internet_secret.as_deref(), Some("abcd"));
     }
 
     #[test]

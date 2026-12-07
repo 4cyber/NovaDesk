@@ -26,8 +26,11 @@
 //! the host answers with its own `request_nonce` in `pake_reply`, the viewer reveals
 //! its nonce as `request_reveal` in `pake_confirm`. Someone in between has to choose
 //! its keys before learning the nonce that settles the code: one chance in a million
-//! per attempt, and each attempt is a request someone has to accept. Before, the code
-//! came from the keys alone and the side in the middle could try keys until it matched.
+//! per attempt. Towards the viewer each attempt is a request the person has to make;
+//! towards the host the one in between can see the code before confirming and start
+//! over, but host attempts are capped (30 a minute in all), so a million of them take
+//! weeks. Before, the code came from the keys alone and the side in the middle could
+//! try keys offline until it matched.
 //!   then each message is ChaCha20-Poly1305(kind byte + payload), kind 0 = JSON, 1 = JPEG frame,
 //!   2 = file content (see transfer.rs), 3/4 = changed areas, 5 = H.264 (see video.rs),
 //!   nonce = 64-bit little-endian message counter + 4 zero bytes.

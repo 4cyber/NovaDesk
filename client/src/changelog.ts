@@ -23,7 +23,7 @@ export const CHANGELOG: ChangelogEntry[] = [
       'Spegnere l\'accesso via Internet o cambiare il relay non blocca più per qualche secondo chi si sta collegando nella rete locale.',
       'Windows: il servizio di sistema non torna più da solo dopo che lo hai disinstallato. Resta attivo negli aggiornamenti a mano dalla 1.0.14 in poi; aggiornando a mano dalla 1.0.13 va riattivato un\'ultima volta nelle Impostazioni.',
       'Android: tornando all\'app la lista "Nella tua rete" non si svuota più per un attimo.',
-      'Android: anche dal telefono basta l\'ID NovaDesk a 9 cifre per collegarsi a un PC fuori dalla tua rete, via Internet come dal computer.',
+      'Android: anche dal telefono basta l\'ID NovaDesk a 9 cifre per collegarsi a un PC fuori dalla tua rete, via Internet come dal computer. L\'app Android non si aggiorna da sola: scarica il nuovo APK dalla pagina della versione.',
       'Android: il pulsante "QR" inquadra il codice nella colonna a sinistra di NovaDesk sul PC e si collega da solo, con la password già compilata.',
       'Telefono: un tocco veloce è un click sinistro, un tocco tenuto premuto è un click destro (con una vibrazione). Prima il tocco cliccava due volte e il mouse era quasi inutilizzabile.',
       '"Connetti" senza password scritta chiede la password del PC (temporanea o fissa). Collegarsi senza password e far accettare chi è davanti al PC è ora una scelta esplicita: "Chiedi di accettare".',

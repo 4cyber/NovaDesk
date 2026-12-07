@@ -40,7 +40,7 @@ Il file si trova in `~/.config/novadesk/` su Linux e in `%APPDATA%\novadesk\` su
 
 - **Già protetto:**
   - chi è collegato da remoto (anche in "solo file") non può leggere, scrivere né elencare la cartella di configurazione di NovaDesk;
-  - su **Windows** i due segreti sono cifrati con **DPAPI** per l'utente: una copia del file (un backup, il disco letto da un altro sistema, un altro utente del PC) non basta;
+  - su **Windows** i due segreti sono cifrati con **DPAPI** per l'utente: una copia del file (un backup, il disco letto da un altro sistema, un altro utente del PC) non basta. Se Windows non riesce più ad aprirli (per esempio dopo che un amministratore ha reimposto la password dell'account), NovaDesk li conserva così come sono e lo segnala nelle Impostazioni: la password fissa va reimpostata e l'ID Internet è provvisorio finché non si riaprono;
   - su **Linux** il file è leggibile solo dal suo proprietario (permessi 0600).
 - **Resta esposto a:** programmi in esecuzione con il tuo account, che su Windows possono chiedere loro stessi a DPAPI di aprire i valori. Su Linux anche a backup non cifrati della cartella utente.
 - **Cosa fare:** se pensi che il file sia stato copiato, cambia la password fissa (cambia anche l'hash). La chiave Internet invece si rigenera solo cancellando `settings.json`: l'ID Internet cambia, e va ridato a chi si collega.
@@ -52,13 +52,13 @@ Il servizio è **facoltativo** e spento di default. Lo può attivare solo un amm
 
 - **Già protetto:**
   - l'agente risponde solo al `novadesk.exe` installato in *Programmi*, nella stessa sessione;
-  - mentre il servizio è attivo, NovaDesk rifiuta le connessioni che partono dallo stesso PC. Così un programma che ha letto l'hash della password fissa non può collegarsi al NovaDesk locale per cliccare "Sì" sulla UAC.
-- **Resta esposto a:** un programma malevolo che gira già con l'account dell'utente e si inserisce nel processo di NovaDesk, oppure che si collega al PC passando da Internet. Su un account amministratore può aggirare la UAC. Su un account standard non basta, perché il prompt chiede la password di un amministratore. Il servizio non permette di eseguire codice come SYSTEM. Altri programmi di controllo remoto con un servizio simile hanno lo stesso limite.
+  - mentre il servizio è attivo, NovaDesk rifiuta le connessioni in rete locale che partono dallo stesso PC (loopback e qualsiasi indirizzo delle sue schede di rete). Così un programma che ha letto l'hash della password fissa non può collegarsi al NovaDesk locale per cliccare "Sì" sulla UAC. Effetto collaterale: chi raggiunge l'host con un tunnel che termina sul PC stesso (ssh -L, cloudflared, portproxy) viene rifiutato mentre il servizio è attivo.
+- **Resta esposto a:** un programma malevolo che gira già con l'account dell'utente e si inserisce nel processo di NovaDesk, oppure che si collega al PC passando da Internet (da lì non si distingue se la connessione parte dal PC stesso), oppure che porta l'hash su un altro PC. Su un account amministratore può aggirare la UAC. Su un account standard non basta, perché il prompt chiede la password di un amministratore. Il servizio non permette di eseguire codice come SYSTEM. Altri programmi di controllo remoto con un servizio simile hanno lo stesso limite.
 - **Cosa fare:** attiva il servizio solo se ti serve controllare la schermata di blocco e la UAC da remoto.
 
 ### 4. La modalità "solo file" non è un recinto
 
-Una sessione **solo trasferimento file** non mostra lo schermo e non controlla mouse e tastiera, ma può leggere **tutti i file dell'utente del PC remoto** (tranne la cartella di configurazione di NovaDesk) e, di default, anche scriverli. Chi può scrivere file in cartelle come quella dei programmi in avvio automatico può far eseguire codice al prossimo accesso.
+Una sessione **solo trasferimento file** non mostra lo schermo e non controlla mouse e tastiera, ma può leggere **tutti i file dell'utente del PC remoto** (tranne le cartelle di NovaDesk: impostazioni, codec scaricato, dati dell'app con le password salvate) e, di default, anche scriverli. Chi può scrivere file in cartelle come quella dei programmi in avvio automatico può far eseguire codice al prossimo accesso.
 
 - **Cosa fare:** concedi "solo file" solo a chi daresti anche il controllo completo, oppure accendi *Impostazioni → Sessioni solo file: solo scaricare*: chi si collega per i soli file potrà prendere file ma non mandarne né creare cartelle.
 
