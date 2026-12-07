@@ -11,7 +11,7 @@ export interface ChangelogEntry {
 export const CHANGELOG: ChangelogEntry[] = [
   {
     version: '1.0.14',
-    date: '2026-11-25',
+    date: '2026-12-07',
     items: [
       'Mouse molto più fluido quando muovi le cose sul PC remoto (trascinare finestre, scorrere): i movimenti arrivano con il ritmo con cui li fai, anche su Wi-Fi e via relay, invece che a scatti. Servono entrambi i PC aggiornati.',
       'PC remoto Linux con GNOME (Wayland): viene inviato solo ciò che cambia sullo schermo, come già su Windows. Molta meno banda e meno della metà del processore usato. Non serve più installare GStreamer.',
