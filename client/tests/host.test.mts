@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { SecureChannel, _testVector } from '../src/secure/channel.ts';
+import { SecureChannel, _requestCodeVector, _testVector } from '../src/secure/channel.ts';
 import { CipherState } from '../src/secure/cipher.ts';
 import { TransferClient, type DownloadSink } from '../src/transfers.ts';
 
@@ -194,6 +194,11 @@ const sha256 = (data: Uint8Array) => createHash('sha256').update(data).digest('h
 test('il generatore CPace coincide con quello di Rust', () => {
   // GENERATOR_VECTOR in src-tauri/src/secure.rs
   assert.equal(_testVector(), 'uovhn9Fc5hprmCeZZsbfD2EsmLfdlk4OZbV7MbO1dF4=');
+});
+
+test('il codice delle richieste senza password coincide con quello di Rust', () => {
+  // request_code_vector in src-tauri/src/secure.rs
+  assert.deepEqual(_requestCodeVector(), ['674 308', 'ag+AE4Ok+pI1L1VRQ1Ve2v2ldSx0IDxJtoS08aMT62A=']);
 });
 
 test('password errata rifiutata', async () => {

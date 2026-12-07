@@ -1204,6 +1204,9 @@ pub async fn handle_session(
     };
     // Exchanges answered with `pake_reply`, waiting for the viewer's confirmation
     let mut exchanges: Option<Vec<(CredentialKind, HostExchange)>> = None;
+    // Access request: the viewer's commitment and the host's nonce (secure.rs).
+    let mut request_commit: Option<[u8; 32]> = None;
+    let mut request_nonce = [0u8; secure::REQUEST_NONCE_LEN];
     let mut rx_cipher: Option<CipherState> = None;
     // Viewers that send pings can be timed out; older ones may stay quiet for long
     let mut viewer_pings = false;
@@ -1411,6 +1414,14 @@ pub async fn handle_session(
                     }
                 }
                 if let (Some(share), true) = (str_field("request"), accepts_requests) {
+                    // Viewers before the 6-digit code send no commitment: their code could be matched
+                    let Some(commit) = str_field("request_commit").and_then(|c| B64.decode(c).ok()).and_then(|c| <[u8; 32]>::try_from(c).ok()) else {
+                        let _ = out_tx.send(fail("Per collegarti senza password aggiorna NovaDesk sul dispositivo da cui ti colleghi")).await;
+                        break;
+                    };
+                    request_commit = Some(commit);
+                    request_nonce = secure::new_request_nonce();
+                    reply["request_nonce"] = B64.encode(request_nonce).into();
                     match HostExchange::respond(&secure::request_prs(), &sid, CredentialKind::Request, share) {
                         Some(ex) => {
                             reply["request"] = ex.server_share_b64.clone().into();
@@ -1445,6 +1456,22 @@ pub async fn handle_session(
                     break;
                 };
                 let is_request = kind == CredentialKind::Request;
+                // The viewer's nonce must be the one it committed to before seeing the host's
+                let request_code = if is_request {
+                    let reveal = str_field("request_reveal").and_then(|r| B64.decode(r).ok());
+                    match (reveal, request_commit) {
+                        (Some(reveal), Some(commit)) if reveal.len() == secure::REQUEST_NONCE_LEN && secure::request_commitment(&reveal) == commit => {
+                            Some(ex.keys().request_code(&reveal, &request_nonce))
+                        }
+                        _ => {
+                            state.access_log.failure(&peer_text, Outcome::WrongPassword);
+                            let _ = out_tx.send(fail("Richiesta di accesso non valida")).await;
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
                 if files_only && !state.config.read().unwrap().allow_file_transfer {
                     if !is_request {
                         state.auth_succeeded(peer, internet);
@@ -1461,7 +1488,7 @@ pub async fn handle_session(
                 let ask = is_request
                     || (state.settings.read().unwrap().confirm_every_connection && state.approvals.has_notifier());
                 if ask {
-                    let code = is_request.then(|| ex.keys().verification_code());
+                    let code = request_code.clone();
                     let wait = serde_json::json!({
                         "type": "auth_wait",
                         "timeout": APPROVAL_TIMEOUT.as_secs(),
@@ -3334,5 +3361,101 @@ mod tests {
         let controller = InputController::new();
         controller.move_mouse_normalized(0.5, 0.5, (0, 0), (1920, 1080));
         controller.move_mouse_relative(10, 10);
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use crate::secure::{request_commitment, request_prs, tests::ViewerExchange};
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+    type ToHost = UnboundedSender<Result<Message, axum::Error>>;
+
+    /// Viewer side of a session over in-memory channels: messages in, messages out.
+    fn session(state: Arc<AppState>) -> (ToHost, UnboundedReceiver<Message>) {
+        let (to_host, from_viewer) = unbounded_channel::<Result<Message, axum::Error>>();
+        let (to_viewer, from_host) = unbounded_channel::<Message>();
+        let stream = futures_util::stream::unfold(from_viewer, |mut rx| async move { rx.recv().await.map(|m| (m, rx)) });
+        let sink = futures_util::sink::unfold(to_viewer, |tx, m: Message| async move {
+            tx.send(m).map_err(|_| axum::Error::new(std::io::Error::other("chiuso")))?;
+            Ok::<_, axum::Error>(tx)
+        });
+        tokio::spawn(handle_session(Box::pin(sink), Box::pin(stream), state, "10.0.0.9".parse().unwrap(), None));
+        (to_host, from_host)
+    }
+
+    async fn next_json(rx: &mut UnboundedReceiver<Message>) -> serde_json::Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() {
+                Message::Text(t) => return serde_json::from_str(&t).unwrap(),
+                _ => continue,
+            }
+        }
+    }
+
+    fn send(tx: &ToHost, v: serde_json::Value) {
+        tx.send(Ok(Message::Text(v.to_string().into()))).unwrap();
+    }
+
+    fn state_accepting(codes: std::sync::mpsc::Sender<Option<String>>) -> Arc<AppState> {
+        let state = state_with_settings(crate::settings::Settings::default());
+        let weak = Arc::downgrade(&state);
+        state.approvals.set_notifier(move |r| {
+            let _ = codes.send(r.code.clone());
+            if let Some(s) = weak.upgrade() {
+                s.approvals.answer(r.id, true);
+            }
+        });
+        state
+    }
+
+    /// Without password both screens show the same 6 digits, settled by the nonce the
+    /// viewer committed to; a reveal that does not match the commitment is refused.
+    #[tokio::test]
+    async fn request_code_with_commit_and_reveal() {
+        let (codes_tx, codes_rx) = std::sync::mpsc::channel();
+        let state = state_accepting(codes_tx);
+        let (tx, mut rx) = session(state.clone());
+        let hello = next_json(&mut rx).await;
+        assert_eq!(hello["request"], true, "{}", hello);
+        let sid = B64.decode(hello["sid"].as_str().unwrap()).unwrap();
+        let viewer = ViewerExchange::start(&request_prs(), &sid, CredentialKind::Request);
+        let nonce = [9u8; secure::REQUEST_NONCE_LEN];
+        send(&tx, serde_json::json!({ "type": "pake_init", "session": null, "unattended": null,
+            "request": B64.encode(viewer.share), "request_commit": B64.encode(request_commitment(&nonce)) }));
+        let reply = next_json(&mut rx).await;
+        assert_eq!(reply["type"], "pake_reply", "{}", reply);
+        let host_nonce = B64.decode(reply["request_nonce"].as_str().unwrap()).unwrap();
+        let keys = viewer.finish(&sid, reply["request"].as_str().unwrap()).unwrap();
+        send(&tx, serde_json::json!({ "type": "pake_confirm", "session": null, "unattended": null,
+            "request": B64.encode(keys.client_tag()), "request_reveal": B64.encode(nonce) }));
+        assert_eq!(next_json(&mut rx).await["type"], "auth_wait");
+        let shown = tokio::task::spawn_blocking(move || codes_rx.recv_timeout(Duration::from_secs(10)).unwrap()).await.unwrap();
+        assert_eq!(shown, Some(keys.request_code(&nonce, &host_nonce)));
+        assert_eq!(next_json(&mut rx).await["type"], "pake_ok");
+
+        // Revealing another nonce than the committed one
+        let (codes_tx, _codes_rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = session(state_accepting(codes_tx));
+        let sid = B64.decode(next_json(&mut rx).await["sid"].as_str().unwrap()).unwrap();
+        let viewer = ViewerExchange::start(&request_prs(), &sid, CredentialKind::Request);
+        send(&tx, serde_json::json!({ "type": "pake_init", "request": B64.encode(viewer.share),
+            "request_commit": B64.encode(request_commitment(&nonce)) }));
+        let reply = next_json(&mut rx).await;
+        let keys = viewer.finish(&sid, reply["request"].as_str().unwrap()).unwrap();
+        send(&tx, serde_json::json!({ "type": "pake_confirm", "request": B64.encode(keys.client_tag()),
+            "request_reveal": B64.encode([8u8; secure::REQUEST_NONCE_LEN]) }));
+        let refused = next_json(&mut rx).await;
+        assert_eq!(refused["success"], false, "{}", refused);
+
+        // A viewer without the commitment (before the 6-digit code) is told to update
+        let (codes_tx, _codes_rx) = std::sync::mpsc::channel();
+        let (tx, mut rx) = session(state_accepting(codes_tx));
+        let sid = B64.decode(next_json(&mut rx).await["sid"].as_str().unwrap()).unwrap();
+        let viewer = ViewerExchange::start(&request_prs(), &sid, CredentialKind::Request);
+        send(&tx, serde_json::json!({ "type": "pake_init", "request": B64.encode(viewer.share) }));
+        let refused = next_json(&mut rx).await;
+        assert!(refused["message"].as_str().unwrap().contains("aggiorna"), "{}", refused);
     }
 }

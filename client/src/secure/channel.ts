@@ -95,14 +95,22 @@ interface Keys {
   serverTag: Uint8Array;
   c2s: Uint8Array;
   s2c: Uint8Array;
-  /** Four digits shown on both sides for an access request. */
-  code: string;
+  /** Key of the access request code, and what it is computed over. */
+  verification: Uint8Array;
+  transcript: Uint8Array;
 }
 
-/** Same four digits as `SessionKeys::verification_code` in secure.rs. */
-function verificationCode(bytes: Uint8Array): string {
-  const n = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
-  return String(n % 10000).padStart(4, '0');
+/** Six digits shown on both sides for an access request, `123 456`: same as
+ *  `SessionKeys::request_code` in secure.rs (commit and reveal, see there). */
+function requestCode(keys: Keys, viewerNonce: Uint8Array, hostNonce: Uint8Array): string {
+  const mac = hmac(sha256, keys.verification, concatBytes(enc('NovaDesk request code v2'), keys.transcript, viewerNonce, hostNonce));
+  const n = new DataView(mac.buffer, mac.byteOffset, 4).getUint32(0, true) % 1_000_000;
+  return `${String(Math.floor(n / 1000)).padStart(3, '0')} ${String(n % 1000).padStart(3, '0')}`;
+}
+
+/** What the viewer sends first for an access request: `request_commitment` in secure.rs. */
+function requestCommitment(nonce: Uint8Array): Uint8Array {
+  return sha256(concatBytes(enc('NovaDesk request commit v1'), nonce));
 }
 
 function deriveKeys(sid: Uint8Array, clientShare: Uint8Array, serverShare: Uint8Array, shared: Point): Keys {
@@ -114,7 +122,8 @@ function deriveKeys(sid: Uint8Array, clientShare: Uint8Array, serverShare: Uint8
     serverTag: hmac(sha256, expand('NovaDesk confirm server'), concatBytes(enc('server'), transcript)),
     c2s: expand('NovaDesk client to server'),
     s2c: expand('NovaDesk server to client'),
-    code: verificationCode(expand('NovaDesk verification code')),
+    verification: expand('NovaDesk verification code'),
+    transcript,
   };
 }
 
@@ -179,6 +188,9 @@ export class SecureChannel {
    *  access request, where nothing proves who the host is (the code can be matched by
    *  someone in between, see secure.rs). */
   verified = false;
+  /** Access request: nonce committed to in `pake_init`, and the code shown on both screens. */
+  private requestNonce: Uint8Array | null = null;
+  private requestCode: string | null = null;
   /** Ask for file transfer only (no screen, no input); set before the first message. */
   filesOnly = false;
   /** Opens the host's messages off the main thread, see `useWorker`. */
@@ -313,7 +325,7 @@ export class SecureChannel {
       return;
     }
     if (msg.type === 'auth_wait' && this.state === 'ok') {
-      const code = msg.kind === 'request' ? this.exchanges.request?.keys?.code ?? null : null;
+      const code = msg.kind === 'request' ? this.requestCode : null;
       this.handlers.onWaitingApproval?.(typeof msg.timeout === 'number' ? msg.timeout : 30, code);
       return;
     }
@@ -386,12 +398,14 @@ export class SecureChannel {
           return;
         }
         this.exchanges.request = new Exchange(sessionPrs(''), this.sid, 'request');
+        this.requestNonce = randomBytes(32);
         this.state = 'reply';
         this.handlers.send(JSON.stringify({
           type: 'pake_init',
           session: null,
           unattended: null,
           request: toB64(this.exchanges.request.share),
+          request_commit: toB64(requestCommitment(this.requestNonce)),
           ...this.mode(),
         }));
         return;
@@ -436,6 +450,22 @@ export class SecureChannel {
   }
 
   private confirm(reply: any) {
+    let reveal: string | null = null;
+    if (this.exchanges.request && this.requestNonce) {
+      // Hosts before the 6-digit code send no nonce: their 4 digits could be matched by
+      // someone in between, so no request without password goes to them
+      let hostNonce: Uint8Array | null = null;
+      try {
+        hostNonce = typeof reply.request_nonce === 'string' ? fromB64(reply.request_nonce) : null;
+      } catch { /* invalid */ }
+      if (!hostNonce || hostNonce.length !== 32) {
+        this.fail('Il PC remoto ha una versione di NovaDesk vecchia: aggiornalo, oppure collegati con la password');
+        return;
+      }
+      const keys = typeof reply.request === 'string' ? this.exchanges.request.finish(reply.request) : null;
+      if (keys) this.requestCode = requestCode(keys, this.requestNonce, hostNonce);
+      reveal = toB64(this.requestNonce);
+    }
     const tags: Partial<Record<Kind, string>> = {};
     for (const kind of KINDS) {
       const ex = this.exchanges[kind];
@@ -451,6 +481,7 @@ export class SecureChannel {
       session: tags.session ?? null,
       unattended: tags.unattended ?? null,
       request: tags.request ?? null,
+      ...(reveal ? { request_reveal: reveal } : {}),
     }));
   }
 
@@ -480,6 +511,13 @@ export class SecureChannel {
     this.handOver();
     this.handlers.onReady();
   }
+}
+
+/** Test hook: same inputs as `request_code_vector` in secure.rs. */
+export function _requestCodeVector(): [string, string] {
+  const shared = ristretto255.Point.BASE.multiply(5n);
+  const keys = deriveKeys(new Uint8Array(16).fill(7), new Uint8Array(32).fill(3), new Uint8Array(32).fill(4), shared);
+  return [requestCode(keys, new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)), toB64(requestCommitment(new Uint8Array(32).fill(1)))];
 }
 
 /** Test hook: the generator for fixed inputs, compared with the Rust side. */

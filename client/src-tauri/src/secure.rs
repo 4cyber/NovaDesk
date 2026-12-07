@@ -19,6 +19,15 @@
 //!   host   -> {"type":"pake_reply","session":B64(X),"unattended":B64(X)|null}
 //!   viewer -> {"type":"pake_confirm","session":B64(tag),"unattended":B64(tag)|null}
 //!   host   -> {"type":"pake_ok","tag":B64} or {"type":"auth_result","success":false,...}
+//!
+//! Access request (no password): the exchange proves nothing about either side, so both
+//! screens show a 6-digit code built with commit and reveal, the way Bluetooth and ZRTP
+//! do it. The viewer sends `request_commit` = SHA-256 of a random nonce in `pake_init`,
+//! the host answers with its own `request_nonce` in `pake_reply`, the viewer reveals
+//! its nonce as `request_reveal` in `pake_confirm`. Someone in between has to choose
+//! its keys before learning the nonce that settles the code: one chance in a million
+//! per attempt, and each attempt is a request someone has to accept. Before, the code
+//! came from the keys alone and the side in the middle could try keys until it matched.
 //!   then each message is ChaCha20-Poly1305(kind byte + payload), kind 0 = JSON, 1 = JPEG frame,
 //!   2 = file content (see transfer.rs), 3/4 = changed areas, 5 = H.264 (see video.rs),
 //!   nonce = 64-bit little-endian message counter + 4 zero bytes.
@@ -160,11 +169,17 @@ impl SessionKeys {
         mac.finalize().into_bytes().into()
     }
 
-    /// Four digits both sides show for an access request: someone in between
-    /// would have different keys on each side, hence different codes.
-    pub fn verification_code(&self) -> String {
-        let n = u32::from_le_bytes(self.verification[..4].try_into().unwrap());
-        format!("{:04}", n % 10_000)
+    /// Six digits both sides show for an access request (`123 456`), from the keys and
+    /// the nonces of both sides (see the module comment). Same as `requestCode` in channel.ts.
+    pub fn request_code(&self, viewer_nonce: &[u8], host_nonce: &[u8]) -> String {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.verification).expect("HMAC accepts any key length");
+        mac.update(b"NovaDesk request code v2");
+        mac.update(&self.transcript);
+        mac.update(viewer_nonce);
+        mac.update(host_nonce);
+        let out = mac.finalize().into_bytes();
+        let n = u32::from_le_bytes(out[..4].try_into().unwrap()) % 1_000_000;
+        format!("{:03} {:03}", n / 1000, n % 1000)
     }
 
     pub fn client_tag(&self) -> [u8; 32] {
@@ -227,6 +242,24 @@ impl HostExchange {
 pub fn decoy_share_b64() -> String {
     let p = RistrettoPoint::mul_base(&random_scalar());
     B64.encode(p.compress().as_bytes())
+}
+
+/// Length of the nonces of an access request.
+pub const REQUEST_NONCE_LEN: usize = 32;
+
+/// What the viewer sends first for an access request: binds it to its nonce.
+pub fn request_commitment(nonce: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"NovaDesk request commit v1");
+    h.update(nonce);
+    h.finalize().into()
+}
+
+/// The host's nonce for an access request.
+pub fn new_request_nonce() -> [u8; REQUEST_NONCE_LEN] {
+    let mut n = [0u8; REQUEST_NONCE_LEN];
+    OsRng.fill_bytes(&mut n);
+    n
 }
 
 pub fn new_session_id() -> [u8; 16] {
@@ -368,12 +401,26 @@ pub(crate) mod tests {
         let host = HostExchange::respond(&prs, &sid, CredentialKind::Request, &B64.encode(viewer.share)).unwrap();
         let vk = viewer.finish(&sid, &host.server_share_b64).unwrap();
         assert!(host.keys().verify_client_tag(&vk.client_tag()));
-        assert_eq!(vk.verification_code(), host.keys().verification_code());
-        assert_eq!(vk.verification_code().len(), 4);
+        let (vn, hn) = ([1u8; REQUEST_NONCE_LEN], new_request_nonce());
+        let code = vk.request_code(&vn, &hn);
+        assert_eq!(code, host.keys().request_code(&vn, &hn));
+        assert!(code.len() == 7 && code.as_bytes()[3] == b' ');
+        // Another nonce from either side gives another code
+        assert_ne!(code, vk.request_code(&[2u8; REQUEST_NONCE_LEN], &hn));
+        assert_ne!(request_commitment(&vn), request_commitment(&[2u8; REQUEST_NONCE_LEN]));
         // A request does not pass for a temporary password, even an empty one
         let host = HostExchange::respond(&prs, &sid, CredentialKind::Session, &B64.encode(viewer.share)).unwrap();
         let vk = viewer.finish(&sid, &host.server_share_b64).unwrap();
         assert!(!host.keys().verify_client_tag(&vk.client_tag()));
+    }
+
+    /// Same inputs as `requestCodeVector` in channel.ts: both sides must agree.
+    #[test]
+    fn request_code_vector() {
+        let keys = SessionKeys::derive(&[7u8; 16], &[3u8; 32], &[4u8; 32], &RistrettoPoint::mul_base(&Scalar::from(5u8)));
+        let code = keys.request_code(&[1u8; 32], &[2u8; 32]);
+        let commit = B64.encode(request_commitment(&[1u8; 32]));
+        assert_eq!((code.as_str(), commit.as_str()), ("674 308", "ag+AE4Ok+pI1L1VRQ1Ve2v2ldSx0IDxJtoS08aMT62A="));
     }
 
     #[test]
