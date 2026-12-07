@@ -339,6 +339,10 @@ Note tecniche e decisioni di progetto in [`PROJECT_STATUS.md`](PROJECT_STATUS.md
 
 Segnalazioni e proposte sono benvenute nelle [Issues](https://github.com/4cyber/NovaDesk/issues). Per le vulnerabilità usa invece la segnalazione privata descritta in [SECURITY.md](SECURITY.md).
 
+## 🤖 Come è sviluppato
+
+NovaDesk è un progetto personale: l'idea, l'architettura e le scelte tecniche (video H.264, connessione P2P con iroh, cifratura, app Android) sono mie. Per scrivere il codice lavoro insieme a [Claude Code](https://claude.com/claude-code), l'assistente di programmazione di Anthropic, e per questo Claude compare tra i co-autori dei commit. Ogni funzione nasce da un problema che incontro usando l'app, la provo su PC e telefoni reali e la correggo finché non funziona come voglio, prima che finisca in una Release.
+
 ## 📄 Licenza
 
 NovaDesk è software libero: puoi usarlo, studiarlo, modificarlo e ridistribuirlo secondo i termini della [GNU General Public License](LICENSE), versione 3 o (a tua scelta) qualsiasi versione successiva. Chi distribuisce una versione modificata deve rilasciarne anche il codice sorgente con la stessa licenza.
