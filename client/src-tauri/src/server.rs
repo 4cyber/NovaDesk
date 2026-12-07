@@ -302,6 +302,16 @@ fn is_allowed_ws_origin(headers: &HeaderMap, web_client: bool) -> bool {
             && header(header::HOST).is_some_and(|host| host.trim().eq_ignore_ascii_case(authority)))
 }
 
+/// This computer: loopback, or its own address on the network.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_own_address(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    ip.is_loopback() || ip.is_unspecified() || get_local_ip().parse::<IpAddr>().is_ok_and(|own| own == ip)
+}
+
 pub fn get_local_ip() -> String {
     if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
         && socket.connect("8.8.8.8:80").is_ok()
@@ -518,6 +528,17 @@ async fn handle_ws(
     let web_client = state.settings.read().unwrap().web_client;
     if !is_allowed_ws_origin(&headers, web_client) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    // Windows with the system service: its agent clicks the UAC prompt too. A program
+    // on this very PC that read the fixed password's hash in settings.json could log in
+    // here and use it to raise itself to administrator: nobody needs to control this PC
+    // from itself, so such connections are refused while the service runs (SECURITY.md)
+    #[cfg(windows)]
+    if is_own_address(addr.ip()) {
+        let check = state.clone();
+        if tokio::task::spawn_blocking(move || check.input.system_agent_available()).await.unwrap_or(true) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     ws.max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE)
@@ -3318,6 +3339,11 @@ mod tests {
         assert!(!is_allowed_ws_origin(&req("127.0.0.1:7860", Some("http://evil.example")), true));
         assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:8080")), true));
         assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("null")), true));
+        assert!(is_own_address("127.0.0.1".parse().unwrap()));
+        assert!(is_own_address("::1".parse().unwrap()));
+        assert!(is_own_address("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_own_address(get_local_ip().parse().unwrap()));
+        assert!(!is_own_address("203.0.113.9".parse().unwrap()));
         // Browser client off: its pages from the LAN are refused, the app and this PC are not
         assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:7860")), false));
         assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("tauri://localhost")), false));
