@@ -2268,7 +2268,9 @@ fn cursor_in_frame(cursor: Option<(i32, i32)>, geometry: ScreenGeometry, width: 
 }
 
 /// Pixels, width and height of the picture, and the scale actually used.
-type Composed = (Vec<u8>, u32, u32, f32);
+/// Pixels of the frame to encode: the captured buffer itself when nothing changes it
+/// (full size, no pointer drawn), a copy only when scaled or drawn on.
+type Composed<'a> = (std::borrow::Cow<'a, [u8]>, u32, u32, f32);
 /// Pointer position in captured pixels and the sprite magnification.
 type Pointer = (i32, i32, f32);
 
@@ -2289,7 +2291,8 @@ fn compose(
     height: u32,
     cursor: Option<(i32, i32, f32)>,
     scale: f32,
-) -> Result<Composed, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Composed<'_>, Box<dyn std::error::Error + Send + Sync>> {
+    use std::borrow::Cow;
     use fast_image_resize::{images::{Image, ImageRef}, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
     let (target_w, target_h, scale) = scaled_size(width, height, scale);
@@ -2301,16 +2304,17 @@ fn compose(
             .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
             .use_alpha(false);
         Resizer::new().resize(&src, &mut dst, &options)?;
-        (target_w, target_h, dst.into_vec())
+        (target_w, target_h, Cow::Owned(dst.into_vec()))
     } else {
-        (width, height, data.to_vec())
+        // Copied below only if the pointer has to be drawn on it (8 MB per 1080p frame)
+        (width, height, Cow::Borrowed(data))
     };
 
     // Drawn after scaling so the pointer stays sharp and keeps its on-screen size
     if let Some((px, py, dpi)) = cursor {
         let x = (px as f32 * scale) as i32;
         let y = (py as f32 * scale) as i32;
-        draw_cursor(&mut out, out_w, out_h, x, y, (dpi.round() as u32).max(1));
+        draw_cursor(out.to_mut(), out_w, out_h, x, y, (dpi.round() as u32).max(1));
     }
 
     Ok((out, out_w, out_h, scale))
