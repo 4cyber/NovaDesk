@@ -20,7 +20,8 @@ Condividi lo schermo del tuo PC e controllalo da un altro computer o direttament
 
 - ♾️ **Nessun limite**: niente timer di sessione, niente popup di "uso commerciale", niente account.
 - ⚡ **Streaming fino a 60 fps**: su GNOME Wayland usa la cattura nativa di Mutter tramite un client PipeWire integrato (buffer DMA-BUF, senza il limitatore di framerate di Mutter), con cursore incorporato e frame inviati solo quando lo schermo cambia.
-- 🌐 **Accesso dal browser**: da qualsiasi telefono, tablet o PC basta aprire `http://<IP_DEL_PC>:7860`, senza installare nulla.
+- 📱 **App Android**: si collega con l'ID a 9 cifre, nella stessa rete o via Internet, oppure inquadrando il QR code mostrato dal PC.
+- 🌐 **Accesso dal browser** (da accendere nelle Impostazioni): da qualsiasi telefono, tablet o PC basta aprire `http://<IP_DEL_PC>:7860`, senza installare nulla.
 - 🖱️ **Mouse, tastiera e touch**: trackpad virtuale o touch diretto, scroll a due dita, tasti speciali (`Win`, `Ctrl+Alt+Canc`).
 - 🎚️ **Profili di qualità**: *Alta / Bilanciata / Veloce*, modificabili durante la sessione.
 - 🔐 **Accesso non presidiato**: password fissa (salvata solo come hash Argon2) per collegarsi a un PC senza nessuno davanti, con blocco dopo 5 tentativi errati.
@@ -128,8 +129,9 @@ Scarica `NovaDesk_*_android.apk` dalla Release e installalo (Android 7 o success
 
 1. **Sul PC da controllare** avvia NovaDesk: la colonna *Questo dispositivo* mostra ID, indirizzo e password temporanea.
 2. **Dall'altro dispositivo**:
-   - con l'app NovaDesk: inserisci indirizzo e password in *Connetti a un computer*;
-   - dal browser: apri `http://<IP_DEL_PC>:7860` e inserisci la password (il browser non la riceve mai in automatico).
+   - con l'app NovaDesk: inserisci ID (o indirizzo) e password in *Connetti a un computer*; se lasci vuota la password, *Connetti* te la chiede, con la scelta *Chiedi di accettare* per collegarti senza;
+   - con l'app Android: puoi anche toccare **QR** e inquadrare il codice nella colonna a sinistra del PC: ID, indirizzo e password si compilano da soli;
+   - dal browser, se sul PC è acceso *Client web nel browser*: apri `http://<IP_DEL_PC>:7860` e inserisci la password (il browser non la riceve mai in automatico).
 3. Durante la sessione, la barra in alto (si nasconde da sola: porta il mouse sul bordo superiore per riaprirla, o fissala con la puntina) mostra FPS e risoluzione e permette di cambiare qualità, modalità touch, schermo intero e tasti speciali.
 
 ### ⚙️ Impostazioni
@@ -140,9 +142,11 @@ Dall'icona a ingranaggio in alto a destra:
 - **All'avvio automatico resta nella tray**: all'accesso NovaDesk non apre la finestra.
 - **Chiudendo la finestra resta nella tray** (attivo di default): il PC resta raggiungibile; per uscire usa *Esci* dal menu dell'icona. Riaprire NovaDesk dal menu delle applicazioni mostra la finestra già in esecuzione.
 - **Visibile nella rete** (attivo di default): annuncia questo PC agli altri NovaDesk della rete via mDNS (`_novadesk._tcp`) con nome, ID, sistema operativo e porta, mai la password. Se lo disattivi, il PC non compare nelle liste ma resta raggiungibile con l'indirizzo.
-- **Accesso non presidiato**: una password fissa valida insieme a quella temporanea. È salvata come hash in `~/.config/novadesk/settings.json` (`%APPDATA%\novadesk\settings.json` su Windows) e vale anche per `novadesk --server`. Dopo 5 tentativi sbagliati un indirizzo è bloccato per un minuto.
+- **Accesso non presidiato**: una password fissa valida insieme a quella temporanea. È salvata come hash in `~/.config/novadesk/settings.json` (`%APPDATA%\novadesk\settings.json` su Windows, cifrato con DPAPI) e vale anche per `novadesk --server`. Dopo 5 tentativi sbagliati un indirizzo è bloccato per un minuto.
 - Nella barra del viewer: **Blocca mouse e tastiera** e **Oscura lo schermo** del PC remoto (solo con host Windows): chi è davanti al PC non può interferire né vedere; tutto torna normale a fine sessione.
-- **Richieste di accesso**: chi non ha la password può chiedere di collegarsi lasciando vuoto il campo password; sul PC compare *Accetta / Rifiuta* con un codice di verifica di 4 cifre, uguale sui due schermi. Opzione *Chiedi conferma per ogni connessione* (spenta) per chiedere l'Accetta anche a chi ha la password.
+- **Richieste di accesso**: chi non ha la password può chiedere di collegarsi con *Chiedi di accettare*; sul PC compare *Accetta / Rifiuta* con un codice di verifica di 6 cifre, uguale sui due schermi. Opzione *Chiedi conferma per ogni connessione* (spenta) per chiedere l'Accetta anche a chi ha la password.
+- **Sessioni solo file: solo scaricare** (spenta): chi si collega per i soli file può prendere file da questo PC ma non mandarne né creare cartelle.
+- **Client web nel browser** (spento): serve la pagina `http://<IP_DEL_PC>:7860` per collegarsi da un browser senza app. La pagina arriva senza HTTPS: accendilo solo su reti di cui ti fidi.
 - **Accesso via Internet** (spento di default): vedi *Connessione via Internet*.
 - **Registro accessi**: chi si è collegato (o ha sbagliato password), quando, da quale indirizzo e con quale password. Mentre qualcuno controlla il PC, la schermata principale lo mostra con il pulsante *Disconnetti*.
 - **Servizio di sistema** (solo Windows, sezione *Controllo completo*): chi si collega vede e controlla anche la richiesta di amministratore (UAC), la schermata di blocco e le finestre aperte come amministratore, e `Ctrl+Alt+Canc` funziona. Attivarlo chiede i permessi di amministratore e richiede una password fissa di almeno 12 caratteri; finché è attivo, la password temporanea vale per una sola sessione. Non rende raggiungibile la schermata di accesso dopo un riavvio o un logout (serve un utente collegato con NovaDesk aperto).
@@ -203,12 +207,12 @@ Il servizio deve vedere le variabili della sessione grafica (`XDG_SESSION_TYPE`,
 
 ### 🌍 Connessione via Internet
 
-Di default NovaDesk funziona **solo nella rete locale**. Per raggiungere un PC da un'altra rete, sul PC da controllare apri *Impostazioni → Accesso via Internet* e attiva **Raggiungibile via Internet**: compare un **ID Internet** (64 caratteri) da copiare e mandare insieme alla password. Chi si collega lo incolla nel campo dell'indirizzo, come un IP.
+Di default NovaDesk funziona **solo nella rete locale**. Per raggiungere un PC da un'altra rete, sul PC da controllare apri *Impostazioni → Accesso via Internet* e attiva **Raggiungibile via Internet**. Da quel momento basta il suo **ID NovaDesk a 9 cifre** con la password, da qualsiasi rete. Nelle stesse impostazioni c'è anche l'**ID Internet** lungo (64 caratteri), con link e QR: non si può falsificare, e serve se l'ID breve non viene trovato.
 
 - **Niente porte da aprire sul router e niente server del progetto.** I due PC si collegano direttamente attraverso i NAT quando possono ([iroh](https://www.iroh.computer/), QUIC). Se non ci riescono, il traffico passa da un relay: di default quelli pubblici e gratuiti di n0, oppure un **relay personale** (Raspberry Pi, VM gratuita...) indicato nelle impostazioni.
 - **Il relay vede solo dati cifrati**: la password e la cifratura sono le stesse della rete locale (vedi *Sicurezza*).
 - L'ID Internet resta sempre lo stesso, anche spegnendo e riaccendendo l'opzione: cambia solo se cancelli le impostazioni di NovaDesk.
-- Funziona tra le app desktop; il client web nel browser resta solo per la rete locale, e l'app Android per ora non lo supporta.
+- Funziona con le app desktop e con l'app Android; il client web nel browser resta solo per la rete locale.
 
 In alternativa, senza attivare nulla: [Tailscale](https://tailscale.com/) (VPN mesh gratuita) su entrambi i PC, poi usa l'IP Tailscale come in LAN. **Non aprire la porta 7860 sul router.**
 
@@ -222,7 +226,8 @@ In alternativa, senza attivare nulla: [Tailscale](https://tailscale.com/) (VPN m
 - **Servizio di sistema (Windows) a ruoli separati**: la parte che gira come SYSTEM non comunica in rete. Avvia soltanto un agente nella sessione dell'utente che cattura lo schermo e invia l'input sul desktop attivo, e risponde solo all'app NovaDesk installata in *Programmi* nella stessa sessione (named pipe locale con permessi limitati all'utente). La rete resta all'app, che gira con i permessi dell'utente: un errore nel codice di rete non dà mai i privilegi di sistema. Il servizio si installa solo da *Programmi*, dove un utente normale non può sostituire i file.
 - **La password temporanea** è visibile solo sul PC host (mai inviata ad altri dispositivi). **La password fissa** è salvata solo come hash Argon2.
 - **Limiti noti**: cosa NovaDesk non protegge ancora, e come segnalare una vulnerabilità, è in [SECURITY.md](SECURITY.md).
-- **Limite del client web**: la pagina `http://IP:7860` arriva in HTTP, quindi chi controlla attivamente la rete potrebbe modificarla. Contro l'intercettazione passiva è protetta come l'app; su reti non fidate usa l'app desktop.
+- **Richieste senza password con codice a 6 cifre a prova di intermediario**: il codice nasce da un impegno preso prima di conoscere il contributo dell'altro lato (come Bluetooth e ZRTP), quindi chi sta in mezzo non può farlo coincidere sui due schermi.
+- **Client web spento di default**: la pagina `http://IP:7860` arriva in HTTP e chi controlla attivamente la rete potrebbe modificarla. Si accende nelle Impostazioni; contro l'intercettazione passiva è protetta come l'app.
 
 ## 🛠️ Compilare dai sorgenti
 
