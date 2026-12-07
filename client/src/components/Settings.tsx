@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FC, FormEvent, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi, ShieldCheck, History, Globe, Copy, Link2, QrCode, Film } from 'lucide-react';
+import { X, Power, PanelBottomClose, KeyRound, LockKeyhole, Eye, EyeOff, Wifi, ShieldCheck, History, Globe, Copy, Link2, QrCode, Film, FolderLock } from 'lucide-react';
 import openh264License from '../assets/openh264-license.txt?raw';
 import { Changelog } from './Changelog';
 import { AccessEntry, clearAccessLog, describeEntry, formatTime, getAccessLog } from '../accessLog';
@@ -28,6 +28,7 @@ interface SettingsView {
   confirm_every_connection: boolean;
   video_codec: boolean;
   web_client: boolean;
+  files_only_read_only: boolean;
 }
 
 /** Internet access (src-tauri/src/internet.rs). */
@@ -153,6 +154,7 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
           confirmEveryConnection: patch.confirm_every_connection,
           videoCodec: patch.video_codec,
           webClient: patch.web_client,
+          filesOnlyReadOnly: patch.files_only_read_only,
         });
       }
     } catch (e) {
@@ -369,6 +371,17 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                   label="Permetti richieste senza password"
                   checked={settings.allow_access_requests}
                   onChange={v => update({ allow_access_requests: v })}
+                />
+              </Row>
+              <Row
+                icon={<FolderLock size={18} />}
+                title="Sessioni solo file: solo scaricare"
+                description="Chi si collega per i soli file può prendere file da questo PC ma non mandarne né creare cartelle. Una sessione solo file può leggere e scrivere tutti i tuoi file: chi può scriverli potrebbe anche far partire un programma al prossimo accesso."
+              >
+                <Switch
+                  label="Sessioni solo file: solo scaricare"
+                  checked={settings.files_only_read_only}
+                  onChange={v => update({ files_only_read_only: v })}
                 />
               </Row>
               <Row

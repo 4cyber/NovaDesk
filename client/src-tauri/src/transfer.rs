@@ -346,11 +346,13 @@ pub struct Transfers {
     clipboard: Option<Arc<ClipboardSync>>,
     uploads: HashMap<u32, Upload>,
     downloads: HashMap<u32, JoinHandle<()>>,
+    /// The viewer may only read (a files-only session with `Settings::files_only_read_only`).
+    read_only: bool,
 }
 
 impl Transfers {
-    pub fn new(out_tx: mpsc::Sender<Outgoing>, state: Arc<AppState>, clipboard: Option<Arc<ClipboardSync>>) -> Self {
-        Self { out_tx, state, clipboard, uploads: HashMap::new(), downloads: HashMap::new() }
+    pub fn new(out_tx: mpsc::Sender<Outgoing>, state: Arc<AppState>, clipboard: Option<Arc<ClipboardSync>>, read_only: bool) -> Self {
+        Self { out_tx, state, clipboard, uploads: HashMap::new(), downloads: HashMap::new(), read_only }
     }
 
     /// Whether `msg_type` is a file transfer command.
@@ -376,6 +378,16 @@ impl Transfers {
                 _ => {}
             }
             return;
+        }
+        if self.read_only {
+            let error = "Su questo PC le sessioni solo file possono solo scaricare";
+            match msg_type {
+                "fs_mkdir" | "fs_mkdirs" | "fs_paste_dir" | "fs_paste_set" => {
+                    return self.reply(json!({ "type": "fs_error", "req": req, "error": error })).await;
+                }
+                "upload_start" => return self.reply(json!({ "type": "upload_error", "id": id, "error": error })).await,
+                _ => {}
+            }
         }
 
         match msg_type {
@@ -667,6 +679,34 @@ async fn send_files(id: u32, paths: Vec<PathBuf>, out_tx: mpsc::Sender<Outgoing>
         json!({ "type": "download_end", "id": id, "error": format!("Non trovato sul PC remoto: {}", missing.join(", ")) })
     };
     let _ = send(end).await;
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+
+    /// A read-only session (files only, `files_only_read_only`) can list but not write.
+    #[tokio::test]
+    async fn read_only_session_cannot_write() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let state = crate::server::state_with_settings(crate::settings::Settings::default());
+        let mut t = Transfers::new(tx, state, None, true);
+        let dir = std::env::temp_dir();
+        let next = async |rx: &mut mpsc::Receiver<Outgoing>| match rx.recv().await.unwrap() {
+            Outgoing::Json(text) => serde_json::from_str::<Value>(&text).unwrap(),
+            _ => panic!("atteso JSON"),
+        };
+        t.command(&json!({ "type": "upload_start", "id": 1, "dir": dir.to_string_lossy(), "name": "x.txt", "size": 1 }), true).await;
+        let r = next(&mut rx).await;
+        assert_eq!(r["type"], "upload_error", "{}", r);
+        for kind in ["fs_mkdir", "fs_mkdirs", "fs_paste_dir", "fs_paste_set"] {
+            t.command(&json!({ "type": kind, "req": 2, "path": dir.join("nuova").to_string_lossy(), "dir": dir.to_string_lossy(), "rels": ["a"], "paths": [] }), true).await;
+            let r = next(&mut rx).await;
+            assert_eq!(r["type"], "fs_error", "{}: {}", kind, r);
+        }
+        t.command(&json!({ "type": "fs_list", "req": 3, "path": dir.to_string_lossy() }), true).await;
+        assert_eq!(next(&mut rx).await["type"], "fs_list");
+    }
 }
 
 #[cfg(test)]

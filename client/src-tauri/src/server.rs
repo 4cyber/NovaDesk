@@ -1626,7 +1626,8 @@ pub async fn handle_session(
                     tokio::spawn(sync_host_clipboard(state.clone(), clip.clone(), out_tx.clone(), stop_rx.clone()));
                 }
                 clipboard = clip;
-                transfers = Some(Transfers::new(out_tx.clone(), state.clone(), clipboard.clone()));
+                let read_only = files_only && state.settings.read().unwrap().files_only_read_only;
+                transfers = Some(Transfers::new(out_tx.clone(), state.clone(), clipboard.clone(), read_only));
                 tokio::spawn(send_heartbeats(state.clone(), out_tx.clone(), stop_rx.clone(), input_blocked.clone()));
 
                 if !files_only {

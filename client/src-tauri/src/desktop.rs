@@ -83,6 +83,7 @@ struct SettingsView {
     confirm_every_connection: bool,
     video_codec: bool,
     web_client: bool,
+    files_only_read_only: bool,
 }
 
 /// Whether the tray icon exists (needs AppIndicator support on Linux).
@@ -103,6 +104,7 @@ fn get_settings(app: AppHandle, state: State<Arc<AppState>>, tray: State<TrayAva
         confirm_every_connection: s.confirm_every_connection,
         video_codec: s.video_codec,
         web_client: s.web_client,
+        files_only_read_only: s.files_only_read_only,
     }
 }
 
@@ -192,6 +194,7 @@ fn update_settings(
     confirm_every_connection: Option<bool>,
     video_codec: Option<bool>,
     web_client: Option<bool>,
+    files_only_read_only: Option<bool>,
 ) -> Result<(), String> {
     if let Some(v) = video_codec {
         crate::video::set_enabled(v);
@@ -220,6 +223,9 @@ fn update_settings(
     }
     if let Some(v) = web_client {
         s.web_client = v;
+    }
+    if let Some(v) = files_only_read_only {
+        s.files_only_read_only = v;
     }
     s.save()
 }

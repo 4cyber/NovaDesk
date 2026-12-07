@@ -48,6 +48,10 @@ pub struct Settings {
     /// the page travels in plain HTTP, and someone in control of the network could
     /// change it before it reaches the browser (SECURITY.md).
     pub web_client: bool,
+    /// Sessions for files only may download from this PC but not write to it: no
+    /// uploads, new folders or pasted files (writing a file into an autostart folder
+    /// would be enough to run code at the next login).
+    pub files_only_read_only: bool,
 }
 
 impl Default for Settings {
@@ -66,6 +70,7 @@ impl Default for Settings {
             confirm_every_connection: false,
             video_codec: true,
             web_client: false,
+            files_only_read_only: false,
         }
     }
 }
