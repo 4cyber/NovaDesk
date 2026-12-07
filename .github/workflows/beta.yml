@@ -24,6 +24,10 @@ concurrency:
   group: beta
   cancel-in-progress: true
 
+# Solo lettura del codice: nessun job scrive sul repository, anche per le PR da fork
+permissions:
+  contents: read
+
 jobs:
   build:
     strategy:

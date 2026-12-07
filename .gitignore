@@ -40,3 +40,9 @@ Thumbs.db
 .idea/
 *.swp
 *~
+
+# Note e script locali, mai da pubblicare
+TODO-pubblicazione.md
+gemini_report.md
+client/tests/_*.mts
+client/src-tauri/examples/

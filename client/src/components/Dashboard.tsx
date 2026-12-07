@@ -468,13 +468,15 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
     }
     const name = `PC ${link.deviceId.replace(/-/g, ' ')}`;
     setTargetHost(link.deviceId.replace(/-/g, ' '));
+    // The address in the QR first: anyone on the LAN can announce someone else's ID
+    if (link.address && await lanReachable(link.address.host, link.address.port)) {
+      const lan = lanDevices.find(d => d.host === link.address!.host && d.port === link.address!.port);
+      void connectTo(link.address.host, link.address.port, false, lan?.name ?? name, link.password);
+      return;
+    }
     const lan = lanDevices.find(d => d.id === link.deviceId);
     if (lan) {
       void connectTo(lan.host, lan.port, false, lan.name, link.password);
-      return;
-    }
-    if (link.address && await lanReachable(link.address.host, link.address.port)) {
-      void connectTo(link.address.host, link.address.port, false, name, link.password);
       return;
     }
     if (link.internetId) {

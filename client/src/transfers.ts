@@ -79,6 +79,8 @@ interface ActiveDownload {
   /** Host's SHA-256 of the file being received, once it has all been sent. */
   sha256?: string;
   errors: string[];
+  /** Largest total accepted: the host's announced size is checked against it. */
+  maxTotal?: number;
   resolve(): void;
 }
 
@@ -237,12 +239,13 @@ export class TransferClient {
     return t;
   }
 
-  /** Receives host paths (files or folders) into `sink`. Resolves when done. */
-  download(label: string, paths: string[], sink: DownloadSink): Promise<Transfer> {
+  /** Receives host paths (files or folders) into `sink`. Resolves when done.
+   *  `maxTotal`: stops if the host lists more bytes than that (downloads nobody asked for). */
+  download(label: string, paths: string[], sink: DownloadSink, maxTotal?: number): Promise<Transfer> {
     const t = this.newTransfer('down', label);
     return new Promise(resolve => {
       this.downloads.set(t.id, {
-        transfer: t, sink, files: [], queue: Promise.resolve(), open: false, errors: [],
+        transfer: t, sink, files: [], queue: Promise.resolve(), open: false, errors: [], maxTotal,
         resolve: () => resolve(t),
       });
       this.channel.sendJson({ type: 'download_start', id: t.id, paths });
@@ -267,6 +270,14 @@ export class TransferClient {
     };
     switch (msg.type) {
       case 'download_list':
+        // The files' own sizes count too: each one is written up to the size given for it
+        if (d.maxTotal !== undefined && !(typeof msg.total === 'number' && msg.total <= d.maxTotal
+          && Array.isArray(msg.files) && msg.files.reduce((n: number, f: any) => n + (Number.isFinite(f?.size) && f.size >= 0 ? f.size : Infinity), 0) <= d.maxTotal)) {
+          this.channel.sendJson({ type: 'download_cancel', id: msg.id });
+          d.errors.push('Il PC remoto manda più dati di quanti ne aveva annunciati');
+          this.finishDownload(msg.id, 'error');
+          break;
+        }
         d.files = msg.files;
         d.transfer.total = msg.total;
         d.transfer.files = msg.files.length;

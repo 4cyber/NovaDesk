@@ -990,7 +990,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     setFetchingCopy(true);
     try {
       const dir = await invoke<string>('clipboard_paste_dir');
-      const t = await transferClient.download(copyLabel(copy), copy.files.map(f => f.path), localSink(dir));
+      // Fetched without being asked: no more than announced, and never past the auto-fetch limit
+      const cap = asked ? undefined : Math.min(copy.total, AUTO_FETCH_BYTES);
+      const t = await transferClient.download(copyLabel(copy), copy.files.map(f => f.path), localSink(dir), cap);
       if (t.status !== 'done') {
         if (asked) onToastRef.current(t.error ?? 'Copia non riuscita', 'warning');
         return;

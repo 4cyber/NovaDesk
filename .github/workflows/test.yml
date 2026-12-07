@@ -20,6 +20,10 @@ concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 
+# Solo lettura del codice: nessun job scrive sul repository, anche per le PR da fork
+permissions:
+  contents: read
+
 jobs:
   linux:
     # 24.04: header PipeWire gia' abbastanza recenti (le release usano 22.04, vedi release.yml)
@@ -113,4 +117,4 @@ jobs:
       # farebbe perdere password fissa e ID Internet a chi aggiorna), indirizzi e clipboard
       - name: Test dell'app su Windows (DPAPI e altro codice solo Windows)
         working-directory: client/src-tauri
-        run: cargo test --lib -- settings::tests viewer_websocket_refuses_other_sites
+        run: cargo test --lib -- settings::tests viewer_websocket_refuses_other_sites network_paths_are_refused

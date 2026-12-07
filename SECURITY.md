@@ -74,18 +74,30 @@ Chiunque conosca le 9 cifre può far puntare l'ID al proprio PC. L'app se ne acc
 
 - **Cosa fare:** per i PC da raggiungere spesso via Internet, salvali in rubrica o usa l'**ID Internet** lungo (64 caratteri), che non si può falsificare.
 
-### 7. Il QR code contiene la password temporanea
+### 7. I limiti ai tentativi si possono usare per bloccare gli accessi
+
+Per fermare chi prova password a raffica, oltre 30 tentativi falliti in un minuto (o 30 richieste senza password ancora in attesa) bloccano per un minuto tutti i nuovi accessi da quella via: rete locale oppure Internet, separatamente. Chi conosce l'ID a 9 cifre, o sta nella tua rete, può quindi impedire per un po' a tutti di collegarsi da quella via, e far comparire richieste di accesso una alla volta. Non ottiene l'accesso.
+
+- **Cosa fare:** se succede, spegni per un po' le richieste senza password o l'accesso via Internet nelle Impostazioni.
+
+### 8. Il testo copiato sul PC remoto arriva negli appunti
+
+Gli appunti sono condivisi nei due sensi: il testo che si copia sul PC remoto finisce negli appunti di chi si collega, anche in una richiesta senza password (dove nessuno ha dimostrato chi è l'host). Un host malevolo potrebbe mettere lì un comando sperando che venga incollato in un terminale.
+
+- **Cosa fare:** prima di incollare in un terminale qualcosa che viene da un PC remoto, guardalo.
+
+### 9. Il QR code contiene la password temporanea
 
 Il QR nella colonna a sinistra serve all'app Android per collegarsi senza scrivere nulla, quindi contiene la password temporanea, la stessa scritta lì accanto. Una foto, uno screenshot o una condivisione dello schermo la rendono leggibile anche a una macchina.
 
 - **Cosa fare:** se lo schermo è stato visto da altri, genera una nuova password temporanea con il pulsante accanto.
 
-### 8. Cosa vedono i relay
+### 10. Cosa vedono i relay
 
 Se la connessione passa da un relay (di default quelli pubblici di n0), il relay non vede né lo schermo né la password. Vede però gli indirizzi IP dei due PC, quando sono collegati e quanto traffico passa. Lo stesso vale per il server degli ID di n0 (`dns.iroh.link`), che sa quale ID a 9 cifre punta a quale ID Internet.
 
 - **Cosa fare:** se non vuoi passare da n0, imposta un relay personale nelle Impostazioni, su entrambi i PC.
 
-### 9. Linux: accesso a `/dev/uinput`
+### 11. Linux: accesso a `/dev/uinput`
 
 Per l'input su KDE, Sway e X11, il pacchetto `.deb` installa una regola udev che dà accesso a `/dev/uinput` all'**utente della sessione attiva** (`uaccess`). I programmi di quell'utente possono quindi creare una tastiera virtuale. È lo stesso utente che già controlla la sessione, ma su un PC condiviso va tenuto presente. Su GNOME Wayland la regola non viene usata.

@@ -197,6 +197,9 @@ fn is_within(path: &Path, dir: &Path) -> bool {
 
 /// True if `path` (after resolving symbolic links) is NovaDesk's config folder or inside it.
 pub fn is_config_path(path: &Path) -> bool {
+    if is_network_path(path) {
+        return true;
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -208,7 +211,26 @@ pub fn is_config_path(path: &Path) -> bool {
     config_dirs().iter().any(|cfg| is_within(&resolved, cfg))
 }
 
+/// Windows: a network path (`\\server\share`, `\\?\UNC\..`, `\\.\device`). Just opening
+/// one makes Windows connect to that server and hand it the user's NTLM hash, so remote
+/// requests never touch them; verbatim local paths (`\\?\C:\..`) are fine.
+fn is_network_path(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let s = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        return !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    }
+    s.starts_with(r"\\")
+}
+
 fn reject_config_path(path: &Path) -> Result<(), String> {
+    // Before anything resolves it: resolving already contacts the server
+    if is_network_path(path) {
+        return Err("Percorsi di rete non ammessi da remoto".into());
+    }
     if is_config_path(path) { Err(CONFIG_DENIED.into()) } else { Ok(()) }
 }
 
@@ -800,6 +822,16 @@ mod tests {
         let p = file_payload(7, b"ciao");
         assert_eq!(split_payload(&p), Some((7, &b"ciao"[..])));
         assert_eq!(split_payload(&[1, 2]), None);
+    }
+
+    #[test]
+    fn network_paths_are_refused_on_windows() {
+        for p in [r"\\attaccante\share", "//attaccante/share", r"\\?\UNC\attaccante\share", r"\\.\pipe\x", r"\\?\GLOBALROOT\Device"] {
+            assert_eq!(is_network_path(Path::new(p)), cfg!(windows), "{}", p);
+        }
+        assert!(!is_network_path(Path::new(r"\\?\C:\Users\a")));
+        assert!(!is_network_path(Path::new(r"C:\Users\a")));
+        assert!(!is_network_path(Path::new("/home/a")));
     }
 
     #[test]
