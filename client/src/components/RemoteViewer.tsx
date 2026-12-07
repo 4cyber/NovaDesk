@@ -1161,6 +1161,13 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       if (e.target === softKeyboardRef.current) return;
       // The file manager is local: its keys stay here
       if (filesOpenRef.current) return;
+      // A toolbar button that still has the focus (reached by touch, or before this fix)
+      // must not be pressed again by Enter or Space meant for the remote PC
+      const focused = document.activeElement;
+      if (focused instanceof HTMLButtonElement && containerRef.current?.contains(focused)) {
+        if (e.key === 'Enter' || e.key === ' ') e.preventDefault();
+        focused.blur();
+      }
       dropStaleModifiers(e);
       if (e.key === 'Control') ctrlHeldRef.current = true;
       if (DESKTOP_APP && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
@@ -1513,7 +1520,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       {!hudVisible && (
         <>
           <div className="hud-trigger" onMouseEnter={revealHud} />
-          <button className="hud-handle" aria-label="Mostra barra strumenti" onMouseEnter={revealHud} onClick={revealHud} />
+          <button className="hud-handle" aria-label="Mostra barra strumenti" tabIndex={-1} onMouseDown={e => e.preventDefault()} onMouseEnter={revealHud} onClick={revealHud} />
         </>
       )}
 
@@ -1521,6 +1528,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         className={`hud${hudVisible ? '' : ' hidden'}`}
         onMouseEnter={keepHud}
         onMouseLeave={() => { if (!hudPinned) scheduleHideHud(); }}
+        // Clicking a button does not take the focus: Enter and Space typed afterwards
+        // go to the remote PC instead of pressing that button again
+        onMouseDown={e => e.preventDefault()}
       >
         <div className="hud-host">
           <span className={`status-dot${phase === 'live' ? ' on' : ''}`} />

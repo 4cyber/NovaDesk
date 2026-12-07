@@ -27,6 +27,7 @@ export const CHANGELOG: ChangelogEntry[] = [
       'Android: il pulsante "QR" inquadra il codice nella colonna a sinistra di NovaDesk sul PC e si collega da solo, con la password già compilata.',
       'Telefono: un tocco veloce è un click sinistro, un tocco tenuto premuto è un click destro (con una vibrazione). Prima il tocco cliccava due volte e il mouse era quasi inutilizzabile.',
       '"Connetti" senza password scritta chiede la password del PC (temporanea o fissa). Collegarsi senza password e far accettare chi è davanti al PC è ora una scelta esplicita: "Chiedi di accettare".',
+      'Dopo un clic su un pulsante della barra in alto (per esempio Oscura schermo), Invio e Spazio vanno al PC remoto invece di premere di nuovo quel pulsante.',
       'Trascinando file sullo schermo remoto si vede la percentuale di invio, con il pulsante per annullare.',
       'Chiudendo la finestra quando NovaDesk resta nella tray, anche la sessione remota si chiude: prima il PC remoto restava collegato senza che nessuno lo vedesse.',
       'Quando copi del testo sul PC remoto compare la conferma "Testo copiato dal PC remoto", e su Windows la copia riprova se gli appunti sono occupati da un altro programma.',
