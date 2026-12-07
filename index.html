@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="canonical" href="https://4cyber.github.io/NovaDesk/">
-<meta name="theme-color" content="#0e1014">
+<meta name="theme-color" content="#0f2629">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="NovaDesk">
 <meta property="og:locale" content="it_IT">
@@ -23,244 +23,261 @@
 <title>NovaDesk – controllo remoto libero e cifrato</title>
 <meta name="description" content="NovaDesk: controllo remoto libero e cifrato per Windows, Linux e Android. Ti colleghi con un ID di 9 cifre, anche via Internet, senza account e senza server.">
 <link rel="icon" href="logo.png">
+
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;700;800&family=Atkinson+Hyperlegible+Mono:wght@400;600&family=Kalam:wght@700&display=swap">
 <style>
-/* Layout: one column of bands; the hero pairs the pitch with a live "ID card" like the app's sidebar. */
+/* Identity: petrol + post-it yellow, Atkinson Hyperlegible (made so digits are never confused).
+   The page grows with the screen (container up to 1760px, fluid side margins); running text stays capped in ch.
+   The one loud element is the hero scene with the handwritten note; the rest is flat and still.
+   Each section is laid out for its own content. */
 :root {
-  --bg: #0e1014; --surface: #15181e; --surface-2: #1b1f27; --line: #252a34; --line-strong: #323946;
-  --fg: #e8ebf1; --muted: #9aa3b2; --subtle: #6b7486;
-  --accent: #4f7cff; --accent-hover: #6a90ff; --accent-soft: rgba(79,124,255,.14); --accent-text: #8fadff;
-  --ok: #2fbf71; --glow: rgba(79,124,255,.22);
-  --display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
-  --body: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --mono: "JetBrains Mono", "Cascadia Mono", "DejaVu Sans Mono", ui-monospace, monospace;
-  --wrap: 1120px;
+  --bg: #0f2629; --tint: #132f33; --surface: #183a3e; --line: #2b4d51; --line-strong: #3f6468;
+  --fg: #e6ece7; --muted: #a9bcb8;
+  --note: #f2c443; --on-note: #11272a; --btn-edge: transparent; --link: #f2c443; --focus: #f2c443;
+  --note-row: rgba(242,196,67,.12);
+  --sans: "Atkinson Hyperlegible Next", "Segoe UI", system-ui, sans-serif;
+  --mono: "Atkinson Hyperlegible Mono", ui-monospace, "Cascadia Mono", monospace;
+  --hand: "Kalam", "Segoe Print", "Comic Sans MS", cursive;
+  --gut: max(clamp(20px, 4vw, 72px), env(safe-area-inset-left, 0px));
+  --wrap: 1760px;
   color-scheme: dark;
 }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) {
-  --bg: #f4f5f8; --surface: #ffffff; --surface-2: #f7f8fa; --line: #e3e6ec; --line-strong: #d2d7e0;
-  --fg: #151821; --muted: #5b6475; --subtle: #7d8697;
-  --accent: #3a66f0; --accent-hover: #2f58d8; --accent-soft: rgba(58,102,240,.1); --accent-text: #2f58d8;
-  --ok: #1f9d5a; --glow: rgba(58,102,240,.14); color-scheme: light; } }
+  --bg: #eef2ef; --tint: #e2e9e5; --surface: #ffffff; --line: #c9d4cf; --line-strong: #9fb0aa;
+  --fg: #11272a; --muted: #4a605d; --link: #0e5a62; --focus: #0e5a62; --btn-edge: #11272a;
+  --note-row: rgba(242,196,67,.32); color-scheme: light; } }
 :root[data-theme="light"] {
-  --bg: #f4f5f8; --surface: #ffffff; --surface-2: #f7f8fa; --line: #e3e6ec; --line-strong: #d2d7e0;
-  --fg: #151821; --muted: #5b6475; --subtle: #7d8697;
-  --accent: #3a66f0; --accent-hover: #2f58d8; --accent-soft: rgba(58,102,240,.1); --accent-text: #2f58d8;
-  --ok: #1f9d5a; --glow: rgba(58,102,240,.14); color-scheme: light; }
+  --bg: #eef2ef; --tint: #e2e9e5; --surface: #ffffff; --line: #c9d4cf; --line-strong: #9fb0aa;
+  --fg: #11272a; --muted: #4a605d; --link: #0e5a62; --focus: #0e5a62; --btn-edge: #11272a;
+  --note-row: rgba(242,196,67,.32); color-scheme: light; }
 
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
-@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } *, *::before, *::after { animation: none !important; transition: none !important; } }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 400 16px/1.6 var(--body); -webkit-font-smoothing: antialiased; }
-a { color: var(--accent-text); }
-a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
-h1, h2, h3 { font-family: var(--display); line-height: 1.12; text-wrap: balance; margin: 0; letter-spacing: -.01em; }
-h2 { font-size: clamp(1.7rem, 3.4vw, 2.4rem); }
-h3 { font-size: 1.12rem; }
-p { margin: 0; }
-.wrap { max-width: var(--wrap); margin: 0 auto; padding-left: max(20px, env(safe-area-inset-left, 0px)); padding-right: max(20px, env(safe-area-inset-right, 0px)); }
-.band { padding-block: clamp(56px, 9vw, 104px); }
-.band + .band { border-top: 1px solid var(--line); }
-.eyebrow { font: 600 .75rem/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--accent-text); }
-.lead { color: var(--muted); font-size: 1.08rem; max-width: 60ch; }
-.head { display: grid; gap: 14px; margin-bottom: 40px; max-width: 720px; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 400 1.0625rem/1.6 var(--sans); -webkit-font-smoothing: antialiased; overflow-x: clip; }
+a { color: var(--link); text-underline-offset: .18em; }
+a:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
+h1, h2, h3 { margin: 0; font-weight: 800; line-height: 1.1; letter-spacing: -.02em; text-wrap: balance; }
+h2 { font-size: clamp(1.9rem, 2.5vw, 2.7rem); }
+h3 { font-size: 1.2rem; font-weight: 700; letter-spacing: -.01em; line-height: 1.25; }
+p { margin: 0; max-width: 62ch; }
+em { font-style: normal; font-weight: 700; }
+.wrap { max-width: calc(var(--wrap) + 2 * var(--gut)); margin: 0 auto; padding-inline: var(--gut); }
+.band { padding-block: clamp(64px, 7vw, 120px); }
+.band.tint { background: var(--tint); }
+.lead { color: var(--muted); font-size: 1.15rem; max-width: 44ch; }
+.split { display: grid; grid-template-columns: minmax(0, 22rem) minmax(0, 1fr); gap: 32px clamp(40px, 6vw, 128px); align-items: start; }
+.split > .head, .stack > .head { display: grid; gap: 16px; align-content: start; }
+.stack > .head { margin-bottom: clamp(36px, 4vw, 56px); }
+@media (max-width: 980px) { .split { grid-template-columns: minmax(0, 1fr); } }
 
 /* top bar */
 body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--bg); }
-.top { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
-.top .wrap { display: flex; align-items: center; gap: 24px; height: 60px; }
-.brand { display: flex; align-items: center; gap: 10px; font: 700 1.1rem var(--display); color: var(--fg); text-decoration: none; }
+.top { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 6; background: var(--bg); border-bottom: 1px solid var(--line); }
+.top .wrap { display: flex; align-items: center; gap: 24px; height: 64px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.15rem; letter-spacing: -.01em; color: var(--fg); text-decoration: none; }
 .brand img { width: 28px; height: 28px; }
-.top nav { display: flex; gap: 22px; margin-left: auto; align-items: center; }
-.top nav a { color: var(--muted); text-decoration: none; font-size: .93rem; font-weight: 500; }
-.top nav a:hover { color: var(--fg); }
-.top nav .gh { display: inline-flex; align-items: center; gap: 7px; color: var(--fg); border: 1px solid var(--line-strong); padding: 6px 12px; border-radius: 8px; }
-@media (max-width: 640px) { .top nav a:not(.gh) { display: none; } }
+.top nav { display: flex; gap: 28px; margin-left: auto; align-items: center; }
+.top nav a { color: var(--fg); text-decoration: none; font-size: .98rem; }
+.top nav a:hover { text-decoration: underline; }
+.top nav .gh { display: inline-flex; align-items: center; gap: 8px; }
+@media (max-width: 720px) { .top nav { gap: 20px; } .top nav a:not(.gh):not(.nav-dl) { display: none; } }
 
-/* hero */
-.hero { padding-block: clamp(48px, 8vw, 96px) clamp(56px, 8vw, 96px); position: relative; overflow: hidden; }
-.hero::before { content: ""; position: absolute; inset: -30% -10% auto auto; width: 70%; aspect-ratio: 1; background: radial-gradient(closest-side, var(--glow), transparent); pointer-events: none; }
-.hero .wrap { display: grid; grid-template-columns: 1.15fr .85fr; gap: clamp(32px, 6vw, 72px); align-items: center; position: relative; }
-@media (max-width: 860px) { .hero .wrap { grid-template-columns: 1fr; } }
-.hero h1 { font-size: clamp(2.4rem, 6vw, 4.1rem); font-weight: 700; }
-.hero h1 em { font-style: normal; color: var(--accent-text); }
-.hero .copy { display: grid; gap: 22px; min-width: 0; }
-.cta { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 6px; }
-.btn { display: inline-flex; align-items: center; gap: 10px; font: 600 1rem var(--body); text-decoration: none; padding: 14px 22px; border-radius: 10px; border: 1px solid transparent; transition: background .15s, border-color .15s; }
-.btn-primary { background: var(--accent); color: #fff; }
-.btn-primary:hover { background: var(--accent-hover); }
-.btn-ghost { color: var(--fg); border-color: var(--line-strong); }
-.btn-ghost:hover { border-color: var(--subtle); }
-.btn svg { width: 18px; height: 18px; flex: none; }
-.meta { display: flex; flex-wrap: wrap; gap: 8px 18px; color: var(--subtle); font-size: .88rem; }
-.meta span { display: inline-flex; align-items: center; gap: 7px; }
-.meta span::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+/* hero: the headline runs the full width in three spoken phrases; below it, the copy and the scene */
+.hero { padding-block: clamp(36px, 4.5vw, 80px) clamp(96px, 9vw, 150px); }
+.hero .wrap { display: grid; grid-template-columns: minmax(0, clamp(20rem, 26vw, 32rem)) minmax(0, 1fr); gap: clamp(28px, 3vw, 56px) clamp(40px, 4.5vw, 96px); align-items: start; }
+.hero h1 { grid-column: 1 / -1; font-size: clamp(2.6rem, 4.9vw, 6.2rem); line-height: .94; letter-spacing: -.045em; text-wrap: initial; }
+.hero h1 span { display: block; white-space: nowrap; }
+.hero h1 span:nth-child(2) { padding-left: 1.15em; }
+.hero h1 span:nth-child(3) { padding-left: 2.3em; }
+@media (max-width: 1100px) { .hero .wrap { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 700px) { .hero h1 span { white-space: normal; } .hero h1 span:nth-child(n) { padding-left: 0; } }
+.copy { display: grid; gap: 24px; align-content: start; padding-top: 4px; }
+.hero .lead { color: var(--fg); font-size: clamp(1.12rem, 1.15vw, 1.35rem); max-width: 36ch; }
+.cta { display: grid; gap: 10px; justify-items: start; }
+.btn { display: inline-flex; align-items: center; gap: 10px; font: 700 1.06rem var(--sans); text-decoration: none; padding: 15px 24px; border-radius: 6px; background: var(--note); color: var(--on-note); border: 2px solid var(--btn-edge); }
+.btn:hover { background: #f6d36e; }
+.btn svg { width: 20px; height: 20px; flex: none; }
+.cta-file { font-size: .92rem; color: var(--muted); }
+.cta-file span { font-family: var(--mono); }
+.meta { color: var(--muted); font-size: .95rem; max-width: 40ch; }
 
-/* the ID card: the app's own sidebar, the thing you share */
-.card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 22px; display: grid; gap: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.25), 0 24px 60px rgba(0,0,0,.28); min-width: 0; }
-.card-label { font: 600 .72rem/1 var(--body); letter-spacing: .08em; text-transform: uppercase; color: var(--subtle); }
-.field { display: grid; gap: 7px; }
-.field-label { font-size: .82rem; color: var(--muted); }
-.field-box { background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font: 600 1.55rem/1.1 var(--mono); letter-spacing: .04em; font-variant-numeric: tabular-nums; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-.field-box.small { font-size: 1.05rem; }
-.field-box small { font: 500 .72rem var(--body); color: var(--subtle); letter-spacing: 0; }
-.status { display: flex; align-items: center; gap: 10px; font-size: .88rem; color: var(--muted); padding-top: 4px; border-top: 1px dashed var(--line-strong); }
-.pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 var(--ok); animation: pulse 2.2s infinite; flex: none; }
-@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 60%, transparent); } 70% { box-shadow: 0 0 0 9px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
-.card-note { font-size: .8rem; color: var(--subtle); text-align: center; }
+/* the scene: a NovaDesk viewer window showing the remote PC */
+.scene { margin: 0; min-width: 0; }
+.vwrap { position: relative; container-type: inline-size; isolation: isolate; }
+.viewer { border-radius: 10px; background: #0b1e21; border: 1px solid #2e4f53; overflow: hidden; box-shadow: 0 2px 0 rgba(0,0,0,.15), 0 40px 80px -30px rgba(0,0,0,.55); }
+.vbar { display: flex; align-items: center; gap: 12px; padding: 0 clamp(96px, 11cqi, 120px) 0 14px; height: clamp(38px, 4.2cqi, 48px); color: #c7d6d2; font-size: clamp(12px, 1.35cqi, 15px); border-bottom: 1px solid #22403f; }
+.vtitle { font-weight: 700; color: #eef3f0; white-space: nowrap; }
+.vid { font-family: var(--mono); color: #9fb6b1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vres { margin-left: auto; color: #9fb6b1; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.chip { font-weight: 700; padding: 2px 9px; border-radius: 4px; background: rgba(255,255,255,.08); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.chip.ok { color: #7fdca5; background: rgba(111,207,151,.12); }
+.replay { position: absolute; top: 0; right: 0; height: clamp(38px, 4.2cqi, 48px); padding: 0 16px; border: 0; border-left: 1px solid #22403f; border-radius: 0 10px 0 0; background: transparent; color: #eef3f0; font: 700 .9rem var(--sans); cursor: pointer; z-index: 6; }
+.replay:hover { background: rgba(255,255,255,.08); }
+.replay:focus-visible { outline: 3px solid #f2c443; outline-offset: -3px; border-radius: 0 10px 0 0; }
+.screen { position: relative; aspect-ratio: 16 / 9; overflow: hidden; background: #2c5a62; font-size: clamp(6px, 1.3cqi, 16px); color: #11272a; }
+/* desktop icons */
+.icons { position: absolute; left: 2.2%; top: 4%; display: grid; gap: 1.6em; justify-items: center; width: 8.5%; }
+.dicon { display: grid; justify-items: center; gap: .4em; color: #f4f6f3; font-size: .85em; text-align: center; line-height: 1.2; text-shadow: 0 1px 2px rgba(0,0,0,.5); }
+.dicon i { width: 3.2em; height: 2.7em; border-radius: 3px; background: #dfe6e2; position: relative; }
+.dicon.bin i { width: 2.4em; height: 3em; border-radius: 2px 2px 6px 6px; background: #c3d0cb; }
+.dicon.zip i { width: 2.5em; height: 3.1em; background: #f4f6f3; }
+.dicon.zip i::before { content: ""; position: absolute; left: 44%; top: 0; bottom: 30%; width: 12%; background: repeating-linear-gradient(#5d7471 0 .3em, transparent .3em .6em); }
+.dicon.zip { opacity: 1; }
+/* windows */
+.win { position: absolute; background: #f4f6f3; border-radius: 5px; box-shadow: 0 12px 30px rgba(0,0,0,.3); overflow: hidden; }
+.wt { height: 2.3em; padding: 0 .9em; display: flex; align-items: center; font-weight: 700; font-size: .95em; background: #dfe6e2; border-bottom: 1px solid #c8d0cc; white-space: nowrap; overflow: hidden; }
+.w1 { left: 13%; top: 7%; width: 39%; height: 60%; }
+.files { display: grid; padding: .5em 0; }
+.files div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1em; padding: .45em .9em; border-bottom: 1px solid #e2e8e5; }
+.files div:first-child { color: #4a605d; font-size: .85em; }
+.files span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.files b { font-weight: 400; color: #4a605d; font-variant-numeric: tabular-nums; }
+.w2 { left: 55%; top: 16%; width: 41%; height: 64%; }
+.w2 svg { display: block; width: 100%; height: calc(100% - 2.3em); }
+.taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 7%; background: rgba(8,22,26,.6); display: flex; align-items: center; gap: 1.4%; padding: 0 1.6%; }
+.taskbar i { width: 2.6%; aspect-ratio: 1; border-radius: 3px; background: rgba(244,246,243,.55); }
+.taskbar i:first-child { background: #f4f6f3; }
+.clock { margin-left: auto; color: #f4f6f3; font-size: .9em; font-variant-numeric: tabular-nums; }
+/* moving parts: final frame is the resting state; .play runs the story once from the start */
+.cursor { position: absolute; width: max(14px, 2.4%); left: 16%; top: 40%; filter: drop-shadow(0 2px 2px rgba(0,0,0,.45)); z-index: 5; }
+.ripple { position: absolute; left: 70%; top: 25%; width: 4%; aspect-ratio: 1; translate: -40% -40%; border-radius: 50%; border: 2px solid #fff; opacity: 0; z-index: 4; }
+.file { position: absolute; left: 34%; top: 50%; width: 30%; display: grid; grid-template-columns: auto 1fr; gap: .35em .7em; align-items: center; padding: .7em .9em; border-radius: 5px; background: #0b1e21; color: #eef3f0; font-weight: 700; box-shadow: 0 10px 24px rgba(0,0,0,.35); opacity: 0; z-index: 4; }
+.fi { grid-row: span 2; width: 1.4em; height: 1.8em; border-radius: 2px; background: #dfe6e2; }
+.fn { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fn small { font: inherit; font-weight: 400; color: #9fb6b1; }
+.bar { height: .4em; border-radius: 2px; background: rgba(255,255,255,.16); overflow: hidden; }
+.bar span { display: block; height: 100%; width: 100%; background: var(--note); }
+.toast { position: absolute; right: 2.5%; top: 4%; max-width: 52%; padding: .8em 1.1em; border-radius: 5px; background: #0b1e21; color: #eef3f0; font-weight: 700; border-left: 4px solid #6fcf97; box-shadow: 0 10px 24px rgba(0,0,0,.35); z-index: 4; }
+.play .cursor { animation: cur 8s cubic-bezier(.45,.05,.3,1) both; }
+.play .ripple { animation: click 8s both; }
+.play .w2 { animation: focus 8s both; }
+.play .file { animation: drag 8s cubic-bezier(.45,.05,.3,1) both; }
+.play .bar span { animation: fill 8s linear both; }
+.play .dicon.zip { animation: arrive 8s both; }
+.play .toast { animation: toast 8s both; }
+.paused .cursor, .paused .ripple, .paused .w2, .paused .file, .paused .bar span, .paused .dicon.zip, .paused .toast { animation-play-state: paused; }
+@keyframes cur {
+  0% { left: 40%; top: 80%; } 12% { left: 70%; top: 25%; } 18% { left: 70%; top: 25%; }
+  28% { left: -3%; top: 56%; } 32% { left: -3%; top: 56%; } 50% { left: 44%; top: 56%; }
+  74% { left: 44%; top: 56%; } 90%, 100% { left: 16%; top: 40%; } }
+@keyframes click { 0%, 13% { opacity: 0; transform: scale(.3); } 14% { opacity: .9; transform: scale(.3); } 20%, 100% { opacity: 0; transform: scale(1.2); } }
+@keyframes focus { 0%, 14% { outline: 0 solid transparent; } 15%, 26% { outline: 3px solid #f4f6f3; } 30%, 100% { outline: 0 solid transparent; } }
+@keyframes drag { 0%, 30% { opacity: 1; left: -40%; top: 52%; } 50% { opacity: 1; left: 34%; top: 50%; } 74% { opacity: 1; left: 34%; top: 50%; } 78%, 100% { opacity: 0; left: 34%; top: 50%; } }
+@keyframes fill { 0%, 52% { width: 0; } 74%, 100% { width: 100%; } }
+@keyframes arrive { 0%, 76% { opacity: 0; transform: scale(.6); } 82%, 100% { opacity: 1; transform: none; } }
+@keyframes toast { 0%, 78% { opacity: 0; translate: 0 10px; } 83%, 100% { opacity: 1; translate: 0 0; } }
+/* the sticky note: always stuck on the bottom edge of the frame, about 40% of it over the bezel */
+.note { position: absolute; right: 4%; bottom: 0; width: clamp(150px, 15vw, 270px); padding: 1.1em 1em .9em; background: var(--note); color: #2b2510; font: 700 clamp(1rem, 1.3vw, 1.6rem)/1.25 var(--hand); transform: translateY(60%) rotate(-3.5deg); box-shadow: 0 1px 1px rgba(0,0,0,.15), 0 18px 28px -12px rgba(0,0,0,.45); z-index: 5; }
+.note::before { content: ""; position: absolute; inset: 0 0 auto; height: .7em; background: rgba(0,0,0,.06); }
+.note > span { display: block; }
+.note .nid { font-size: 1.32em; letter-spacing: .02em; white-space: nowrap; }
+.note small { font: inherit; font-size: .8em; opacity: .8; }
+.scene figcaption { margin-top: 22px; color: var(--muted); font-size: .98rem; max-width: min(56ch, calc(96% - clamp(150px, 15vw, 270px) - 32px)); }
+@media (max-width: 640px) { .scene figcaption { max-width: 60ch; margin-top: 96px; } .vid, .vres { display: none; } .vtitle { margin-right: auto; } }
 
-/* steps: a real sequence */
-.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; counter-reset: s; list-style: none; padding: 0; margin: 0; }
-@media (max-width: 860px) { .steps { grid-template-columns: 1fr; } }
-.steps li { counter-increment: s; display: grid; gap: 10px; align-content: start; padding-top: 18px; border-top: 2px solid var(--line-strong); min-width: 0; }
-.steps li::before { content: counter(s); font: 600 .85rem var(--mono); color: var(--accent-text); }
-.steps p { color: var(--muted); }
-.kbd { font: 600 .92em var(--mono); color: var(--fg); background: var(--surface-2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; white-space: nowrap; }
+/* steps: full width, a real sequence */
+.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px clamp(32px, 4vw, 80px); list-style: none; padding: 0; margin: 0; counter-reset: s; }
+.steps li { counter-increment: s; display: grid; gap: 12px; align-content: start; }
+.steps li::before { content: counter(s); display: block; font-weight: 800; font-size: clamp(2.6rem, 3.4vw, 4rem); line-height: 1; padding-bottom: 14px; border-bottom: 2px solid var(--fg); letter-spacing: -.03em; }
+.steps h3 { font-size: clamp(1.2rem, 1.3vw, 1.4rem); }
+.steps p { color: var(--muted); max-width: 46ch; }
+@media (max-width: 860px) { .steps { grid-template-columns: minmax(0, 1fr); } }
+.kbd { font: 600 .95em var(--mono); color: var(--fg); background: var(--surface); border: 1px solid var(--line-strong); border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
 
 /* features */
-.features { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
-.feat { background: var(--surface); padding: 24px; display: grid; gap: 8px; align-content: start; min-width: 0; }
-.feat svg { width: 22px; height: 22px; color: var(--accent-text); margin-bottom: 4px; }
-.feat p { color: var(--muted); font-size: .95rem; }
-.tag { font: 500 .7rem var(--body); color: var(--subtle); border: 1px solid var(--line-strong); border-radius: 99px; padding: 1px 8px; margin-left: 6px; vertical-align: 2px; white-space: nowrap; }
+.lead-feats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px clamp(32px, 4vw, 80px); padding-bottom: 40px; border-bottom: 1px solid var(--line-strong); margin-bottom: 8px; }
+.lead-feats h3 { font-size: clamp(1.45rem, 1.8vw, 2rem); font-weight: 800; letter-spacing: -.02em; margin-bottom: 12px; }
+.lead-feats p { font-size: 1.12rem; color: var(--muted); max-width: 46ch; }
+.feats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 clamp(32px, 4vw, 80px); }
+.feats > div { padding-block: 26px; border-bottom: 1px solid var(--line); display: grid; gap: 8px; align-content: start; }
+.feats p { color: var(--muted); max-width: 42ch; }
+.only { color: var(--fg); }
+@media (max-width: 1240px) { .feats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .lead-feats, .feats { grid-template-columns: minmax(0, 1fr); } }
 
-/* how it connects */
-.route { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 14px; margin: 8px 0 36px; max-width: 760px; }
-.node { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; font-weight: 600; font-size: .95rem; display: grid; gap: 2px; text-align: center; }
-.node small { color: var(--subtle); font-weight: 400; font-size: .78rem; }
-.paths { display: grid; gap: 10px; min-width: 0; }
-.path { position: relative; height: 26px; display: flex; align-items: center; justify-content: center; }
-.path::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 2px solid var(--accent); }
-.path.relay::before { border-top-style: dashed; border-color: var(--subtle); }
-.path span { position: relative; background: var(--bg); padding: 0 10px; font: 500 .78rem var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-@media (max-width: 560px) { .route { grid-template-columns: 1fr; } .path { height: 30px; } }
-.sec { display: grid; grid-template-columns: repeat(2, 1fr); gap: 28px 40px; }
-@media (max-width: 760px) { .sec { grid-template-columns: 1fr; } }
-.sec div { display: grid; gap: 6px; min-width: 0; }
-.sec p { color: var(--muted); }
-.sec code { font: 500 .88em var(--mono); color: var(--fg); }
-.more { margin-top: 32px; color: var(--muted); }
+/* security: the route drawn across the whole width, the four points in a row */
+.route { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0 20px; margin-bottom: clamp(48px, 5vw, 72px); }
+.node { border: 2px solid var(--fg); border-radius: 6px; padding: 14px 20px; font-weight: 700; display: grid; gap: 2px; background: var(--tint); }
+.node small { color: var(--muted); font-weight: 400; font-size: .88rem; }
+.paths { display: grid; gap: 28px; }
+.path { display: grid; gap: 8px; font-size: 1rem; }
+.path::after { content: ""; border-top: 3px solid var(--fg); }
+.path.relay { color: var(--muted); }
+.path.relay::after { border-top: 2px dashed var(--line-strong); }
+@media (max-width: 700px) {
+  .route { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .node { justify-self: start; }
+  .paths { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-left: 22px; }
+  .path { min-height: 120px; align-content: center; padding: 12px 0 12px 14px; border-left: 3px solid var(--fg); }
+  .path.relay { border-left: 2px dashed var(--line-strong); }
+  .path::after, .path.relay::after { display: none; }
+}
+.sec { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 36px clamp(32px, 3.5vw, 64px); }
+.sec > div { display: grid; gap: 8px; align-content: start; }
+.sec p { color: var(--muted); max-width: 46ch; }
+@media (max-width: 1400px) { .sec { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .sec { grid-template-columns: minmax(0, 1fr); } }
+.more { margin-top: 44px; color: var(--muted); max-width: 60ch; }
 
-/* downloads */
-.dl { width: 100%; border-collapse: collapse; font-size: .95rem; }
-.dl-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
-.dl th, .dl td { text-align: left; padding: 14px 18px; border-bottom: 1px solid var(--line); vertical-align: middle; }
-.dl tr:last-child td { border-bottom: 0; }
-.dl th { font: 600 .72rem var(--body); letter-spacing: .08em; text-transform: uppercase; color: var(--subtle); }
-.dl td:first-child { font-weight: 600; white-space: nowrap; }
-.dl td.os { color: var(--muted); }
-.dl a { font: 500 .88rem var(--mono); text-decoration: none; white-space: nowrap; }
-.dl a:hover { text-decoration: underline; }
-.dl tr.mine td { background: var(--accent-soft); }
-.note { color: var(--subtle); font-size: .88rem; margin-top: 14px; }
-
-/* faq */
-.faq { display: grid; gap: 10px; max-width: 820px; }
-.faq details { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 0 20px; }
-.faq summary { cursor: pointer; padding: 16px 0; font-weight: 600; list-style: none; display: flex; justify-content: space-between; gap: 16px; }
-.faq summary::-webkit-details-marker { display: none; }
-.faq summary::after { content: "+"; font: 500 1.2rem/1 var(--mono); color: var(--subtle); }
-.faq details[open] summary::after { content: "–"; }
-.faq details p { color: var(--muted); padding-bottom: 18px; }
-
-
-/* motion: one load sequence, packets on the route, gentle reveals */
-@keyframes rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
-.hero .copy > * { animation: rise .7s cubic-bezier(.2,.7,.2,1) both; }
-.hero .copy > :nth-child(2) { animation-delay: .08s; }
-.hero .copy > :nth-child(3) { animation-delay: .16s; }
-.hero .copy > :nth-child(4) { animation-delay: .24s; }
-.hero .copy > :nth-child(5) { animation-delay: .32s; }
-@keyframes float { 50% { transform: translateY(-6px); } }
-.hero::before { animation: drift 14s ease-in-out infinite alternate; }
-@keyframes drift { to { transform: translate(-8%, 10%) scale(1.1); } }
-.roll { display: inline-block; min-width: .62em; text-align: center; }
-.roll.spin { color: var(--accent-text); }
-.btn-primary { position: relative; overflow: hidden; }
-.btn-primary::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.22) 50%, transparent 70%); transform: translateX(-120%); animation: shine 5s 1.5s ease-in-out infinite; }
-@keyframes shine { 0%, 70% { transform: translateX(-120%); } 100% { transform: translateX(120%); } }
-.path i { position: absolute; top: 50%; left: 0; width: 8px; height: 8px; margin-top: -4px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); animation: travel 1.6s linear infinite; }
-.path i:nth-of-type(2) { animation-delay: .8s; }
-.path.relay i { background: var(--subtle); box-shadow: none; animation-duration: 3.2s; }
-.path.relay i:nth-of-type(2) { animation-delay: 1.6s; }
-@keyframes travel { from { left: 0; opacity: 0; } 10%, 90% { opacity: 1; } to { left: calc(100% - 8px); opacity: 0; } }
-.feat { transition: background .2s; }
-.feat svg { transition: transform .25s cubic-bezier(.2,.7,.2,1); }
-.feat:hover { background: var(--surface-2); }
-.feat:hover svg { transform: translateY(-3px) scale(1.1); }
-.steps li { transition: border-color .25s; }
-.steps li:hover { border-top-color: var(--accent); }
-@supports (animation-timeline: view()) {
-  .band .head, .steps li, .feat, .sec > div, .dl-wrap, .faq details { animation: reveal linear both; animation-timeline: view(); animation-range: entry 0% entry 60%; }
-  @keyframes reveal { from { opacity: .2; transform: translateY(22px); } to { opacity: 1; transform: none; } }
+/* downloads: your system first, in large; then every file */
+.pick { display: flex; flex-wrap: wrap; align-items: center; gap: 20px 40px; padding: 28px 0 32px; margin-bottom: 40px; border-top: 2px solid var(--fg); border-bottom: 1px solid var(--line-strong); }
+.pick[hidden] { display: none; }
+.pick-text { display: grid; gap: 6px; }
+.pick-os { font-size: clamp(1.5rem, 2vw, 2.2rem); font-weight: 800; letter-spacing: -.02em; line-height: 1.15; max-width: none; }
+.pick-file { font: 400 1rem var(--mono); color: var(--muted); max-width: none; overflow-wrap: anywhere; }
+.dl-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 24rem); gap: 32px clamp(40px, 5vw, 96px); align-items: start; }
+@media (max-width: 1500px) { .dl-cols { grid-template-columns: minmax(0, 1fr); } .dl-side { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px clamp(32px, 4vw, 64px); } }
+@media (max-width: 900px) { .dl-side { grid-template-columns: minmax(0, 1fr); } }
+.dl-side { display: grid; gap: 18px; color: var(--muted); }
+.dl { width: 100%; border-collapse: collapse; }
+.dl th, .dl td { text-align: left; padding: 16px 18px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.dl thead th { font-size: .9rem; font-weight: 400; color: var(--muted); border-bottom: 2px solid var(--fg); padding-block: 10px; }
+.dl td:first-child { font-weight: 700; white-space: nowrap; }
+.dl td.os, .dl td.size { color: var(--muted); }
+.dl td.size { white-space: nowrap; font-variant-numeric: tabular-nums; text-align: right; }
+.dl th:last-child { text-align: right; }
+.dl a { font: 600 .95rem var(--mono); white-space: nowrap; }
+.dl tr.mine td { background: var(--note-row); }
+.dl tr.mine td:first-child { box-shadow: inset 5px 0 0 var(--note); }
+@media (max-width: 900px) {
+  .dl thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .dl, .dl tbody, .dl tr { display: block; }
+  .dl tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 16px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+  .dl td { display: block; padding: 0; border: 0; }
+  .dl a { white-space: normal; overflow-wrap: anywhere; }
+  .dl td.os { grid-column: 1 / -1; grid-row: 2; }
+  .dl td:nth-child(3) { grid-column: 1 / -1; grid-row: 3; }
+  .dl td.size { grid-row: 1; grid-column: 2; }
+  .dl tr.mine { background: var(--note-row); box-shadow: inset 5px 0 0 var(--note); }
+  .dl tr.mine td, .dl tr.mine td:first-child { background: none; box-shadow: none; }
 }
 
-/* hero scene: a NovaDesk viewer window with the ID card in front */
-.hero h1 { font-size: clamp(2.5rem, 6.4vw, 4.5rem); }
-.hero h1 em { background: linear-gradient(90deg, var(--accent-text), var(--accent), var(--accent-text)); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: sweep 6s linear infinite; }
-@keyframes sweep { to { background-position: -200% 0; } }
-.hero::after { content: ""; position: absolute; inset: 0; background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px); background-size: 44px 44px; mask-image: radial-gradient(ellipse 70% 60% at 70% 40%, #000 20%, transparent 75%); -webkit-mask-image: radial-gradient(ellipse 70% 60% at 70% 40%, #000 20%, transparent 75%); opacity: .55; pointer-events: none; }
-.hero .wrap { z-index: 1; grid-template-columns: 1fr 1.05fr; }
-@media (max-width: 960px) { .hero .wrap { grid-template-columns: 1fr; } }
-.scene { position: relative; padding-bottom: 70px; min-width: 0; animation: rise .8s .25s cubic-bezier(.2,.7,.2,1) both; }
-.viewer { border-radius: 14px; border: 1px solid var(--line-strong); background: var(--surface); overflow: hidden; box-shadow: 0 30px 80px rgba(0,0,0,.35), 0 0 0 1px rgba(255,255,255,.02); transform: perspective(1400px) rotateY(-7deg) rotateX(3deg); transform-origin: left center; }
-@media (max-width: 960px) { .viewer { transform: none; } }
-.vbar { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); background: var(--surface-2); font-size: .78rem; color: var(--muted); }
-.dots { display: flex; gap: 6px; } .dots i { width: 10px; height: 10px; border-radius: 50%; background: var(--line-strong); }
-.vtitle { font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-right: auto; }
-.chip { font: 600 .7rem var(--mono); padding: 3px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent-text); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.chip.ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
-.screen { position: relative; aspect-ratio: 16 / 10; overflow: hidden; background: radial-gradient(120% 90% at 85% 10%, #3b5bd6 0%, transparent 55%), radial-gradient(90% 80% at 10% 100%, #6b3fd0 0%, transparent 55%), #10162b; }
-.win { position: absolute; background: rgba(245,247,252,.96); border-radius: 7px; box-shadow: 0 10px 30px rgba(0,0,0,.35); overflow: hidden; }
-.wt { height: 14%; min-height: 12px; background: #dfe4ee; }
-.w1 { left: 7%; top: 10%; width: 46%; height: 56%; padding-bottom: 6px; }
-.w1 .wl { height: 7px; margin: 9px 10% 0 8%; border-radius: 4px; background: #c9d1e0; } .w1 .wl.s { margin-right: 38%; } .w1 .wl.m { margin-right: 24%; background: #9fb4f5; }
-.w2 { left: 46%; top: 28%; width: 46%; height: 56%; animation: focus 9s infinite; }
-.w2 .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; padding: 9px; }
-.w2 .grid i { aspect-ratio: 4/3; border-radius: 4px; background: linear-gradient(135deg, #b8c7f5, #e3c6f2); }
-.taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 9%; background: rgba(10,14,28,.72); backdrop-filter: blur(6px); display: flex; justify-content: center; align-items: center; gap: 8px; }
-.taskbar i { width: 4%; aspect-ratio: 1; border-radius: 3px; background: rgba(255,255,255,.35); } .taskbar i:first-child { background: var(--accent); }
-.cursor { position: absolute; width: 22px; height: 22px; left: 20%; top: 75%; filter: drop-shadow(0 2px 3px rgba(0,0,0,.5)); animation: cur 9s cubic-bezier(.45,.05,.3,1) infinite; z-index: 4; }
-@keyframes cur {
-  0% { left: 20%; top: 78%; } 14% { left: 68%; top: 40%; } 18% { left: 68%; top: 40%; }
-  30% { left: 10%; top: 72%; } 34% { left: 10%; top: 72%; } 50% { left: 62%; top: 55%; }
-  58% { left: 62%; top: 55%; } 75% { left: 30%; top: 30%; } 100% { left: 20%; top: 78%; } }
-.ripple { position: absolute; left: 68%; top: 40%; width: 34px; height: 34px; margin: -14px 0 0 -14px; border-radius: 50%; border: 2px solid #fff; opacity: 0; animation: click 9s infinite; z-index: 3; }
-@keyframes click { 0%, 15% { opacity: 0; transform: scale(.3); } 16% { opacity: .9; transform: scale(.3); } 21% { opacity: 0; transform: scale(1.2); } 100% { opacity: 0; } }
-@keyframes focus { 0%, 16% { box-shadow: 0 10px 30px rgba(0,0,0,.35); } 17%, 60% { box-shadow: 0 0 0 2px var(--accent), 0 14px 40px rgba(0,0,0,.45); } 70%, 100% { box-shadow: 0 10px 30px rgba(0,0,0,.35); } }
-.file { position: absolute; left: 4%; top: 64%; display: grid; grid-template-columns: auto 1fr; gap: 3px 7px; align-items: center; padding: 7px 10px; border-radius: 8px; background: rgba(21,24,30,.92); color: #e8ebf1; font: 500 .66rem var(--body); box-shadow: 0 8px 24px rgba(0,0,0,.4); opacity: 0; animation: drag 9s cubic-bezier(.45,.05,.3,1) infinite; z-index: 3; width: 34%; }
-.fi { grid-row: span 2; width: 16px; height: 20px; border-radius: 3px; background: linear-gradient(#f2a93b, #e08a12); }
-.fn { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.bar { height: 4px; border-radius: 3px; background: rgba(255,255,255,.15); overflow: hidden; }
-.bar span { display: block; height: 100%; width: 0; background: var(--ok); animation: fill 9s linear infinite; }
-@keyframes drag { 0%, 31% { opacity: 0; left: 4%; top: 64%; } 33% { opacity: 1; left: 4%; top: 64%; } 49% { opacity: 1; left: 56%; top: 50%; } 72% { opacity: 1; left: 56%; top: 50%; } 76%, 100% { opacity: 0; left: 56%; top: 50%; } }
-@keyframes fill { 0%, 50% { width: 0; } 70%, 100% { width: 100%; } }
-.toast { position: absolute; right: 4%; top: 5%; padding: 8px 12px; border-radius: 8px; background: rgba(21,24,30,.94); color: #e8ebf1; font: 600 .68rem var(--body); border-left: 3px solid var(--ok); box-shadow: 0 8px 24px rgba(0,0,0,.4); opacity: 0; transform: translateY(-8px); animation: toast 9s infinite; z-index: 3; }
-@keyframes toast { 0%, 70% { opacity: 0; transform: translateY(-8px); } 73%, 92% { opacity: 1; transform: none; } 96%, 100% { opacity: 0; transform: translateY(-8px); } }
-.id-card { position: absolute; left: -28px; bottom: 0; width: min(290px, 70%); padding: 16px; gap: 11px; z-index: 2; animation: rise .8s .55s cubic-bezier(.2,.7,.2,1) both, float 7s 1.4s ease-in-out infinite; }
-.id-card .field-box { font-size: 1.2rem; padding: 9px 12px; } .id-card .field-box.small { font-size: .95rem; }
-.id-card .card-note { display: none; }
-@media (max-width: 960px) { .id-card { left: 12px; } }
-@media (max-width: 520px) { .scene { padding-bottom: 0; } .id-card { position: relative; left: 0; width: 100%; margin-top: -24px; } }
+/* faq: a ruled list */
+.faq { max-width: 50rem; border-top: 2px solid var(--fg); }
+.faq details { border-bottom: 1px solid var(--line-strong); }
+.faq summary { cursor: pointer; padding: 20px 0; font-weight: 700; font-size: 1.12rem; list-style: none; display: flex; justify-content: space-between; gap: 20px; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: "+"; font-weight: 400; font-size: 1.5rem; line-height: 1; color: var(--muted); }
+.faq details[open] summary::after { content: "\2212"; }
+.faq details p { color: var(--muted); padding-bottom: 22px; max-width: 38rem; }
+@media (min-width: 1700px) { .faq { max-width: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: clamp(48px, 4vw, 80px); align-items: start; } }
 
-/* numbers strip */
-.stats { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--surface); }
-.stats .wrap { display: grid; grid-template-columns: repeat(4, 1fr); }
-.stats .wrap > div { padding-block: 28px; display: grid; gap: 4px; justify-items: center; text-align: center; border-left: 1px solid var(--line); }
-.stats .wrap > div:first-child { border-left: 0; }
-.stats b { font: 700 clamp(2rem, 4.5vw, 3rem)/1 var(--display); font-variant-numeric: tabular-nums; color: var(--fg); }
-.stats span { color: var(--muted); font-size: .9rem; }
-@media (max-width: 700px) { .stats .wrap { grid-template-columns: repeat(2, 1fr); } .stats .wrap > div:nth-child(3) { border-left: 0; } .stats .wrap > div:nth-child(n+3) { border-top: 1px solid var(--line); } }
+footer { border-top: 1px solid var(--line); padding-block: 40px 48px; color: var(--muted); font-size: .93rem; }
+footer .wrap { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 16px 48px; }
+footer a { color: var(--fg); }
+footer p { max-width: 46ch; }
 
-footer { border-top: 1px solid var(--line); padding-block: 36px; color: var(--subtle); font-size: .87rem; }
-footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 28px; justify-content: space-between; }
-footer a { color: var(--muted); }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .replay { display: none; }
+}
 </style>
+
 </head>
 <body>
-
 <header class="top">
   <div class="wrap">
     <a class="brand" href="#"><img src="logo.png" alt="">NovaDesk</a>
@@ -268,7 +285,7 @@ footer a { color: var(--muted); }
       <a href="#come-funziona">Come funziona</a>
       <a href="#funzioni">Funzioni</a>
       <a href="#sicurezza">Sicurezza</a>
-      <a href="#scarica">Scarica</a>
+      <a class="nav-dl" href="#scarica">Scarica</a>
       <a class="gh" href="https://github.com/4cyber/NovaDesk"><svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
     </nav>
   </div>
@@ -277,157 +294,148 @@ footer a { color: var(--muted); }
 <main>
 <section class="hero">
   <div class="wrap">
+    <h1><span>Il tuo PC,</span> <span>da dove vuoi,</span> <span>con un ID di 9&nbsp;cifre.</span></h1>
     <div class="copy">
-      <span class="eyebrow">Controllo remoto libero</span>
-      <h1>Il tuo PC, da dove vuoi.<br><em>Basta un ID di 9 cifre.</em></h1>
-      <p class="lead">NovaDesk ti fa vedere e controllare un PC Windows o Linux da un altro computer o dal telefono, in casa o dall'altra parte del mondo. Senza account, senza abbonamenti e senza server in mezzo.</p>
+      <p class="lead">NovaDesk serve a usare un PC che non hai davanti: il tuo quando sei fuori casa, o quello dei tuoi quando ti chiamano perché qualcosa non va. Lo vedi e lo controlli da un altro computer o dal telefono, senza account, senza abbonamento e senza un server del progetto in mezzo.</p>
       <div class="cta">
-        <a class="btn btn-primary" id="dl-main" href="https://github.com/4cyber/NovaDesk/releases/latest">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 21h16"/></svg>
+        <a class="btn" id="dl-main" href="https://github.com/4cyber/NovaDesk/releases/latest">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 21h16"/></svg>
           <span id="dl-label">Scarica NovaDesk</span>
         </a>
-        <a class="btn btn-ghost" href="#scarica">Altri sistemi</a>
+        <p class="cta-file" id="dl-file" hidden></p>
+        <a href="#scarica">Tutti i sistemi e i file</a>
       </div>
-      <div class="meta">
-        <span id="ver">Versione 1.0.14</span>
-        <span>Gratis, per sempre</span>
-        <span>Software libero GPL-3.0</span>
-      </div>
+      <p class="meta"><span id="ver">Versione 1.0.14</span>, uscita il <span id="ver-date">7 dicembre 2026</span>. Gratis, software libero con licenza GPL-3.0-or-later.</p>
     </div>
 
-    <div class="scene" aria-hidden="true">
-      <div class="viewer">
-        <div class="vbar">
-          <span class="dots"><i></i><i></i><i></i></span>
-          <span class="vtitle">PC di casa · 482 913 999</span>
-          <span class="chip ok">Diretto</span>
-          <span class="chip"><b id="fps">60</b> fps</span>
+    <figure class="scene" id="scene">
+      <div class="vwrap">
+        <div class="viewer" aria-hidden="true">
+          <div class="vbar">
+            <span class="vtitle">PC di casa</span>
+            <span class="vid">482 913 999</span>
+            <span class="vres">1920×1080</span>
+            <span class="chip ok">Diretto</span>
+            <span class="chip"><span id="fps">60</span> fps</span>
+          </div>
+          <div class="screen">
+            <div class="icons">
+              <div class="dicon bin"><i></i>Cestino</div>
+              <div class="dicon"><i></i>Documenti</div>
+              <div class="dicon zip"><i></i>foto-vacanze.zip</div>
+            </div>
+            <div class="win w1">
+              <div class="wt">Download</div>
+              <div class="files">
+                <div><span>Nome</span><b>Dimensione</b></div>
+                <div><span>bolletta-luce-novembre.pdf</span><b>212 KB</b></div>
+                <div><span>modulo-ISEE-2026.pdf</span><b>1,4 MB</b></div>
+                <div><span>ricetta-lasagne.docx</span><b>38 KB</b></div>
+                <div><span>NovaDesk_1.0.14_x64-setup.exe</span><b>5,1 MB</b></div>
+                <div><span>scansione-carta-identità.jpg</span><b>860 KB</b></div>
+              </div>
+            </div>
+            <div class="win w2">
+              <div class="wt">IMG_2041.jpg</div>
+              <svg viewBox="0 0 320 200" preserveAspectRatio="xMidYMid slice"><rect width="320" height="200" fill="#cfe0dc"/><circle cx="238" cy="52" r="18" fill="#f4f6f3"/><path d="M0 104 L70 62 L118 88 L170 50 L240 104 Z" fill="#5d7f7a"/><rect y="104" width="320" height="52" fill="#3e7680"/><path d="M0 128 h320" stroke="#8fb5b8" stroke-width="2" stroke-dasharray="14 10"/><path d="M0 156 Q160 136 320 150 V200 H0 Z" fill="#d9c9a6"/><path d="M92 170 v-34" stroke="#11272a" stroke-width="3"/><path d="M62 138 Q92 112 122 138 Z" fill="#b9806b"/></svg>
+            </div>
+            <div class="file"><span class="fi"></span><span class="fn">foto-vacanze.zip <small>48 MB</small></span><span class="bar"><span></span></span></div>
+            <div class="toast">foto-vacanze.zip: inviato sulla Scrivania del PC remoto</div>
+            <div class="ripple"></div>
+            <svg class="cursor" viewBox="0 0 24 24"><path d="M5 3l14 8-6 1.6L10 19z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/></svg>
+            <div class="taskbar"><i></i><i></i><i></i><i></i></div>
+          </div>
         </div>
-        <div class="screen">
-          <div class="win w1"><div class="wt"></div><div class="wl"></div><div class="wl s"></div><div class="wl"></div><div class="wl m"></div></div>
-          <div class="win w2"><div class="wt"></div><div class="grid"><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
-          <div class="file"><span class="fi"></span><span class="fn">foto-vacanze.zip</span><span class="bar"><span></span></span></div>
-          <div class="toast">File ricevuto sul PC remoto</div>
-          <div class="ripple"></div>
-          <svg class="cursor" viewBox="0 0 24 24"><path d="M5 3l14 8-6 1.6L10 19z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/></svg>
-          <div class="taskbar"><i></i><i></i><i></i><i></i></div>
-        </div>
+        <button class="replay" type="button" id="replay" hidden>Rivedi</button>
+        <div class="note" aria-hidden="true"><small>PC di casa</small><span class="nid" id="demo-id">482 913 999</span><span>pw <span id="demo-pw">k7m2qp</span></span></div>
       </div>
-      <div class="card id-card" aria-label="Esempio della scheda di NovaDesk con ID e password">
-      <span class="card-label">Questo dispositivo</span>
-      <div class="field">
-        <span class="field-label">ID NovaDesk</span>
-        <div class="field-box"><span id="demo-id">482 913 999</span></div>
-      </div>
-      <div class="field">
-        <span class="field-label">Password temporanea</span>
-        <div class="field-box small"><span id="demo-pw">k7m2qp</span><small>cambia a ogni avvio</small></div>
-      </div>
-      <div class="status"><span class="pulse" aria-hidden="true"></span>Raggiungibile in rete locale e via Internet</div>
-      <p class="card-note">Comunichi l'ID e la password a chi deve collegarsi. Fine.</p>
-    </div>
-    </div>
+      <figcaption>Il file trascinato nella finestra arriva sulla Scrivania del PC remoto. L'ID e la password temporanea, che cambia a ogni avvio, li leggi su quel PC e li passi a chi si collega: a voce, al telefono o su un foglietto.</figcaption>
+    </figure>
   </div>
 </section>
 
-<section class="stats" aria-label="NovaDesk in numeri">
-  <div class="wrap">
-    <div><b data-to="0">0</b><span>account da creare</span></div>
-    <div><b data-to="0">0</b><span>server del progetto</span></div>
-    <div><b data-to="9">9</b><span>cifre per collegarti</span></div>
-    <div><b data-to="60">60</b><span>fps in rete locale</span></div>
-  </div>
-</section>
-
-<section class="band" id="come-funziona">
-  <div class="wrap">
+<section class="band tint" id="come-funziona">
+  <div class="wrap stack">
     <div class="head">
-      <span class="eyebrow">Come funziona</span>
       <h2>Collegarsi richiede meno di un minuto</h2>
     </div>
     <ol class="steps">
       <li>
         <h3>Apri NovaDesk sul PC da controllare</h3>
-        <p>A sinistra trovi l'ID a 9 cifre, la password temporanea e un QR code. Per usarlo fuori casa attivi una volta <em>Accesso via Internet</em> nelle impostazioni.</p>
+        <p>A sinistra, sotto <em>Questo dispositivo</em>, trovi l'ID NovaDesk a 9 cifre, la password temporanea e un QR code. Per raggiungerlo fuori casa attivi una volta <em>Accesso via Internet</em> nelle impostazioni.</p>
       </li>
       <li>
         <h3>Dall'altro dispositivo scrivi l'ID</h3>
-        <p>Inserisci per esempio <span class="kbd">482 913 999</span> e premi <em>Connetti</em>. Dal telefono puoi anche inquadrare il QR: si compila tutto da solo.</p>
+        <p>In <em>Connetti a un computer</em> scrivi per esempio <span class="kbd">482 913 999</span> e premi <em>Connetti</em>. Dal telefono puoi anche inquadrare il QR, che compila tutto da solo.</p>
       </li>
       <li>
         <h3>Inserisci la password, o chiedi di entrare</h3>
-        <p>Con la password sei dentro subito. Senza, chi è al PC vede <em>Accetta / Rifiuta</em> e un codice di 6 cifre da confrontare con il tuo.</p>
+        <p>Con la password sei dentro subito. Senza, chi è al PC vede una richiesta di accesso con <em>Accetta</em> e <em>Rifiuta</em> e un codice di verifica di 6 cifre, da confrontare con quello sul tuo schermo.</p>
       </li>
     </ol>
   </div>
 </section>
 
 <section class="band" id="funzioni">
-  <div class="wrap">
+  <div class="wrap split">
     <div class="head">
-      <span class="eyebrow">Funzioni</span>
-      <h2>Tutto quello che serve, niente di quello che dà fastidio</h2>
-      <p class="lead">Nessun timer che chiude la sessione, nessun avviso di uso commerciale, nessuna registrazione.</p>
+      <h2>Cosa fa NovaDesk</h2>
+      <p class="lead">Le sessioni non scadono e non compare mai un avviso di uso commerciale. Non serve nemmeno registrarsi.</p>
     </div>
-    <div class="features">
-      <div class="feat">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>
-        <h3>Via Internet, senza aprire porte</h3>
-        <p>I due dispositivi si collegano direttamente anche dietro router e reti mobili. Niente configurazioni del router.</p>
+    <div>
+      <div class="lead-feats">
+        <div>
+          <h3>Via Internet, senza aprire porte</h3>
+          <p>I due dispositivi si collegano direttamente anche dietro router e reti mobili. Sul router non c'è niente da configurare.</p>
+        </div>
+        <div>
+          <h3>Video fluido</h3>
+          <p>Streaming H.264 fino a 60 fps in rete locale. La qualità si adatta da sola quando la connessione cambia.</p>
+        </div>
       </div>
-      <div class="feat">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M10 16l-1 4M14 16l1 4"/><path d="M10 8l4 2-4 2z"/></svg>
-        <h3>Video fluido</h3>
-        <p>Streaming H.264 fino a 60 fps in rete locale. La qualità si adatta da sola quando la connessione cambia.</p>
-      </div>
-      <div class="feat">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5M12 11v6m0 0l-3-3m3 3l3-3"/></svg>
-        <h3>File e appunti</h3>
-        <p>Trascini i file nella finestra per inviarli, oppure apri il gestore file. Il testo copiato su un PC si incolla sull'altro.</p>
-      </div>
-      <div class="feat">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>
-        <h3>Dal telefono</h3>
-        <p>L'app Android controlla il PC con il dito: tocco breve per il clic, tocco lungo per il tasto destro, due dita per scorrere.</p>
-      </div>
-      <div class="feat">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg>
-        <h3>Accesso non presidiato</h3>
-        <p>Una password fissa per raggiungere il tuo PC anche quando non c'è nessuno davanti.</p>
-      </div>
-      <div class="feat">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0122 12a17 17 0 01-2.6 3.3M6.6 6.6A17 17 0 002 12s3.6 7 10 7a9.8 9.8 0 004.4-1"/></svg>
-        <h3>Privacy sul PC remoto</h3>
-        <p>Oscuri lo schermo e blocchi mouse e tastiera di chi è davanti al PC, finché dura la sessione.<span class="tag">Windows</span></p>
-      </div>
-      <div class="feat">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/><path d="M9 12l2 2 4-4"/></svg>
-        <h3>Anche la richiesta di amministratore</h3>
-        <p>Con il servizio di sistema controlli anche UAC, schermata di blocco e finestre da amministratore.<span class="tag">Windows</span></p>
-      </div>
-      <div class="feat">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5a10 10 0 0114 0M8.5 16a5 5 0 017 0M2 9a14 14 0 0120 0"/><circle cx="12" cy="19.5" r="1"/></svg>
-        <h3>Trova i PC di casa</h3>
-        <p>I computer con NovaDesk nella stessa rete compaiono da soli nell'elenco: basta la password.</p>
+      <div class="feats">
+        <div>
+          <h3>File e appunti</h3>
+          <p>Trascini i file nella finestra per inviarli, oppure apri il gestore file. Il testo copiato su un PC si incolla sull'altro.</p>
+        </div>
+        <div>
+          <h3>Dal telefono</h3>
+          <p>L'app Android controlla il PC con il dito: tocco breve per il clic, tocco lungo per il tasto destro, due dita per scorrere.</p>
+        </div>
+        <div>
+          <h3>Accesso non presidiato</h3>
+          <p>Una password fissa per raggiungere il tuo PC anche quando non c'è nessuno davanti.</p>
+        </div>
+        <div>
+          <h3>Trova i PC di casa</h3>
+          <p>I computer con NovaDesk nella stessa rete compaiono da soli nell'elenco: basta la password.</p>
+        </div>
+        <div>
+          <h3>Privacy sul PC remoto</h3>
+          <p>Oscuri lo schermo e blocchi mouse e tastiera di chi è davanti al PC, finché dura la sessione. <span class="only">Solo su Windows.</span></p>
+        </div>
+        <div>
+          <h3>Finestre da amministratore e UAC</h3>
+          <p>Con il servizio di sistema controlli anche la richiesta di amministratore, la schermata di blocco e le finestre con privilegi elevati. <span class="only">Solo su Windows.</span></p>
+        </div>
       </div>
     </div>
   </div>
 </section>
 
-<section class="band" id="sicurezza">
-  <div class="wrap">
+<section class="band tint" id="sicurezza">
+  <div class="wrap stack">
     <div class="head">
-      <span class="eyebrow">Sicurezza</span>
-      <h2>Tra te e il tuo PC non c'è nessuno</h2>
-      <p class="lead">NovaDesk non ha server: non c'è un account da rubare, né un database di password da far trapelare.</p>
+      <h2>Nessun server nostro tra te e il tuo PC</h2>
+      <p class="lead">NovaDesk non ha server propri: non c'è un account da rubare, né un database di password da far trapelare.</p>
     </div>
-    <div class="route" aria-label="Percorso della connessione">
-      <div class="node">Il tuo dispositivo<small>viewer</small></div>
+    <div class="route" role="img" aria-label="La connessione va diretta e cifrata dal tuo dispositivo al PC. Se il collegamento diretto non riesce passa da un relay, che vede solo dati cifrati.">
+      <div class="node">Il tuo dispositivo<small>chi guarda e controlla</small></div>
       <div class="paths">
-        <div class="path"><i></i><i></i><span>diretto · QUIC cifrato</span></div>
-        <div class="path relay"><i></i><i></i><span>se serve: relay, vede solo dati cifrati</span></div>
+        <div class="path">Di solito: collegamento diretto, cifrato (QUIC)</div>
+        <div class="path relay">Se il diretto non riesce: un relay, pubblico gratuito o tuo, che vede solo dati cifrati</div>
       </div>
-      <div class="node">Il PC<small>host</small></div>
+      <div class="node">Il PC<small>quello controllato</small></div>
     </div>
     <div class="sec">
       <div>
@@ -439,12 +447,12 @@ footer a { color: var(--muted); }
         <p>Schermo, mouse, tastiera, appunti e file viaggiano cifrati con ChaCha20-Poly1305, in casa come via Internet.</p>
       </div>
       <div>
-        <h3>Un codice che non si può falsificare</h3>
+        <h3>Un codice che nessuno in mezzo può falsificare</h3>
         <p>Quando chiedi di entrare senza password, il codice di 6 cifre nasce da un impegno preso in anticipo dai due lati: chi sta in mezzo non può farlo coincidere.</p>
       </div>
       <div>
         <h3>Spento finché non lo accendi</h3>
-        <p>L'accesso via Internet e il client web sono disattivati di default. Dopo 5 password sbagliate l'indirizzo viene bloccato.</p>
+        <p>L'accesso via Internet e il client web restano disattivati finché non li attivi. Dopo 5 password sbagliate l'indirizzo viene bloccato.</p>
       </div>
     </div>
     <p class="more">Il codice è aperto e i limiti noti sono scritti nero su bianco in <a href="https://github.com/4cyber/NovaDesk/blob/main/SECURITY.md">SECURITY.md</a>, insieme al modo per segnalare una vulnerabilità in privato.</p>
@@ -452,36 +460,47 @@ footer a { color: var(--muted); }
 </section>
 
 <section class="band" id="scarica">
-  <div class="wrap">
+  <div class="wrap stack">
     <div class="head">
-      <span class="eyebrow">Scarica</span>
-      <h2>Scegli il tuo sistema</h2>
-      <p class="lead">Una volta installata, l'app ti avvisa quando esce una versione nuova e si aggiorna con un clic. Gli aggiornamenti sono firmati.</p>
+      <h2>Scarica NovaDesk</h2>
     </div>
-    <div class="dl-wrap">
+    <div class="pick" id="dl-pick" hidden>
+      <div class="pick-text">
+        <p class="pick-os" id="dl-pick-os">Per il tuo sistema</p>
+        <p class="pick-file" id="dl-pick-file"></p>
+      </div>
+      <a class="btn" id="dl-pick-btn" href="https://github.com/4cyber/NovaDesk/releases/latest">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 21h16"/></svg>
+        Scarica
+      </a>
+    </div>
+    <div class="dl-cols">
       <table class="dl">
-        <thead><tr><th>Sistema</th><th>Per</th><th>File</th></tr></thead>
+        <thead><tr><th>Sistema</th><th>Adatto a</th><th>File</th><th>Dimensione</th></tr></thead>
         <tbody>
-          <tr data-os="win"><td>Windows 10 / 11</td><td class="os">Installer 64 bit</td><td><a data-file="x64-setup.exe" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk_1.0.14_x64-setup.exe">NovaDesk_1.0.14_x64-setup.exe</a></td></tr>
-          <tr data-os="deb"><td>Linux .deb</td><td class="os">Ubuntu, Debian, Mint, Pop!_OS, Zorin</td><td><a data-file="amd64.deb" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk_1.0.14_amd64.deb">NovaDesk_1.0.14_amd64.deb</a></td></tr>
-          <tr data-os="rpm"><td>Linux .rpm</td><td class="os">Fedora, openSUSE, RHEL</td><td><a data-file="x86_64.rpm" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk-1.0.14-1.x86_64.rpm">NovaDesk-1.0.14-1.x86_64.rpm</a></td></tr>
-          <tr data-os="appimage"><td>AppImage</td><td class="os">Qualsiasi distribuzione Linux</td><td><a data-file="amd64.AppImage" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk_1.0.14_amd64.AppImage">NovaDesk_1.0.14_amd64.AppImage</a></td></tr>
-          <tr data-os="android"><td>Android 7+</td><td class="os">Per controllare un PC dal telefono</td><td><a data-file="android.apk" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk_1.0.14_android.apk">NovaDesk_1.0.14_android.apk</a></td></tr>
+          <tr data-os="win"><td>Windows 10 e 11</td><td class="os">Installer 64 bit</td><td><a data-file="x64-setup.exe" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk_1.0.14_x64-setup.exe">NovaDesk_1.0.14_x64-setup.exe</a></td><td class="size">5,1 MB</td></tr>
+          <tr data-os="deb"><td>Linux .deb</td><td class="os">Ubuntu, Debian, Mint, Pop!_OS, Zorin</td><td><a data-file="amd64.deb" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk_1.0.14_amd64.deb">NovaDesk_1.0.14_amd64.deb</a></td><td class="size">9,1 MB</td></tr>
+          <tr data-os="rpm"><td>Linux .rpm</td><td class="os">Fedora, openSUSE, RHEL</td><td><a data-file="x86_64.rpm" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk-1.0.14-1.x86_64.rpm">NovaDesk-1.0.14-1.x86_64.rpm</a></td><td class="size">9,1 MB</td></tr>
+          <tr data-os="appimage"><td>AppImage</td><td class="os">Qualsiasi distribuzione Linux</td><td><a data-file="amd64.AppImage" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk_1.0.14_amd64.AppImage">NovaDesk_1.0.14_amd64.AppImage</a></td><td class="size">87,1 MB</td></tr>
+          <tr data-os="android"><td>Android 7 o successivo</td><td class="os">Per controllare un PC dal telefono</td><td><a data-file="android.apk" href="https://github.com/4cyber/NovaDesk/releases/download/v1.0.14/NovaDesk_1.0.14_android.apk">NovaDesk_1.0.14_android.apk</a></td><td class="size">41,4 MB</td></tr>
         </tbody>
       </table>
+      <div class="dl-side">
+        <p>Una volta installata, l'app ti avvisa quando esce una versione nuova e si aggiorna con un clic. Gli aggiornamenti sono firmati.</p>
+        <p>Windows mostra un avviso di SmartScreen perché l'installer non ha un certificato commerciale: scegli <em>Ulteriori informazioni</em>, poi <em>Esegui comunque</em>.</p>
+        <p>Tutte le versioni e le novità sono nelle <a href="https://github.com/4cyber/NovaDesk/releases">Release su GitHub</a>.</p>
+      </div>
     </div>
-    <p class="note">Windows mostra un avviso di SmartScreen perché l'installer non ha un certificato commerciale: <em>Ulteriori informazioni → Esegui comunque</em>. Tutte le versioni e le novità sono nelle <a href="https://github.com/4cyber/NovaDesk/releases">Release su GitHub</a>.</p>
   </div>
 </section>
 
-<section class="band" id="domande">
-  <div class="wrap">
+<section class="band tint" id="domande">
+  <div class="wrap split">
     <div class="head">
-      <span class="eyebrow">Domande</span>
       <h2>Domande frequenti</h2>
     </div>
     <div class="faq">
-      <details><summary>È davvero gratis? Dov'è la fregatura?</summary><p>Nessuna fregatura. NovaDesk è software libero con licenza GPL-3.0: puoi usarlo anche al lavoro, senza limiti di tempo né funzioni a pagamento. Non avendo server da mantenere, non costa nulla tenerlo in piedi.</p></details>
+      <details><summary>È davvero gratis? Dov'è la fregatura?</summary><p>Nessuna fregatura. NovaDesk è software libero con licenza GPL-3.0-or-later: puoi usarlo anche al lavoro, senza limiti di tempo né funzioni a pagamento. Non avendo server da mantenere, non costa nulla tenerlo in piedi.</p></details>
       <details><summary>Devo creare un account?</summary><p>No. Ogni PC ha il suo ID a 9 cifre, che si genera da solo. Ti servono solo l'ID e la password.</p></details>
       <details><summary>I miei dati passano da un vostro server?</summary><p>No, non esiste un server di NovaDesk. Quando i due dispositivi non riescono a parlarsi direttamente, il traffico passa da un relay pubblico gratuito, che vede solo dati cifrati. Se preferisci, puoi indicare un relay tuo nelle impostazioni.</p></details>
       <details><summary>Devo aprire porte sul router?</summary><p>No. Anzi, non aprire la porta 7860 verso Internet: per il collegamento da fuori basta attivare <em>Accesso via Internet</em> nelle impostazioni del PC da controllare.</p></details>
@@ -494,9 +513,9 @@ footer a { color: var(--muted); }
 
 <footer>
   <div class="wrap">
-    <span>NovaDesk è software libero, rilasciato con licenza <a href="https://github.com/4cyber/NovaDesk/blob/main/LICENSE">GPL-3.0-or-later</a>.</span>
-    <span>Il video usa OpenH264, scaricato dal sito di Cisco al primo uso. OpenH264 Video Codec provided by Cisco Systems, Inc.</span>
-    <span><a href="https://github.com/4cyber/NovaDesk">Codice sorgente</a> · <a href="https://github.com/4cyber/NovaDesk/issues">Segnala un problema</a></span>
+    <p>NovaDesk è software libero, rilasciato con licenza <a href="https://github.com/4cyber/NovaDesk/blob/main/LICENSE">GPL-3.0-or-later</a>.</p>
+    <p>Il video usa OpenH264, scaricato dal sito di Cisco al primo uso. OpenH264 Video Codec provided by Cisco Systems, Inc.</p>
+    <p><a href="https://github.com/4cyber/NovaDesk">Codice sorgente</a><br><a href="https://github.com/4cyber/NovaDesk/issues">Segnala un problema</a></p>
   </div>
 </footer>
 
@@ -505,64 +524,65 @@ footer a { color: var(--muted); }
   const ua = navigator.userAgent;
   const os = /Android/i.test(ua) ? 'android' : /Windows/i.test(ua) ? 'win' : /Fedora|Red Hat|SUSE/i.test(ua) ? 'rpm' : /Linux|X11/i.test(ua) ? 'deb' : null;
   const names = { android: 'Scarica per Android', win: 'Scarica per Windows', deb: 'Scarica per Linux (.deb)', rpm: 'Scarica per Linux (.rpm)' };
-  if (os) {
+  const picks = { android: 'Per il tuo Android', win: 'Per il tuo Windows', deb: 'Per il tuo Linux (.deb)', rpm: 'Per il tuo Linux (.rpm)' };
+  const main = document.getElementById('dl-main'), pickBtn = document.getElementById('dl-pick-btn');
+  const row = os && document.querySelector(`tr[data-os="${os}"]`);
+  // The detected system's row feeds the hero button and the large line in the download section.
+  const showPick = () => {
+    if (!row) return;
+    const a = row.querySelector('a'), size = row.querySelector('.size').textContent;
+    [main, pickBtn].forEach(b => { b.href = a.href; });
+    const file = document.getElementById('dl-file');
+    file.innerHTML = ''; const s = document.createElement('span'); s.textContent = a.textContent; file.append(s, ', ' + size); file.hidden = false;
+    document.getElementById('dl-pick-file').textContent = a.textContent + ', ' + size;
+  };
+  if (row) {
     document.getElementById('dl-label').textContent = names[os];
-    document.querySelector(`tr[data-os="${os}"]`)?.classList.add('mine');
+    row.classList.add('mine');
+    main.dataset.file = row.querySelector('a').dataset.file;
+    document.getElementById('dl-pick-os').textContent = picks[os];
+    document.getElementById('dl-pick').hidden = false;
+    showPick();
   }
-  const main = document.getElementById('dl-main');
-  if (os) { const a = document.querySelector(`tr[data-os="${os}"] a`); main.dataset.file = a.dataset.file; main.href = a.href; }
 
-  // Real file links and version from the latest GitHub release; the static links stay as a fallback.
+  // Real file links, sizes, version and date from the latest GitHub release; the static values stay as a fallback.
+  const mb = n => (n / 1e6).toFixed(1).replace('.', ',') + ' MB';
   fetch('https://api.github.com/repos/4cyber/NovaDesk/releases/latest')
     .then(r => r.ok ? r.json() : Promise.reject())
     .then(rel => {
       const find = end => (rel.assets || []).find(a => a.name.endsWith(end));
       document.querySelectorAll('a[data-file]').forEach(a => {
         const asset = find(a.dataset.file);
-        if (asset) { a.href = asset.browser_download_url; if (a !== main) a.textContent = asset.name; }
+        if (!asset) return;
+        a.href = asset.browser_download_url;
+        if (a !== main) a.textContent = asset.name;
+        const size = a.closest('tr')?.querySelector('.size');
+        if (size && asset.size) size.textContent = mb(asset.size);
       });
       if (rel.tag_name) document.getElementById('ver').textContent = 'Versione ' + rel.tag_name.replace(/^v/, '');
+      if (rel.published_at) document.getElementById('ver-date').textContent = new Date(rel.published_at).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' });
+      showPick();
     })
     .catch(() => {});
 
-  // The example card: ID and password roll into place like a counter; a new password every few seconds.
-  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const chars = 'abcdefghjkmnpqrstuvwxyz23456789', digits = '0123456789';
-  const roll = (el, text, pool, stagger) => {
-    if (still) { el.textContent = text; return; }
-    el.textContent = '';
-    [...text].forEach((ch, i) => {
-      const s = document.createElement('span');
-      if (ch === ' ') { s.textContent = ' '; el.append(s); return; }
-      s.className = 'roll spin'; el.append(s);
-      const until = performance.now() + 350 + i * stagger;
-      const tick = () => {
-        if (performance.now() >= until) { s.textContent = ch; s.classList.remove('spin'); return; }
-        s.textContent = pool[Math.floor(Math.random() * pool.length)];
-        setTimeout(tick, 45);
-      };
-      tick();
-    });
+  // Hero scene: the story plays once when it is on screen, then rests on its last frame.
+  // "Ferma" stops it, "Rivedi" plays it again; it pauses while scrolled away.
+  const scene = document.getElementById('scene'), btn = document.getElementById('replay'), fps = document.getElementById('fps');
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  let tick = null, started = false;
+  const stop = () => { scene.classList.remove('play', 'paused'); clearInterval(tick); tick = null; fps.textContent = '60'; btn.textContent = 'Rivedi'; };
+  const play = () => {
+    stop(); void scene.offsetWidth; scene.classList.add('play'); btn.textContent = 'Ferma'; started = true;
+    tick = setInterval(() => { if (!scene.classList.contains('paused')) fps.textContent = 56 + Math.floor(Math.random() * 5); }, 900);
   };
-  const id = document.getElementById('demo-id'), pw = document.getElementById('demo-pw');
-  const randPw = () => Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-  setTimeout(() => { roll(id, id.textContent, digits, 70); roll(pw, pw.textContent, chars, 60); }, 500);
-  if (!still) setInterval(() => roll(pw, randPw(), chars, 60), 6000);
-
-  // fps chip like the viewer's, and the numbers strip counting up once it is in view
-  const fps = document.getElementById('fps');
-  if (!still) setInterval(() => { fps.textContent = 56 + Math.floor(Math.random() * 5); }, 900);
-  const nums = document.querySelectorAll('.stats b[data-to]');
-  if (!still && 'IntersectionObserver' in window) {
-    const io = new IntersectionObserver(es => es.forEach(e => {
-      if (!e.isIntersecting) return; io.unobserve(e.target);
-      const to = +e.target.dataset.to; if (!to) return;
-      const t0 = performance.now();
-      const step = t => { const k = Math.min(1, (t - t0) / 1100); e.target.textContent = Math.round(to * (1 - Math.pow(1 - k, 3))); if (k < 1) requestAnimationFrame(step); };
-      requestAnimationFrame(step);
-    }), { threshold: .6 });
-    nums.forEach(n => io.observe(n));
-  }
+  btn.hidden = false;
+  btn.addEventListener('click', () => scene.classList.contains('play') ? stop() : play());
+  scene.querySelector('.toast').addEventListener('animationend', stop);
+  if (!('IntersectionObserver' in window)) { play(); return; }
+  new IntersectionObserver(([e]) => {
+    if (e.isIntersecting && !started) play();
+    scene.classList.toggle('paused', !e.isIntersecting);
+  }, { threshold: .35 }).observe(scene);
 })();
 </script>
 </body>
