@@ -27,6 +27,7 @@ interface SettingsView {
   allow_access_requests: boolean;
   confirm_every_connection: boolean;
   video_codec: boolean;
+  web_client: boolean;
 }
 
 /** Internet access (src-tauri/src/internet.rs). */
@@ -151,6 +152,7 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
           allowAccessRequests: patch.allow_access_requests,
           confirmEveryConnection: patch.confirm_every_connection,
           videoCodec: patch.video_codec,
+          webClient: patch.web_client,
         });
       }
     } catch (e) {
@@ -331,6 +333,13 @@ export const Settings: FC<SettingsProps> = ({ onClose, onToast, onUnattendedChan
                 description="Gli altri PC con NovaDesk nella stessa rete vedono questo computer (nome, ID e indirizzo, mai la password)."
               >
                 <Switch label="Visibile nella rete" checked={settings.lan_visible} onChange={v => update({ lan_visible: v })} />
+              </Row>
+              <Row
+                icon={<Globe size={18} />}
+                title="Client web nel browser"
+                description={`Da un telefono o un PC senza app ci si collega aprendo http://indirizzo:porta nel browser. La pagina arriva senza HTTPS: chi controlla la rete potrebbe modificarla e leggere la password scritta lì. Accendilo solo su reti di cui ti fidi; l'app NovaDesk non ha questo problema.`}
+              >
+                <Switch label="Client web nel browser" checked={settings.web_client} onChange={v => update({ web_client: v })} />
               </Row>
             </section>
 

@@ -44,6 +44,10 @@ pub struct Settings {
     /// Send the screen as H.264 video with Cisco's OpenH264, downloaded on first use
     /// (video.rs). Cisco's license asks that users can turn it off and on again.
     pub video_codec: bool,
+    /// Serve the browser client at `http://<IP>:7860` (WebApp.tsx). Off by default:
+    /// the page travels in plain HTTP, and someone in control of the network could
+    /// change it before it reaches the browser (SECURITY.md).
+    pub web_client: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +65,7 @@ impl Default for Settings {
             allow_access_requests: true,
             confirm_every_connection: false,
             video_codec: true,
+            web_client: false,
         }
     }
 }

@@ -31,6 +31,7 @@ export const CHANGELOG: ChangelogEntry[] = [
       'Chiudendo la finestra quando NovaDesk resta nella tray, anche la sessione remota si chiude: prima il PC remoto restava collegato senza che nessuno lo vedesse.',
       'Quando copi del testo sul PC remoto compare la conferma "Testo copiato dal PC remoto", e su Windows la copia riprova se gli appunti sono occupati da un altro programma.',
       'Richieste di accesso senza password più sicure: il codice da confrontare sui due schermi ha 6 cifre ed è costruito in modo che chi si mette in mezzo alla connessione non possa farlo coincidere (prima poteva provare chiavi finché i codici erano uguali). Servono entrambi i PC aggiornati alla 1.0.14: con le versioni precedenti ci si collega solo con la password.',
+      'Il client web nel browser (http://indirizzo:7860) è spento di default, perché la pagina arriva senza HTTPS: si accende in Impostazioni → Rete → Client web nel browser.',
       'L\'ID Internet lungo non è più nella colonna a sinistra: basta l\'ID a 9 cifre. Resta nelle Impostazioni, con link e QR, per i casi in cui serve.',
     ],
   },

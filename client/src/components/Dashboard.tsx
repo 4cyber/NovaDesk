@@ -188,6 +188,8 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const [recentDevices, setRecentDevices] = useState<SavedDevice[]>(loadDevices);
   const [controlledBy, setControlledBy] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** The browser client is on (Settings): only then the sidebar points to it. */
+  const [webClient, setWebClient] = useState(false);
   /** QR code of this PC for the phone app (SVG made by the app itself, see `connect_qr`). */
   const [connectQr, setConnectQr] = useState<string | null>(null);
   /** "Connetti" with no password typed nor saved: asked before connecting. */
@@ -251,10 +253,13 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
 
   useEffect(() => {
     if (!DESKTOP_APP) return;
-    invoke<{ unattended_enabled: boolean }>('get_settings')
-      .then(s => setUnattended(s.unattended_enabled))
+    invoke<{ unattended_enabled: boolean; web_client: boolean }>('get_settings')
+      .then(s => {
+        setUnattended(s.unattended_enabled);
+        setWebClient(s.web_client);
+      })
       .catch(() => {});
-  }, []);
+  }, [settingsOpen]);
 
   // Host config from the Tauri backend, or from the local HTTP API in a browser
   const fetchLocalServerConfig = async () => {
@@ -726,13 +731,13 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
             </div>
           )}
 
-          <div className="hint-card">
+          {(webClient || !DESKTOP_APP) && <div className="hint-card">
             <Smartphone size={16} />
             <span>
               Da smartphone o tablet apri <strong className="mono">http://{address}</strong> nel browser,
               senza installare nulla.
             </span>
-          </div>
+          </div>}
         </aside>}
 
         <main className="main">

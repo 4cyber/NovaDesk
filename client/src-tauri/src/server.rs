@@ -287,7 +287,9 @@ fn is_lan_host(host: &str) -> bool {
 /// and pages served on this machine. Any other web page is refused: otherwise a
 /// site opened in a browser on the LAN, or on this PC, could send access
 /// requests that look like they come from a known computer.
-fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
+/// `web_client`: the browser client is on, so its pages (served by this host, from
+/// another PC of the LAN) may connect too.
+fn is_allowed_ws_origin(headers: &HeaderMap, web_client: bool) -> bool {
     let header = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
     let Some(origin) = header(header::ORIGIN) else { return true };
     if is_app_origin(origin) {
@@ -295,7 +297,8 @@ fn is_allowed_ws_origin(headers: &HeaderMap) -> bool {
     }
     let Some(authority) = origin_authority(origin) else { return false };
     loopback_host(authority)
-        || (is_lan_host(authority)
+        || (web_client
+            && is_lan_host(authority)
             && header(header::HOST).is_some_and(|host| host.trim().eq_ignore_ascii_case(authority)))
 }
 
@@ -407,22 +410,44 @@ async fn security_headers(mut response: Response) -> Response {
     response
 }
 
+/// Browser client turned off (`Settings::web_client`): says where to turn it on.
+fn web_client_off() -> Response {
+    const OFF: &str = "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
+        <title>NovaDesk</title><body style=\"font-family:sans-serif;max-width:32em;margin:3em auto;padding:0 1em\">\
+        <h1>Client web spento</h1><p>Per collegarti da un browser, su questo PC apri NovaDesk → Impostazioni → \
+        <b>Client web nel browser</b>. Altrimenti usa l'app NovaDesk, che è più sicura.</p>";
+    (StatusCode::NOT_FOUND, Html(OFF)).into_response()
+}
+
+fn web_client_on(state: &AppState) -> bool {
+    state.settings.read().unwrap().web_client
+}
+
 // HTTP Handlers
-async fn handle_index() -> impl IntoResponse {
+async fn handle_index(State(state): State<Arc<AppState>>) -> Response {
     const HTML: &str = include_str!("../../../static/index.html");
-    Html(HTML)
+    if !web_client_on(&state) {
+        return web_client_off();
+    }
+    Html(HTML).into_response()
 }
 
 /// The session password is only shown to this machine: anyone else must type it.
 /// Browser client (built from client/src/WebApp.tsx with `npm run build:web`).
-async fn handle_web_js() -> impl IntoResponse {
+async fn handle_web_js(State(state): State<Arc<AppState>>) -> Response {
     const JS: &str = include_str!("../../../static/novadesk-web.js");
-    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], JS)
+    if !web_client_on(&state) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], JS).into_response()
 }
 
-async fn handle_web_css() -> impl IntoResponse {
+async fn handle_web_css(State(state): State<Arc<AppState>>) -> Response {
     const CSS: &str = include_str!("../../../static/novadesk-web.css");
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CSS)
+    if !web_client_on(&state) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CSS).into_response()
 }
 
 async fn handle_logo() -> impl IntoResponse {
@@ -490,7 +515,8 @@ async fn handle_ws(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if !is_allowed_ws_origin(&headers) {
+    let web_client = state.settings.read().unwrap().web_client;
+    if !is_allowed_ws_origin(&headers, web_client) {
         return StatusCode::FORBIDDEN.into_response();
     }
     ws.max_message_size(MAX_CLIENT_MESSAGE)
@@ -3275,23 +3301,27 @@ mod tests {
             h
         };
         // Native viewers and Node send no Origin; the apps' webviews
-        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", None)));
-        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("tauri://localhost"))));
-        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://tauri.localhost"))));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", None), true));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("tauri://localhost")), true));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://tauri.localhost")), true));
         // Browser client served by this host, also by name; the dev server
-        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:7860"))));
-        assert!(is_allowed_ws_origin(&req("192.168.1.5:7860", Some("http://192.168.1.5:7860"))));
-        assert!(is_allowed_ws_origin(&req("[fd00::1]:7860", Some("http://[fd00::1]:7860"))));
-        assert!(is_allowed_ws_origin(&req("Ufficio.local:7860", Some("http://ufficio.local:7860"))));
-        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://localhost:1420"))));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:7860")), true));
+        assert!(is_allowed_ws_origin(&req("192.168.1.5:7860", Some("http://192.168.1.5:7860")), true));
+        assert!(is_allowed_ws_origin(&req("[fd00::1]:7860", Some("http://[fd00::1]:7860")), true));
+        assert!(is_allowed_ws_origin(&req("Ufficio.local:7860", Some("http://ufficio.local:7860")), true));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://localhost:1420")), true));
         // DNS rebinding (matching Host and Origin on a public domain)
-        assert!(!is_allowed_ws_origin(&req("attacker.com:7860", Some("http://attacker.com:7860"))));
-        assert!(!is_allowed_ws_origin(&req(".local:7860", Some("http://.local:7860"))));
+        assert!(!is_allowed_ws_origin(&req("attacker.com:7860", Some("http://attacker.com:7860")), true));
+        assert!(!is_allowed_ws_origin(&req(".local:7860", Some("http://.local:7860")), true));
         // Any other site, and opaque origins
-        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("https://evil.example"))));
-        assert!(!is_allowed_ws_origin(&req("127.0.0.1:7860", Some("http://evil.example"))));
-        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:8080"))));
-        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("null"))));
+        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("https://evil.example")), true));
+        assert!(!is_allowed_ws_origin(&req("127.0.0.1:7860", Some("http://evil.example")), true));
+        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:8080")), true));
+        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("null")), true));
+        // Browser client off: its pages from the LAN are refused, the app and this PC are not
+        assert!(!is_allowed_ws_origin(&req("192.168.1.20:7860", Some("http://192.168.1.20:7860")), false));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", Some("tauri://localhost")), false));
+        assert!(is_allowed_ws_origin(&req("192.168.1.20:7860", None), false));
     }
 
     #[test]

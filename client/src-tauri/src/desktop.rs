@@ -82,6 +82,7 @@ struct SettingsView {
     allow_access_requests: bool,
     confirm_every_connection: bool,
     video_codec: bool,
+    web_client: bool,
 }
 
 /// Whether the tray icon exists (needs AppIndicator support on Linux).
@@ -101,6 +102,7 @@ fn get_settings(app: AppHandle, state: State<Arc<AppState>>, tray: State<TrayAva
         allow_access_requests: s.allow_access_requests,
         confirm_every_connection: s.confirm_every_connection,
         video_codec: s.video_codec,
+        web_client: s.web_client,
     }
 }
 
@@ -180,6 +182,7 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // one optional field per setting, as the dialog sends them
 fn update_settings(
     state: State<Arc<AppState>>,
     start_minimized: Option<bool>,
@@ -188,6 +191,7 @@ fn update_settings(
     allow_access_requests: Option<bool>,
     confirm_every_connection: Option<bool>,
     video_codec: Option<bool>,
+    web_client: Option<bool>,
 ) -> Result<(), String> {
     if let Some(v) = video_codec {
         crate::video::set_enabled(v);
@@ -213,6 +217,9 @@ fn update_settings(
     }
     if let Some(v) = video_codec {
         s.video_codec = v;
+    }
+    if let Some(v) = web_client {
+        s.web_client = v;
     }
     s.save()
 }
