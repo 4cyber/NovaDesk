@@ -9,6 +9,7 @@ con un ID di 9 cifre e una password. Senza server del progetto, senza limiti di 
 
 [![Release](https://github.com/4cyber/NovaDesk/actions/workflows/release.yml/badge.svg)](https://github.com/4cyber/NovaDesk/actions/workflows/release.yml)
 [![Ultima versione](https://img.shields.io/github/v/release/4cyber/NovaDesk?label=versione)](https://github.com/4cyber/NovaDesk/releases/latest)
+[![Download](https://img.shields.io/github/downloads/4cyber/NovaDesk/total?label=download&color=brightgreen)](https://github.com/4cyber/NovaDesk/releases)
 [![Licenza GPL-3.0](https://img.shields.io/badge/licenza-GPL--3.0--or--later-blue)](LICENSE)
 ![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?logo=linux&logoColor=black)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
