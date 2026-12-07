@@ -693,7 +693,13 @@ fn video_failed(failures: &mut u32, settings: &StreamSettings, error: &str) {
 }
 
 /// Share of the video bitrate left at each step of `LINK_STEPS`.
-const VIDEO_STEPS: [f32; LINK_STEPS.len()] = [1.0, 0.6, 0.4, 0.25, 0.15];
+/// The lowest is ~0.8 Mbit/s for "Alta": measured on 7/12 a phone hotspot through n0's
+/// relay carried ~110 KB/s, below the 1.3 Mbit/s (~160 KB/s) the lowest step used to be.
+const VIDEO_STEPS: [f32; LINK_STEPS.len()] = [1.0, 0.55, 0.3, 0.17, 0.09];
+/// A queue that stays above `BUSY_FRAME_MS` this long also makes the picture lighter,
+/// not only single frames slower than `SLOW_FRAME`: between the two the window stayed
+/// small with the bitrate unchanged, and the stream crawled (~17 fps over a relay).
+const QUEUED_LIGHTER_AFTER: Duration = Duration::from_secs(1);
 
 /// Target of the H.264 stream (kbit/s) for a profile at a step of the link. "Alta"
 /// (quality 85, full size) gets 8.5 Mbit/s, the lowest step of "Auto" ~1.3 (~160 KB/s,
@@ -729,6 +735,8 @@ struct LinkState {
     /// The last change was towards a heavier picture.
     got_heavier: bool,
     good_since: Option<Instant>,
+    /// Since when the queue has stayed above `BUSY_FRAME_MS`.
+    busy_since: Option<Instant>,
     heavier_after: Duration,
 }
 
@@ -743,6 +751,7 @@ impl LinkState {
             changed: now,
             got_heavier: false,
             good_since: None,
+            busy_since: None,
             heavier_after: HEAVIER_AFTER,
         }
     }
@@ -757,6 +766,16 @@ impl LinkState {
         }
         self.base_ms.0 = self.base_ms.0.min(ms);
         let base = self.base_ms.0.min(self.base_ms.1);
+        if self.queue_ms() > BUSY_FRAME_MS {
+            let since = *self.busy_since.get_or_insert(now);
+            if now.duration_since(since) >= QUEUED_LIGHTER_AFTER {
+                self.busy_since = Some(now);
+                self.lighter(now);
+                return;
+            }
+        } else {
+            self.busy_since = None;
+        }
         if ms - base > SLOW_FRAME.as_secs_f32() * 1000.0 {
             self.lighter(now);
         } else if self.queue_ms() < FAST_FRAME_MS {
@@ -794,12 +813,16 @@ impl LinkState {
     }
 
     /// Frames that may travel at once, at most `max`.
+    /// Video (small frames, `max` above `MAX_IN_FLIGHT`) narrows in two steps, to half
+    /// and then to two: dropping straight from 12 to 2 frames at once held a relay at
+    /// ~6-10 fps whenever its queue briefly passed `BUSY_FRAME_MS`.
     fn window(&self, max: usize) -> usize {
         let queue = self.queue_ms();
+        let video = max > MAX_IN_FLIGHT;
         if queue > BUSY_FRAME_MS * 2.0 {
-            1
+            if video { 2 } else { 1 }
         } else if queue > BUSY_FRAME_MS {
-            2.min(max)
+            if video { (max / 2).max(2) } else { 2.min(max) }
         } else {
             max
         }
@@ -3221,6 +3244,31 @@ mod tests {
         assert_eq!(link.heavier_after, HEAVIER_AFTER * 2);
     }
 
+    /// A queue between `BUSY_FRAME_MS` and `SLOW_FRAME` that lasts: lighter step by step,
+    /// and the video window narrows only halfway at first.
+    #[test]
+    fn lasting_queue_makes_the_picture_lighter() {
+        let start = Instant::now();
+        let mut link = LinkState::new(start);
+        let ms = Duration::from_millis;
+        for i in 0..100 {
+            link.record(ms(220), start + ms(i * 50));
+        }
+        assert_eq!(link.step, 0);
+        // 180 ms of queue: never a single frame past SLOW_FRAME
+        let mut now = start + ms(5000);
+        for _ in 0..12 {
+            now += ms(50);
+            link.record(ms(400), now);
+        }
+        assert_eq!(link.window(VIDEO_IN_FLIGHT), VIDEO_IN_FLIGHT / 2);
+        for _ in 0..60 {
+            now += ms(50);
+            link.record(ms(400), now);
+        }
+        assert!(link.step >= 2, "lighter after a lasting queue, step {}", link.step);
+    }
+
     #[test]
     fn long_round_trip_is_not_a_queue() {
         let start = Instant::now();
@@ -3238,7 +3286,7 @@ mod tests {
             now += ms(300);
             link.record(ms(900), now);
         }
-        assert_eq!(link.window(VIDEO_IN_FLIGHT), 1);
+        assert_eq!(link.window(VIDEO_IN_FLIGHT), 2);
         assert!(link.step > 0);
     }
 

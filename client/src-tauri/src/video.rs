@@ -88,11 +88,15 @@ pub struct VideoEncoder {
     bitrate_kbps: u32,
     key_wanted: bool,
     started: Instant,
+    /// The running encoder was already asked to use several threads (`enable_threads`).
+    threads_set: bool,
+    /// Threads (and slices) per picture.
+    threads: u16,
 }
 
 impl VideoEncoder {
     pub fn new(bitrate_kbps: u32) -> Self {
-        Self { encoder: None, yuv: None, bitrate_kbps: bitrate_kbps.max(100), key_wanted: true, started: Instant::now() }
+        Self { encoder: None, yuv: None, bitrate_kbps: bitrate_kbps.max(100), key_wanted: true, started: Instant::now(), threads_set: false, threads: encoder_threads() }
     }
 
     pub fn bitrate_kbps(&self) -> u32 {
@@ -109,8 +113,12 @@ impl VideoEncoder {
         }
         let raising = kbps > self.bitrate_kbps;
         self.bitrate_kbps = kbps;
+        // With several slices OpenH264 takes a lower target on the fly but ignores a
+        // higher one (measured: frames stayed as small as at the lowest target). Raises
+        // come only after the link did well for a while: a new encoder, with a key frame
+        let multi_slice = self.threads_set && self.threads >= 2;
         if let Some(encoder) = &mut self.encoder
-            && !apply_bitrate(encoder, kbps, raising)
+            && ((raising && multi_slice) || !apply_bitrate(encoder, kbps, raising))
         {
             self.encoder = None;
         }
@@ -156,13 +164,24 @@ impl VideoEncoder {
             Some(encoder) => encoder,
             slot => {
                 self.key_wanted = true;
+                self.threads_set = false;
                 slot.insert(new_encoder(self.bitrate_kbps)?)
             }
         };
+        let at = Timestamp::from_millis(self.started.elapsed().as_millis() as u64);
+        // The wrapper sets the encoder up at its first frame, with one slice on one
+        // thread. That first frame is only to set it up: thrown away, then OpenH264 is
+        // switched to several slices and threads and starts over, and the frame is
+        // encoded again (as a key frame) for the viewer. Once per encoder
+        if !std::mem::replace(&mut self.threads_set, true) && self.threads >= 2 {
+            encoder.encode_at(&*yuv, at).map_err(|e| format!("Codifica H.264 non riuscita: {}", e))?;
+            enable_threads(encoder, self.threads);
+            // Whatever happened, the viewer never saw that frame: nothing may refer to it
+            self.key_wanted = true;
+        }
         if std::mem::take(&mut self.key_wanted) {
             encoder.force_intra_frame();
         }
-        let at = Timestamp::from_millis(self.started.elapsed().as_millis() as u64);
         let stream = encoder.encode_at(&*yuv, at).map_err(|e| format!("Codifica H.264 non riuscita: {}", e))?;
         let key = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
         Ok(VideoFrame { key, width: w, height: h, data: stream.to_vec() })
@@ -320,6 +339,36 @@ fn apply_bitrate(encoder: &mut Encoder, kbps: u32, raising: bool) -> bool {
     })
 }
 
+/// Threads (and slices) for one encoder: up to 4, leaving cores to capture, the other
+/// encoder and the rest of the PC. With 1 slice OpenH264 encodes on one thread only,
+/// which held a 1080p frame to ~15 ms and larger screens to more than a frame's time.
+fn encoder_threads() -> u16 {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cores / 2).clamp(1, 4) as u16
+}
+
+/// Splits each picture into `threads` slices encoded in parallel. OpenH264 starts over
+/// with the new setting (`WelsEncoderParamAdjust`: a thread count change resets it).
+fn enable_threads(encoder: &mut Encoder, threads: u16) -> bool {
+    use openh264_sys2::{ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SEncParamExt, SM_FIXEDSLCNUM_SLICE};
+    if threads < 2 {
+        return false;
+    }
+    // SAFETY: plain C struct, filled in by GetOption (it copies the encoder's own
+    // parameters) and read back by SetOption; the encoder is initialized (it encoded)
+    unsafe {
+        let mut params: SEncParamExt = std::mem::zeroed();
+        let api = encoder.raw_api();
+        if api.get_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&raw mut params).cast()) != 0 {
+            return false;
+        }
+        params.iMultipleThreadIdc = threads;
+        params.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
+        params.sSpatialLayers[0].sSliceArgument.uiSliceNum = threads as u32;
+        api.set_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&raw mut params).cast()) == 0
+    }
+}
+
 fn new_encoder(bitrate_kbps: u32) -> Result<Encoder, String> {
     let path = LIBRARY.get().ok_or("codec H.264 non ancora scaricato")?;
     let api = OpenH264API::from_blob_path(path).map_err(|e| format!("Codec H.264 non caricabile: {}", e))?;
@@ -329,6 +378,10 @@ fn new_encoder(bitrate_kbps: u32) -> Result<Encoder, String> {
         .bitrate(BitRate::from_bps(bitrate_kbps * 1000))
         .max_frame_rate(FrameRate::from_hz(PLANNED_FPS))
         .complexity(Complexity::Low)
+        // Key frames only when asked for (first frame, the viewer lost track): its scene
+        // change detection sent one every ~2 s on moving content, each many times a P
+        // frame, and they took most of a 110 KB/s relay (measured 7/12)
+        .scene_change_detect(false)
         // Every frame must come out: the viewer acknowledges each one
         .skip_frames(false)
         // How `read_rgba8`/`read_bgra8` turn RGB into YUV (BT.601, limited range), so the
@@ -376,6 +429,47 @@ mod tests {
         out
     }
 
+    /// Time per frame of scrolling at 1080p and 1440p, one thread against several, and
+    /// the stream still decodes. By hand: `cargo test --release --lib encode_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn encode_speed() {
+        if !ready() {
+            return;
+        }
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440)] {
+            let frames: Vec<Vec<u8>> = (0..30).map(|i| picture(w, h, i * 7)).collect();
+            for threads in [false, true] {
+                let mut enc = VideoEncoder::new(8000);
+                if !threads {
+                    enc.threads = 1;
+                }
+                let first = enc.encode(&frames[0], w, h, Pixels::Rgba).unwrap();
+                assert!(first.key);
+                let started = Instant::now();
+                let mut bytes = 0;
+                let mut decoder = openh264::decoder::Decoder::with_api_config(
+                    OpenH264API::from_blob_path(LIBRARY.get().unwrap()).unwrap(),
+                    openh264::decoder::DecoderConfig::new(),
+                ).unwrap();
+                assert!(decoder.decode(&first.data).is_ok());
+                let mut encode_time = Duration::ZERO;
+                for f in &frames[1..] {
+                    let t = Instant::now();
+                    let out = enc.encode(f, w, h, Pixels::Rgba).unwrap();
+                    encode_time += t.elapsed();
+                    bytes += out.data.len();
+                    decoder.decode(&out.data).expect("il flusso con più slice si decodifica");
+                }
+                println!(
+                    "{}x{} {}: {:.1} ms per frame, {} KB in 29 frame (totale {:?})",
+                    w, h, if threads { format!("{} thread", encoder_threads()) } else { "1 thread".into() },
+                    encode_time.as_secs_f64() * 1000.0 / 29.0, bytes / 1024, started.elapsed()
+                );
+            }
+        }
+    }
+
     #[test]
     fn key_frames_first_on_request_and_after_bitrate_change() {
         if !ready() {
@@ -420,7 +514,15 @@ mod tests {
         assert!(enc.encode(&picture(w, h, 0), w, h, Pixels::Rgba).unwrap().key);
         let high = scrolled_bytes(&mut enc, 2000, 1, 30);
         let low = scrolled_bytes(&mut enc, 200, 31, 30);
-        let again = scrolled_bytes(&mut enc, 4000, 61, 30);
+        // A raise starts a new encoder when it uses several slices (`set_bitrate`)
+        let multi = enc.threads >= 2;
+        let again = if multi {
+            enc.set_bitrate(4000);
+            assert!(enc.encode(&picture(w, h, 61 * 6), w, h, Pixels::Rgba).unwrap().key);
+            scrolled_bytes(&mut enc, 4000, 62, 30)
+        } else {
+            scrolled_bytes(&mut enc, 4000, 61, 30)
+        };
         assert!(low * 2 < high, "lower target, smaller frames: {low} vs {high}");
         assert!(again > low * 2, "raised again above the first target: {again} vs {low}");
         // A new size still starts with a key frame, at the target set last
