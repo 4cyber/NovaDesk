@@ -213,6 +213,7 @@ Dettagli nei messaggi di commit (16/11 e 21/11).
 - **Autore dell'app**: `bundle.publisher`/`copyright` = "Andrea Belli - 4cyber" (prima Windows mostrava "novadesk", ricavato dall'identifier); `authors` nei due `Cargo.toml`. Da verificare dopo la build: Editore in "App installate", proprietà dell'exe, Maintainer del .deb.
 - **Home**: nelle schede dei dispositivi la riga principale è l'ID NovaDesk, sotto nome e indirizzo (i salvati senza ID restano col nome).
 - **Android, crash del lettore QR** (1.0.14): R8 toglieva i costruttori vuoti dei `ComponentRegistrar` di ML Kit, creati via reflection; `BarcodeScanning.getClient()` riceveva null. Regole `-keep` in `gen/android/app/proguard-rules.pro`. Provato su Pixel 10 Pro XL (Android 17) con APK release locale: scansione e collegamento ok.
+- **Dependabot**: `cookie` 0.18.2 → 0.18.3 (GHSA-8wcq-xq25-7fhm; la feature dei cookie privati non era comunque attiva). `glib` 0.18 (GHSA-wrw7-89jp-8q8g) non aggiornabile finché Tauri usa GTK3: `VariantStrIter` non è usato da nessuna dipendenza né dal nostro codice.
 
 ### ✅ Versione 1.0.12 (11/11/2026, su `beta`)
 Dalle prove dell'11/11 con la 1.0.11 (per il resto tutto bene, Internet molto più veloce e utilizzabile).
