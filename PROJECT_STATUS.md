@@ -212,6 +212,7 @@ Dettagli nei messaggi di commit (16/11 e 21/11).
 ### ✅ Fatto il 9/12/2026 (su `beta`)
 - **Autore dell'app**: `bundle.publisher`/`copyright` = "Andrea Belli - 4cyber" (prima Windows mostrava "novadesk", ricavato dall'identifier); `authors` nei due `Cargo.toml`. Da verificare dopo la build: Editore in "App installate", proprietà dell'exe, Maintainer del .deb.
 - **Home**: nelle schede dei dispositivi la riga principale è l'ID NovaDesk, sotto nome e indirizzo (i salvati senza ID restano col nome).
+- **Android, crash del lettore QR** (1.0.14): R8 toglieva i costruttori vuoti dei `ComponentRegistrar` di ML Kit, creati via reflection; `BarcodeScanning.getClient()` riceveva null. Regole `-keep` in `gen/android/app/proguard-rules.pro`. Provato su Pixel 10 Pro XL (Android 17) con APK release locale: scansione e collegamento ok.
 
 ### ✅ Versione 1.0.12 (11/11/2026, su `beta`)
 Dalle prove dell'11/11 con la 1.0.11 (per il resto tutto bene, Internet molto più veloce e utilizzabile).

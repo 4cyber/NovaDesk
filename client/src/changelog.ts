@@ -15,6 +15,7 @@ export const CHANGELOG: ChangelogEntry[] = [
     items: [
       'Nella schermata principale ogni dispositivo mostra in grande il suo ID NovaDesk, con il nome e l\'indirizzo sotto. I PC salvati prima che NovaDesk conoscesse il loro ID restano col nome.',
       'L\'editore dell\'app è "Andrea Belli - 4cyber": lo vedi in Windows tra le app installate e nelle proprietà del programma (prima compariva "novadesk").',
+      'Android: il pulsante "QR" non chiude più l\'app. Il lettore si apre, inquadra il codice nella colonna a sinistra di NovaDesk sul PC e si collega da solo.',
     ],
   },
   {
