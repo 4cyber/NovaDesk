@@ -10,6 +10,14 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.0.15',
+    date: '2026-12-09',
+    items: [
+      'Nella schermata principale ogni dispositivo mostra in grande il suo ID NovaDesk, con il nome e l\'indirizzo sotto. I PC salvati prima che NovaDesk conoscesse il loro ID restano col nome.',
+      'L\'editore dell\'app è "Andrea Belli - 4cyber": lo vedi in Windows tra le app installate e nelle proprietà del programma (prima compariva "novadesk").',
+    ],
+  },
+  {
     version: '1.0.14',
     date: '2026-12-07',
     items: [
