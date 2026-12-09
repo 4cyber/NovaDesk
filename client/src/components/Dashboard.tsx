@@ -633,6 +633,11 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                 if (e.key === 'Escape') setEditingId(null);
               }}
             />
+          ) : device.deviceId ? (
+            <>
+              <div className="device-id">{formatId(device.deviceId)}</div>
+              <div className="device-subname">{device.name}</div>
+            </>
           ) : (
             <div className="device-name">{device.name}</div>
           )}
@@ -873,7 +878,8 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
                             <Monitor size={20} />
                           </div>
                           <div className="device-text">
-                            <div className="device-name">{device.name}</div>
+                            <div className="device-id">{formatId(device.id)}</div>
+                            <div className="device-subname">{device.name}</div>
                             <div className="device-addr">{device.host}:{device.port}</div>
                           </div>
                         </div>

@@ -4,3 +4,4 @@ Lavoro fatto ma non ancora committato. Ogni push su `main` compila e pubblica un
 
 Per ogni voce: cosa cambia, file toccati, come è stato verificato e cosa resta da provare.
 
+

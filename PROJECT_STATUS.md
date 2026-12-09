@@ -209,6 +209,10 @@ Dettagli nei messaggi di commit (16/11 e 21/11).
 - **Installer Windows**: il servizio sopravvive all'aggiornamento a mano ("disinstalla prima").
 - **Da provare dal vivo** (lunedì 23/11): viewer vero Windows e Android sul video H.264 (a schermo fermo un carattere digitato deve comparire subito), collegamento con le 9 cifre da un'altra rete, rubrica dopo un cambio di IP, servizio dopo un aggiornamento a mano, "Nella tua rete" sul telefono.
 
+### ✅ Fatto il 9/12/2026 (su `beta`)
+- **Autore dell'app**: `bundle.publisher`/`copyright` = "Andrea Belli - 4cyber" (prima Windows mostrava "novadesk", ricavato dall'identifier); `authors` nei due `Cargo.toml`. Da verificare dopo la build: Editore in "App installate", proprietà dell'exe, Maintainer del .deb.
+- **Home**: nelle schede dei dispositivi la riga principale è l'ID NovaDesk, sotto nome e indirizzo (i salvati senza ID restano col nome).
+
 ### ✅ Versione 1.0.12 (11/11/2026, su `beta`)
 Dalle prove dell'11/11 con la 1.0.11 (per il resto tutto bene, Internet molto più veloce e utilizzabile).
 - **Qualità via Internet troppo bassa anche in "Alta"**: l'host abbassava qualità *e* scala di tutta l'immagine a gradini (`LINK_STEPS`, fino a ×0,45 e ×0,42) qualunque profilo fosse scelto. Ora il viewer chiede `set_quality { stretch: true }` e l'host tiene l'immagine al profilo scelto: solo i cambiamenti oltre il 10% dello schermo (`LIGHT_SHARE`) vanno più leggeri, come zone più piccole che il viewer allarga sopra la sua immagine (`RawFrame::encode_light`, `pack_stretched`, messaggio cifrato `KIND_STRETCH = 4`); i cambiamenti piccoli restano nitidi. Quando per 400 ms (`REFINE_AFTER`) non si muove più nulla di grande, la zona rimasta leggera viene rimandata nitida dal fotogramma che il viewer ha già (`encode_area`). I profili scelti a mano scendono al massimo di 2 gradini (`MANUAL_STEPS`).

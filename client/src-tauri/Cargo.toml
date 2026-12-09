@@ -1,8 +1,8 @@
 [package]
 name = "client"
 version = "1.0.0"
-description = "A Tauri App"
-authors = ["4cyber"]
+description = "NovaDesk: remote desktop"
+authors = ["Andrea Belli - 4cyber"]
 license = "GPL-3.0-or-later"
 edition = "2024"
 

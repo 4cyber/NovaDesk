@@ -519,6 +519,22 @@ button {
   white-space: nowrap;
 }
 
+/* NovaDesk ID: the main label of a device, its name below */
+.device-id {
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.device-subname {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .device-addr {
   font-family: var(--mono);
   font-size: 12.5px;

@@ -2,6 +2,7 @@
 name = "novadesk-service"
 version = "1.0.0"
 description = "NovaDesk system service (Windows): lets the app see and control protected desktops"
+authors = ["Andrea Belli - 4cyber"]
 edition = "2024"
 license = "GPL-3.0-or-later"
 

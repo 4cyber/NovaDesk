@@ -45,6 +45,8 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Andrea Belli - 4cyber",
+    "copyright": "© 2026 Andrea Belli - 4cyber · GPL-3.0-or-later",
     "targets": "all",
     "icon": [
       "icons/32x32.png",
