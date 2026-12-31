@@ -14,7 +14,7 @@ export const CHANGELOG: ChangelogEntry[] = [
     date: '2026-12-31',
     items: [
       'Android: durante la sessione lo schermo del telefono resta acceso e l\'immagine occupa tutto il display. Le barre di sistema tornano per un attimo strisciando dal bordo.',
-      'Telefono, qualità "Auto": il PC manda l\'immagine alla misura del display invece che sempre intera. Meno dati e meno lavoro per il telefono, soprattutto con schermi 2K e 4K.',
+      'Telefono nella stessa rete del PC, qualità "Auto": il PC manda l\'immagine alla misura del display invece che sempre intera. Meno dati e meno lavoro per il telefono, soprattutto con schermi 2K e 4K.',
       'Telefono: tieni premuto e trascina per spostare finestre e selezionare testo. Tenere premuto e lasciare resta il click destro.',
       'Telefono, modalità trackpad: il puntatore segue anche i movimenti lenti del dito, che prima andavano persi.',
       'Telefono: la barra della sessione è più compatta, si nasconde da sola dopo un tocco e quando lavori sullo schermo remoto. Pulsanti più grandi in tutta l\'app.',

@@ -201,7 +201,9 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
    *  in a 1080 px wide one was sent, decrypted and decoded whole, then shrunk. */
   const fitScale = () => {
     const m = monitorRef.current;
-    if (!PHONE || !m || m.width <= 0 || m.height <= 0) return 1;
+    // Over the Internet the host already lowers the scale to suit the link, starting from
+    // the one asked for: both together would leave text a quarter of its size
+    if (!PHONE || port === INTERNET_PORT || !m || m.width <= 0 || m.height <= 0) return 1;
     // The keyboard takes half of the screen for a moment: not worth another picture size
     if (wantKeyboardRef.current) return sentScaleRef.current;
     const width = Math.min(window.innerWidth, window.innerHeight * m.width / m.height) * window.devicePixelRatio;

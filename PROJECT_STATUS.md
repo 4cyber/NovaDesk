@@ -211,11 +211,11 @@ Dettagli nei messaggi di commit (16/11 e 21/11).
 
 ### ✅ Versione 1.0.16 (31/12/2026, su `beta`)
 Dettagli nei messaggi di commit del 31/12.
-- **Android**: `androidApp.ts` e `MainActivity.ViewerBridge` (schermo acceso, barre nascoste, sfondo nero, lucchetto multicast rilasciato durante la sessione), tasto Indietro, scala di "Auto" adattata al display (`fitScale`, da 0,6 a 1), tocco tenuto + trascinamento, trackpad a pixel interi con resto, barra compatta che si nasconde. "Scarica" tolto nell'app Android: la WebView scarta i download della pagina.
+- **Android**: `androidApp.ts` e `MainActivity.ViewerBridge` (schermo acceso, barre nascoste, sfondo nero, lucchetto multicast rilasciato durante la sessione), tasto Indietro, scala di "Auto" adattata al display (`fitScale`, da 0,6 a 1, solo in rete locale: via Internet scala già l'host), tocco tenuto + trascinamento, trackpad a pixel interi con resto, barra compatta che si nasconde. "Scarica" tolto nell'app Android: la WebView scarta i download della pagina.
 - **Immagine da ridisegnare**: il viewer rimanda `set_quality` (ogni host risponde con un'immagine intera) a canvas ripristinato, JPEG non decodificato o telefono di nuovo in primo piano.
 - **Monitor cambiati durante la sessione**: `watch_monitors` ogni secondo, due letture uguali prima di ripartire; messaggio `monitor` con il nuovo elenco (i viewer vecchi leggono solo l'indice).
 - **CI Windows**: i passi giravano in PowerShell, che guarda solo l'ultimo comando: il clippy del servizio falliva senza che si vedesse. Ora bash.
-- **Verificato**: clippy Linux e Windows (app e servizio), test Rust e di protocollo, interfaccia in Chromium con tocco emulato, cambio di risoluzione con un host in Xephyr.
+- **Verificato**: clippy Linux e Windows (app e servizio), test Rust e di protocollo, interfaccia in Chromium con tocco emulato, cambio di risoluzione con un host in Xephyr (puntatore esatto, con la 1.0.15 finiva altrove), compatibilità con la 1.0.15 pubblicata nei due versi (test di protocollo).
 - **Da provare dal vivo**: tutto Android su telefono vero (ponte nativo, tasto Indietro, rotazione, fluidità), host Windows e GNOME Wayland con risoluzione o monitor cambiati.
 
 ### ✅ Fatto il 9/12/2026 (su `beta`)
