@@ -10,6 +10,26 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.0.16',
+    date: '2026-12-31',
+    items: [
+      'Android: durante la sessione lo schermo del telefono resta acceso e l\'immagine occupa tutto il display. Le barre di sistema tornano per un attimo strisciando dal bordo.',
+      'Telefono, qualità "Auto": il PC manda l\'immagine alla misura del display invece che sempre intera. Meno dati e meno lavoro per il telefono, soprattutto con schermi 2K e 4K.',
+      'Telefono: tieni premuto e trascina per spostare finestre e selezionare testo. Tenere premuto e lasciare resta il click destro.',
+      'Telefono, modalità trackpad: il puntatore segue anche i movimenti lenti del dito, che prima andavano persi.',
+      'Telefono: la barra della sessione è più compatta, si nasconde da sola dopo un tocco e quando lavori sullo schermo remoto. Pulsanti più grandi in tutta l\'app.',
+      'Android: il tasto Indietro chiude menu, file e finestre aperte. Nella sessione va premuto due volte per disconnettersi.',
+      'Android: nella schermata principale i PC salvati vengono prima del modulo di connessione.',
+      'Android: tolto il pulsante "Scarica" nel trasferimento file. Diceva "completato" ma sul telefono non salvava niente. Inviare file dal telefono funziona come prima.',
+      'Se l\'immagine si rovina o diventa nera (telefono tornato in primo piano, driver video riavviato) NovaDesk ne chiede subito una nuova.',
+      'Se sul PC remoto cambia la risoluzione, o si collega o scollega un monitor, la sessione si adegua da sola e il mouse resta preciso. Serve il PC remoto aggiornato.',
+      'Tasti e pulsanti del mouse non restano più premuti sul PC remoto quando la sessione cade o la finestra perde il focus durante un trascinamento.',
+      'Impostazioni più robuste: se il file si rovina, NovaDesk riparte dalla copia precedente.',
+      'Trasferimento file: errori di scrittura e disco pieno vengono segnalati invece di risultare "completato", e le cartelle molto grandi si inviano senza bloccarsi.',
+      'Vari rafforzamenti di sicurezza nell\'accesso, nella rubrica e nel trasferimento file. Consigliato aggiornare tutti i PC.',
+    ],
+  },
+  {
     version: '1.0.15',
     date: '2026-12-09',
     items: [

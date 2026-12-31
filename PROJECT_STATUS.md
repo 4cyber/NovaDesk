@@ -209,6 +209,15 @@ Dettagli nei messaggi di commit (16/11 e 21/11).
 - **Installer Windows**: il servizio sopravvive all'aggiornamento a mano ("disinstalla prima").
 - **Da provare dal vivo** (lunedì 23/11): viewer vero Windows e Android sul video H.264 (a schermo fermo un carattere digitato deve comparire subito), collegamento con le 9 cifre da un'altra rete, rubrica dopo un cambio di IP, servizio dopo un aggiornamento a mano, "Nella tua rete" sul telefono.
 
+### ✅ Versione 1.0.16 (31/12/2026, su `beta`)
+Dettagli nei messaggi di commit del 31/12.
+- **Android**: `androidApp.ts` e `MainActivity.ViewerBridge` (schermo acceso, barre nascoste, sfondo nero, lucchetto multicast rilasciato durante la sessione), tasto Indietro, scala di "Auto" adattata al display (`fitScale`, da 0,6 a 1), tocco tenuto + trascinamento, trackpad a pixel interi con resto, barra compatta che si nasconde. "Scarica" tolto nell'app Android: la WebView scarta i download della pagina.
+- **Immagine da ridisegnare**: il viewer rimanda `set_quality` (ogni host risponde con un'immagine intera) a canvas ripristinato, JPEG non decodificato o telefono di nuovo in primo piano.
+- **Monitor cambiati durante la sessione**: `watch_monitors` ogni secondo, due letture uguali prima di ripartire; messaggio `monitor` con il nuovo elenco (i viewer vecchi leggono solo l'indice).
+- **CI Windows**: i passi giravano in PowerShell, che guarda solo l'ultimo comando: il clippy del servizio falliva senza che si vedesse. Ora bash.
+- **Verificato**: clippy Linux e Windows (app e servizio), test Rust e di protocollo, interfaccia in Chromium con tocco emulato, cambio di risoluzione con un host in Xephyr.
+- **Da provare dal vivo**: tutto Android su telefono vero (ponte nativo, tasto Indietro, rotazione, fluidità), host Windows e GNOME Wayland con risoluzione o monitor cambiati.
+
 ### ✅ Fatto il 9/12/2026 (su `beta`)
 - **Autore dell'app**: `bundle.publisher`/`copyright` = "Andrea Belli - 4cyber" (prima Windows mostrava "novadesk", ricavato dall'identifier); `authors` nei due `Cargo.toml`. Da verificare dopo la build: Editore in "App installate", proprietà dell'exe, Maintainer del .deb.
 - **Home**: nelle schede dei dispositivi la riga principale è l'ID NovaDesk, sotto nome e indirizzo (i salvati senza ID restano col nome).
