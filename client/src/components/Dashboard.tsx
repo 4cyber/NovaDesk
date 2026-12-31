@@ -411,10 +411,18 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
     onToast(`${name} salvato in rubrica`, 'success');
   };
 
+  /** The last PC chosen: a search that ends after another one was picked, or after a
+   *  session opened, connects to nothing. */
+  const attemptRef = useRef(0);
+  useEffect(() => () => {
+    attemptRef.current++;
+  }, []);
+
   /** Uses the typed password, or the fixed one remembered for this device. With neither,
    *  the password is asked first: "Chiedi accesso" (someone over there accepts) is a choice
    *  in that dialog, no longer what an empty field silently meant. */
   const connectTo = async (host: string, port: number, filesOnly = false, name?: string, password: string | null = null) => {
+    const attempt = ++attemptRef.current;
     const lan = lanDevices.find(d => d.host === host && d.port === port);
     const saved = recentDevices.find(d => d.id === `${host}:${port}`);
     // A password written by hand, or none on purpose ("Chiedi di accettare"), wins
@@ -441,14 +449,17 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
     // Its Internet ID (announced over the LAN) is only for when the address does not
     // answer: discovery alone missed PCs that were there, and they went the slow way.
     if (IN_TAURI && (saved?.internetId || saved?.deviceId) && port !== INTERNET_PORT && !lan && !(await lanReachable(host, port))) {
+      if (attempt !== attemptRef.current) return;
       // Its NovaDesk ID leads to its current Internet ID even if it was never saved
       const internetId = saved.internetId ?? await invoke<string>('resolve_short_id', { id: saved.deviceId }).catch(() => null);
+      if (attempt !== attemptRef.current) return;
       if (internetId && (saved.internetId || trustedPointer(saved.deviceId!, internetId))) {
         onToast('Non risponde nella rete locale: collegamento via Internet', 'info');
         onConnect(internetId, INTERNET_PORT, password, credential, { host, port }, filesOnly);
         return;
       }
     }
+    if (attempt !== attemptRef.current) return;
     onConnect(host, port, password, credential, undefined, filesOnly);
   };
 
@@ -529,10 +540,11 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
     }
     if (resolvingRef.current) return;
     resolvingRef.current = true;
+    const attempt = ++attemptRef.current;
     onToast(`Cerco ${id.replace(/-/g, ' ')} via Internet…`, 'info');
     try {
       const internetId = await invoke<string>('resolve_short_id', { id });
-      if (!trustedPointer(id, internetId)) return;
+      if (attempt !== attemptRef.current || !trustedPointer(id, internetId)) return;
       connectTo(internetId, INTERNET_PORT, filesOnly, `PC ${id.replace(/-/g, ' ')}`);
     } catch (e) {
       onToast(String(e), 'warning');

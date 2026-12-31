@@ -15,7 +15,16 @@ use crate::server::{AppState, HostConfig, create_initial_state, start_server, ge
 
 #[tauri::command]
 fn get_host_config(state: State<Arc<AppState>>) -> HostConfig {
-    state.config.read().unwrap().clone()
+    current_config(&state)
+}
+
+/// The host's configuration with the address it has now: it changes with the network,
+/// and at login the app starts before the Wi-Fi is up.
+fn current_config(state: &AppState) -> HostConfig {
+    let ip = crate::server::get_local_ip();
+    let mut config = state.config.write().unwrap();
+    config.host_ip = ip;
+    config.clone()
 }
 
 /// Local clipboard text, for the viewer's shared clipboard.
@@ -285,7 +294,7 @@ async fn internet_qr(state: State<'_, Arc<AppState>>) -> Result<String, String> 
 async fn connect_qr(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     let internet_id = state.internet.lock().await.as_ref().and_then(|h| h.status().id);
     let link = {
-        let cfg = state.config.read().unwrap();
+        let cfg = current_config(&state);
         crate::internet::connect_link(&cfg.device_id, &format!("{}:{}", cfg.host_ip, cfg.port), internet_id.as_deref(), &cfg.password)
     };
     crate::internet::text_qr_svg(&link)
@@ -364,8 +373,12 @@ async fn set_unattended_password(state: State<'_, Arc<AppState>>, password: Opti
     })
     .await
     .map_err(|e| e.to_string())??;
-    updated.save()?;
-    *state.settings.write().unwrap() = updated;
+    // Only the password: other settings may have changed meanwhile
+    let mut settings = state.settings.write().unwrap();
+    let mut merged = settings.clone();
+    merged.take_password_from(updated);
+    merged.save()?;
+    *settings = merged;
     Ok(())
 }
 
@@ -406,7 +419,7 @@ async fn check_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Resu
 /// Only on request: restarting by itself would cut off a remote session in progress.
 #[tauri::command]
 async fn install_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<(), String> {
-    let update = pending.0.lock().unwrap().take().ok_or("Nessun aggiornamento da installare")?;
+    let update = pending.0.lock().unwrap().clone().ok_or("Nessun aggiornamento da installare")?;
     update
         .download_and_install(|_, _| {}, || {})
         .await

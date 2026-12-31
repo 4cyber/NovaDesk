@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import './App.css';
 import { Dashboard } from './components/Dashboard';
@@ -43,6 +43,10 @@ export function App() {
     }, 3500);
   }, []);
 
+  /** Grows with every connection started or closed: a slow one that answers afterwards
+   *  must not replace the session opened meanwhile. */
+  const attemptRef = useRef(0);
+
   const handleStartConnect = async (
     host: string,
     port: number,
@@ -58,11 +62,14 @@ export function App() {
     // On phones the keyboard is still up after typing the password: closed before the
     // remote screen opens, so the page is not resized under it while it starts
     (document.activeElement as HTMLElement | null)?.blur?.();
+    const attempt = ++attemptRef.current;
     let socketUrl: string | undefined;
     if (port === INTERNET_PORT) {
       try {
         socketUrl = await internetSocketUrl(host);
+        if (attempt !== attemptRef.current) return;
       } catch {
+        if (attempt !== attemptRef.current) return;
         if (record && addressFailed) {
           setActiveSession(null);
           showToast(`Impossibile connettersi a ${record.host}. Verifica l'indirizzo e che NovaDesk sia aperto.`, 'warning');
@@ -83,6 +90,7 @@ export function App() {
   /** PC whose saved password no longer works: asked again on the dashboard. */
   const [askPassword, setAskPassword] = useState<{ host: string; port: number; filesOnly: boolean } | null>(null);
   const handleDisconnect = useCallback(() => {
+    attemptRef.current++;
     setActiveSession(null);
   }, []);
 
@@ -90,9 +98,9 @@ export function App() {
   // with it, so the other PC is not left connected to a window nobody sees
   useEffect(() => {
     if (!DESKTOP_APP) return;
-    const unlisten = listen('hidden-to-tray', () => setActiveSession(null));
+    const unlisten = listen('hidden-to-tray', handleDisconnect);
     return () => void unlisten.then(f => f());
-  }, []);
+  }, [handleDisconnect]);
 
   return (
     <>

@@ -11,7 +11,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -427,6 +427,61 @@ test('download: solo i file richiesti e ciò che contengono', async () => {
   ]) {
     assert.deepEqual(await attempt(list), { status: 'error', calls: [] });
   }
+});
+
+test('molte sottocartelle in blocchi, lettura fallita annullata, chiusura senza attese appese', async () => {
+  const s = await connect(PASSWORD);
+  const dir = join(root, 'tante');
+  mkdirSync(dir);
+  const dirs = Array.from({ length: 1200 }, (_, i) => `d/${String(i).padStart(5, '0')}`);
+  const many = await s.transfers.upload('cartelle', { dirs, files: [] }, dir);
+  assert.equal(many.status, 'done', many.error);
+  assert.ok(existsSync(join(dir, 'd', '01199')));
+  // The local file goes away half-way: nothing is left on the host
+  const broken = await s.transfers.upload('rotto', {
+    dirs: [],
+    files: [{ rel: 'rotto.bin', size: 200_000, read: async (o, l) => {
+      if (o > 0) throw new Error('disco staccato');
+      return new Uint8Array(l);
+    } }],
+  }, dir);
+  assert.equal(broken.status, 'error');
+  assert.match(broken.error ?? '', /disco staccato/);
+  await s.transfers.list(dir);
+  assert.deepEqual(readdirSync(dir), ['d']);
+  // Session closed during an upload: it ends instead of reading on
+  let reads = 0;
+  const cut = s.transfers.upload('tagliato', {
+    dirs: [],
+    files: [{ rel: 'grande.bin', size: 1e9, read: async (_o, l) => {
+      if (++reads === 3) s.transfers.dispose();
+      return new Uint8Array(l);
+    } }],
+  }, dir);
+  assert.equal((await cut).status, 'error');
+  assert.ok(reads < 5);
+  s.ws.close();
+  await s.closed;
+});
+
+test('download: se il disco si riempie il file parziale viene scartato', async () => {
+  let id = 0;
+  const client = new TransferClient({ sendJson: (m: any) => { if (m.type === 'download_start') id = m.id; } } as any, () => 0);
+  const ends: boolean[] = [];
+  const done = client.download('prova', ['/x/a'], {
+    mkdirs: async () => {},
+    begin: async () => {},
+    write: async () => { throw new Error('disco pieno'); },
+    end: async ok => void ends.push(ok),
+  });
+  client.handleJson({ type: 'download_list', id, files: [{ rel: 'a', size: 4 }], dirs: [], total: 4 });
+  client.handleJson({ type: 'download_file', id, index: 0 });
+  client.handleFile(id, new Uint8Array(4));
+  client.handleJson({ type: 'download_end', id });
+  const t = await done;
+  assert.equal(t.status, 'error');
+  assert.match(t.error ?? '', /disco pieno/);
+  assert.deepEqual(ends, [false]);
 });
 
 test('blocco input e oscuramento: risposta chiara dove non sono supportati', async t => {

@@ -350,9 +350,11 @@ pub fn collect(paths: &[PathBuf]) -> Result<(Vec<(String, PathBuf, u64)>, Vec<St
                 let name = child.file_name().to_string_lossy().into_owned();
                 stack.push((format!("{}/{}", rel, name), child.path(), false));
             }
-        } else {
+        } else if meta.is_file() {
             files.push((rel, path, meta.len()));
         }
+        // Anything else (pipes, sockets, devices) has no content to send: opening a pipe
+        // would block the transfer for good
     }
     Ok((files, dirs))
 }

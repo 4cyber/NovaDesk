@@ -35,20 +35,31 @@ function usePane(backend: Backend) {
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
 
+  // Folder shown now, and the last one asked for: an answer that comes late is dropped
+  const currentRef = useRef<string | null>(null);
+  const askedRef = useRef(0);
   const open = useCallback(async (path: string | null) => {
+    const asked = ++askedRef.current;
     setLoading(true);
     try {
-      setListing(await backend.list(path));
+      const next = await backend.list(path);
+      if (asked !== askedRef.current) return;
+      currentRef.current = next.path;
+      setListing(next);
       setError(null);
       setSelected([]);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (asked === askedRef.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (asked === askedRef.current) setLoading(false);
     }
   }, [backend]);
+  /** Shows what a transfer changed in `path`, unless another folder is open by now. */
+  const reload = useCallback((path: string) => {
+    if (currentRef.current === path) void open(path);
+  }, [open]);
 
-  return { backend, listing, error, loading, selected, setSelected, open };
+  return { backend, listing, error, loading, selected, setSelected, open, reload };
 }
 
 type PaneState = ReturnType<typeof usePane>;
@@ -285,7 +296,7 @@ export const FileManager: FC<FileManagerProps> = ({ client, hasLocal, onClose, o
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e), 'warning');
     }
-    void remote.open(dir);
+    remote.reload(dir);
   };
 
   const receive = async () => {
@@ -295,7 +306,7 @@ export const FileManager: FC<FileManagerProps> = ({ client, hasLocal, onClose, o
       const dir = local.listing?.path;
       if (!dir) return;
       report(await client.download(describe(paths), paths, localSink(dir)), 'Ricezione completata');
-      void local.open(dir);
+      local.reload(dir);
     } else {
       report(await client.download(describe(paths), paths, browserSink()), 'Download completato');
     }
@@ -305,7 +316,7 @@ export const FileManager: FC<FileManagerProps> = ({ client, hasLocal, onClose, o
     const dir = remote.listing?.path;
     if (!dir || files.length + dirs.length === 0) return;
     report(await client.upload(label, filesSource(files, dirs), dir), 'Caricamento completato');
-    void remote.open(dir);
+    remote.reload(dir);
   };
 
   const pick = (e: ChangeEvent<HTMLInputElement>) => {

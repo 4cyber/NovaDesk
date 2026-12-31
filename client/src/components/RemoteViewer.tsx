@@ -311,6 +311,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const pendingMoveRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const pendingRelRef = useRef({ dx: 0, dy: 0 });
   const lastMoveAtRef = useRef(-Infinity);
+  /** Mouse buttons pressed on the host and not released yet. */
+  const heldButtonsRef = useRef(new Set<number>());
   const lastRelAtRef = useRef(-Infinity);
   const moveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -976,14 +978,29 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const handleMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     if (fromTouch(e)) return;
+    heldButtonsRef.current.add(e.button);
     sendWithMoves({ type: 'mouse_down', button: e.button });
   };
 
-  const handleMouseUp = (e: MouseEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    if (fromTouch(e)) return;
-    sendWithMoves({ type: 'mouse_up', button: e.button });
+  /** A drag stays on the canvas: the toolbar under the pointer does not take it over. */
+  const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch { /* pointer already gone */ }
   };
+
+  // Released anywhere, also outside the picture or the window: a release that never
+  // reaches the host leaves the button pressed over there
+  useEffect(() => {
+    const release = (e: globalThis.MouseEvent) => {
+      if (!heldButtonsRef.current.delete(e.button)) return;
+      e.preventDefault();
+      sendWithMoves({ type: 'mouse_up', button: e.button });
+    };
+    window.addEventListener('mouseup', release, true);
+    return () => window.removeEventListener('mouseup', release, true);
+  }, [sendWithMoves]);
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>) => {
     if (e.deltaX === 0 && e.deltaY === 0) return;
@@ -1161,6 +1178,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     const releaseAll = () => {
       for (const id of [...pressed.keys()].reverse()) release(id);
       ctrlHeldRef.current = false;
+      for (const button of heldButtonsRef.current) sendWs({ type: 'mouse_up', button });
+      heldButtonsRef.current.clear();
       // Hosts before 1.0.10 ignore it: the key_up messages above are enough for them
       sendWs({ type: 'release_keys' });
     };
@@ -1227,9 +1246,11 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       // A key pressed before the file manager opened is still released over there
       if (filesOpenRef.current && !pressed.has(idOf(e))) return;
       // Ctrl+V is sent as a whole once its files are on the remote PC
-      if (DESKTOP_APP && e.key.toLowerCase() === 'v' && (e.ctrlKey || e.metaKey || pasteRef.current)) return;
+      const held = pressed.get(idOf(e));
+      if (DESKTOP_APP && !held && e.key.toLowerCase() === 'v' && (e.ctrlKey || e.metaKey || pasteRef.current)) return;
       pressed.delete(idOf(e));
-      sendWs({ type: 'key_up', code: e.code, key: e.key });
+      // As it was pressed: the character changes if Shift was let go first
+      sendWs({ type: 'key_up', code: e.code, key: held?.key ?? e.key });
       dropStaleModifiers(e);
     };
 
@@ -1500,7 +1521,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           onPointerMove={HAS_POINTER_EVENTS ? handlePointerMove : undefined}
           onMouseMove={HAS_POINTER_EVENTS ? undefined : handleMouseMove}
           onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
+          onPointerDown={HAS_POINTER_EVENTS ? handlePointerDown : undefined}
           onWheel={handleWheel}
           onContextMenu={(e) => e.preventDefault()}
           onTouchStart={handleTouchStart}

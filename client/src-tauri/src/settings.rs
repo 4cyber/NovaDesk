@@ -61,6 +61,10 @@ pub struct Settings {
     unreadable_password: Option<String>,
     #[serde(skip)]
     unreadable_internet: Option<String>,
+    /// The file is there but could not be read (locked, no permission): never written
+    /// over, or the ID, the fixed password and the Internet key in it would be lost.
+    #[serde(skip)]
+    file_unreadable: bool,
 }
 
 impl Default for Settings {
@@ -82,6 +86,7 @@ impl Default for Settings {
             files_only_read_only: false,
             unreadable_password: None,
             unreadable_internet: None,
+            file_unreadable: false,
         }
     }
 }
@@ -175,13 +180,7 @@ mod sealed {
 impl Settings {
     pub fn load() -> Self {
         let Some(path) = settings_path() else { return Self::default() };
-        let mut settings: Self = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                eprintln!("⚠️ [NovaDesk] Impostazioni non valide in {} ({}), uso i valori predefiniti", path.display(), e);
-                Self::default()
-            }),
-            Err(_) => return Self::default(),
-        };
+        let mut settings = Self::read_file(&path);
         let reseal = settings.open_secrets();
         if settings.secrets_unreadable() {
             eprintln!("⚠️ [NovaDesk] Password fissa o chiave Internet illeggibili in {}: conservate come sono", path.display());
@@ -191,6 +190,42 @@ impl Settings {
             eprintln!("⚠️ [NovaDesk] Impostazioni non risalvate: {}", e);
         }
         settings
+    }
+
+    /// The settings in `path`. A damaged file is set aside (`.corrotto`) and the copy
+    /// `save` keeps next to it (`.bak`) takes its place.
+    fn read_file(path: &std::path::Path) -> Self {
+        let mut attempts = 0;
+        let read = loop {
+            match std::fs::read(path) {
+                // An antivirus or a backup may hold the file for a moment
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound && attempts < 5 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                other => break other,
+            }
+        };
+        let problem = match read {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(settings) => return settings,
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                eprintln!("⚠️ [NovaDesk] Impostazioni illeggibili in {} ({}): non verranno sovrascritte", path.display(), e);
+                return Self { file_unreadable: true, ..Self::default() };
+            }
+        };
+        let _ = std::fs::rename(path, path.with_extension("json.corrotto"));
+        let backup = std::fs::read(path.with_extension("json.bak")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        eprintln!(
+            "⚠️ [NovaDesk] Impostazioni non valide in {} ({}): {}",
+            path.display(),
+            problem,
+            if backup.is_some() { "ripresa l'ultima copia" } else { "uso i valori predefiniti" }
+        );
+        backup.unwrap_or_default()
     }
 
     /// Opens the sealed secrets as read from the file. True if some were still in clear
@@ -236,11 +271,24 @@ impl Settings {
 
     /// Writes the file atomically, readable only by the user (it holds a password hash).
     pub fn save(&self) -> Result<(), String> {
-        let path = settings_path().ok_or("cartella di configurazione non trovata")?;
+        self.save_to(&settings_path().ok_or("cartella di configurazione non trovata")?)
+    }
+
+    fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        if self.file_unreadable {
+            return Err(format!("il file {} non si legge: riavvia NovaDesk e riprova", path.display()));
+        }
         let dir = path.parent().ok_or("percorso impostazioni non valido")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(&self.stored()).map_err(|e| e.to_string())?;
+        Self::write_file(path, &text)?;
+        // The same content, never an older one: a removed password must not come back
+        Self::write_file(&path.with_extension("json.bak"), &text)
+    }
+
+    /// Replaces `path` as a whole: after a power cut there is the old file or the new one.
+    fn write_file(path: &std::path::Path, text: &str) -> Result<(), String> {
+        let tmp = path.with_extension("json.tmp");
         {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
@@ -252,8 +300,9 @@ impl Settings {
             use std::io::Write;
             let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
             f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
         }
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
     }
 
     pub fn unattended_enabled(&self) -> bool {
@@ -282,11 +331,37 @@ impl Settings {
         };
         Ok(())
     }
+
+    /// The fixed password (set, changed or removed) of `other`, nothing else.
+    pub fn take_password_from(&mut self, other: Self) {
+        self.unattended_password_hash = other.unattended_password_hash;
+        self.unattended_password_strong = other.unattended_password_strong;
+        self.unreadable_password = other.unreadable_password;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_file_does_not_lose_the_settings() {
+        let dir = std::env::temp_dir().join(format!("novadesk-settings-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        assert!(Settings::read_file(&path).device_id.is_none());
+        let saved = Settings { device_id: Some("111-222-333".into()), ..Settings::default() };
+        saved.save_to(&path).unwrap();
+        // Emptied by a power cut
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(Settings::read_file(&path).device_id.as_deref(), Some("111-222-333"));
+        assert!(dir.join("settings.json.corrotto").exists());
+        // There but not readable (here: a folder in its place): not replaced
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let settings = Settings::read_file(&path);
+        assert!(settings.file_unreadable && settings.save_to(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn unattended_password_roundtrip() {

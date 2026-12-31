@@ -12,6 +12,8 @@ export const CHUNK_SIZE = 64 * 1024;
  *  local proxy empties the WebSocket into the QUIC stream at once, so a smaller value
  *  would not shorten the queue there. */
 const MAX_BUFFERED = 2 * 1024 * 1024;
+/** Folders created with one message. */
+const MKDIRS_BLOCK = 500;
 
 export interface FsEntry {
   name: string;
@@ -93,6 +95,7 @@ export class TransferClient {
   private downloads = new Map<number, ActiveDownload>();
   private cancelled = new Set<number>();
   private listeners = new Set<(t: Transfer[]) => void>();
+  private disposed = false;
 
   constructor(private channel: SecureChannel, private bufferedAmount: () => number) {}
 
@@ -128,6 +131,7 @@ export class TransferClient {
 
   /** Session over: whatever is still running is lost. */
   dispose() {
+    this.disposed = true;
     for (const t of this.transfers) {
       if (t.status === 'running') {
         t.status = 'error';
@@ -135,10 +139,12 @@ export class TransferClient {
       }
     }
     for (const d of this.downloads.values()) {
-      d.queue.then(() => (d.open ? d.sink.end(false) : undefined)).catch(() => {});
+      d.queue.catch(() => {}).then(() => (d.open ? d.sink.end(false) : undefined)).catch(() => {});
       d.resolve();
     }
     this.downloads.clear();
+    // Whoever waits for an answer of the host stops: `upload` leaves its loop
+    for (const w of this.waiters.splice(0)) w.resolve({ type: 'fs_error', error: 'Connessione chiusa' });
     this.changed();
     this.listeners.clear();
   }
@@ -158,6 +164,7 @@ export class TransferClient {
   }
 
   private async request(msg: object): Promise<any> {
+    if (this.disposed) throw new Error('Connessione chiusa');
     const req = this.nextId++;
     const reply = this.wait(m => m.req === req);
     this.channel.sendJson({ ...msg, req });
@@ -208,18 +215,31 @@ export class TransferClient {
     t.files = source.files.length;
     this.changed();
     try {
-      if (source.dirs.length) await this.request({ type: 'fs_mkdirs', dir, rels: source.dirs });
+      // In blocks: the host closes the connection on a message over 2 MiB
+      for (let i = 0; i < source.dirs.length; i += MKDIRS_BLOCK) {
+        if (this.cancelled.has(t.id)) break;
+        await this.request({ type: 'fs_mkdirs', dir, rels: source.dirs.slice(i, i + MKDIRS_BLOCK) });
+      }
       for (const file of source.files) {
         if (this.cancelled.has(t.id)) break;
         const fid = this.nextId++;
         this.channel.sendJson({ type: 'upload_start', id: fid, dir, name: file.rel, size: file.size });
         const result = this.wait(m => (m.type === 'upload_done' || m.type === 'upload_error') && m.id === fid);
         let failed: string | null = null;
-        result.then(r => { if (r.type === 'upload_error') failed = r.error; });
+        result.then(r => { if (r.type !== 'upload_done') failed = String(r.error); });
         for (let offset = 0; offset < file.size && !failed; offset += CHUNK_SIZE) {
           if (this.cancelled.has(t.id)) break;
-          while (this.bufferedAmount() > MAX_BUFFERED) await new Promise(r => setTimeout(r, 20));
-          const data = await file.read(offset, Math.min(CHUNK_SIZE, file.size - offset));
+          // `bufferedAmount` never goes back to 0 once the socket is closed
+          while (!this.disposed && this.bufferedAmount() > MAX_BUFFERED) await new Promise(r => setTimeout(r, 20));
+          if (this.disposed) break;
+          let data: Uint8Array;
+          try {
+            data = await file.read(offset, Math.min(CHUNK_SIZE, file.size - offset));
+          } catch (e) {
+            // The host drops the part it has
+            this.channel.sendJson({ type: 'upload_cancel', id: fid });
+            throw e;
+          }
           this.channel.sendFile(fid, data);
           t.done += data.length;
           this.changed();
@@ -230,7 +250,7 @@ export class TransferClient {
         }
         if (!failed) this.channel.sendJson({ type: 'upload_end', id: fid });
         const r = await result;
-        if (r.type === 'upload_error') throw new Error(`${file.rel}: ${r.error}`);
+        if (r.type !== 'upload_done') throw new Error(`${file.rel}: ${r.error}`);
       }
       t.status = this.cancelled.has(t.id) ? 'cancelled' : 'done';
     } catch (e) {
@@ -272,6 +292,8 @@ export class TransferClient {
           .then(() => d.sink.end(true, sha256))
           .catch(e => {
             d.errors.push(e instanceof Error ? e.message : String(e));
+            // A write that failed (disk full) skipped `end`: closes the file, drops the part
+            return d.sink.end(false).catch(() => {});
           });
       }
     };
@@ -326,11 +348,12 @@ export class TransferClient {
     this.downloads.delete(id);
     if (d.open) {
       d.open = false;
-      d.queue = d.queue.then(() => d.sink.end(false));
+      d.queue = d.queue.catch(() => {}).then(() => d.sink.end(false)).catch(() => {});
     }
     d.queue
       .then(() => {
-        d.transfer.status = status;
+        // Writes end after the host's last message: their errors are known only now
+        d.transfer.status = status === 'done' && d.errors.length ? 'error' : status;
         if (d.errors.length) d.transfer.error = d.errors.join('\n');
       })
       .catch(e => {

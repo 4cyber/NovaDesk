@@ -1699,9 +1699,10 @@ pub async fn handle_session(
     }
     // What the viewer sent is applied before its keys are released
     let _ = tokio::task::spawn_blocking(move || input.finish(Duration::from_secs(1))).await;
-    // A key held when the viewer left would stay pressed
-    if authenticated.load(Ordering::Relaxed) {
-        state.input.release_all_keys();
+    // A key or button held when the viewer left would stay pressed. A session for files
+    // only pressed nothing: what is held belongs to another viewer
+    if authenticated.load(Ordering::Relaxed) && !files_only {
+        state.input.release_all();
     }
     // Mouse, keyboard and screen back to whoever sits at the host
     let _ = input_block.take();
@@ -1835,7 +1836,7 @@ fn apply_input(state: &AppState, val: &serde_json::Value, geometry: ScreenGeomet
         "text_input" => input.text_input(str_field("text")),
         "special_key" => input.special_key(str_field("key")),
         // The viewer lost the focus: releases it could not see would never come
-        "release_keys" => input.release_all_keys(),
+        "release_keys" => input.release_all(),
         _ => {}
     }
 }
@@ -1888,6 +1889,48 @@ impl FineTimerResolution {
 impl Drop for FineTimerResolution {
     fn drop(&mut self) {
         unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
+/// GNOME's event sounds off while at least one session needs it, then back to what the
+/// user had, also when the streamer is aborted.
+#[cfg(target_os = "linux")]
+struct QuietSounds;
+
+/// Sessions keeping the sounds off, and whether they were on before.
+#[cfg(target_os = "linux")]
+static QUIET_SOUNDS: Mutex<(usize, bool)> = Mutex::new((0, false));
+
+#[cfg(target_os = "linux")]
+impl QuietSounds {
+    fn gsettings(args: &[&str]) -> Option<String> {
+        let mut cmd = std::process::Command::new("gsettings");
+        crate::screencast::use_host_environment(&mut cmd);
+        let out = cmd.arg(args[0]).args(["org.gnome.desktop.sound", "event-sounds"]).args(&args[1..]).output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn new() -> Self {
+        let mut quiet = QUIET_SOUNDS.lock().unwrap();
+        if quiet.0 == 0 {
+            quiet.1 = Self::gsettings(&["get"]).as_deref() == Some("true");
+            if quiet.1 {
+                Self::gsettings(&["set", "false"]);
+            }
+        }
+        quiet.0 += 1;
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for QuietSounds {
+    fn drop(&mut self) {
+        let mut quiet = QUIET_SOUNDS.lock().unwrap();
+        quiet.0 -= 1;
+        if quiet.0 == 0 && quiet.1 {
+            Self::gsettings(&["set", "true"]);
+        }
     }
 }
 
@@ -1998,11 +2041,10 @@ async fn run_streamer(
 
     // xcap's capture plays the screenshot sound on GNOME/X11
     #[cfg(target_os = "linux")]
-    if screencast.is_none() {
-        let mut cmd = std::process::Command::new("gsettings");
-        crate::screencast::use_host_environment(&mut cmd);
-        let _ = cmd.args(["set", "org.gnome.desktop.sound", "event-sounds", "false"]).output();
-    }
+    let _quiet = match screencast {
+        None => tokio::task::spawn_blocking(QuietSounds::new).await.ok(),
+        Some(_) => None,
+    };
 
     // The viewer sends its profile right after the login: the first picture waits for
     // it a little instead of going out at the default profile and again at its own
@@ -2212,10 +2254,6 @@ async fn run_streamer(
     if let Some((mut stream, stream_path)) = screencast {
         state.input.clear_linked_session(&stream_path);
         stream.stop().await;
-    } else {
-        let mut cmd = std::process::Command::new("gsettings");
-        crate::screencast::use_host_environment(&mut cmd);
-        let _ = cmd.args(["set", "org.gnome.desktop.sound", "event-sounds", "true"]).output();
     }
 
     println!("🛑 [NovaDesk Stream] Sessione video terminata.");

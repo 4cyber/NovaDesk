@@ -162,6 +162,8 @@ pub struct InputController {
     /// Keys the viewers hold down (`code`, `key`): released when a viewer leaves or
     /// loses the focus, or a modifier whose release got lost would stay pressed here.
     held_keys: Mutex<Vec<(String, String)>>,
+    /// Mouse buttons pressed by the viewers and not released yet.
+    held_buttons: Mutex<Vec<i64>>,
     last_abs_pos: Mutex<(i32, i32)>,
     /// Where the viewer last put the pointer, and when (`None`: moved by deltas).
     viewer_pointer: Mutex<Option<((i32, i32), Instant)>>,
@@ -218,6 +220,7 @@ impl InputController {
             uinput: Mutex::new(uinput),
             enigo: Mutex::new(enigo),
             held_keys: Mutex::new(Vec::new()),
+            held_buttons: Mutex::new(Vec::new()),
             last_abs_pos: Mutex::new((960, 540)),
             viewer_pointer: Mutex::new(None),
             wheel_accum: Mutex::new(WheelAccumulator::default()),
@@ -454,6 +457,13 @@ impl InputController {
     }
 
     fn button_event(&self, button: i64, direction: Direction) {
+        {
+            let mut held = self.held_buttons.lock().unwrap();
+            held.retain(|&b| b != button);
+            if direction == Direction::Press && (0..=4).contains(&button) {
+                held.push(button);
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             let key = Self::evdev_button(button);
@@ -589,6 +599,9 @@ impl InputController {
     }
 
     fn key_event(&self, code: &str, key: &str, pressed: bool) {
+        // Released as it was pressed: letting Shift go first turns `/` into `7`, and
+        // releasing `7` would leave `/` down
+        let mut pressed_as = None;
         {
             // Same key: same `code`, or same `key` on keyboards that send no code
             let same = |held: &(String, String)| if code.is_empty() { held.1 == key } else { held.0 == code };
@@ -597,16 +610,21 @@ impl InputController {
             match (pressed, at) {
                 (true, None) if held.len() < MAX_HELD_KEYS => held.push((code.to_string(), key.to_string())),
                 (false, Some(i)) => {
-                    held.swap_remove(i);
+                    pressed_as = Some(held.swap_remove(i));
                 }
                 _ => {}
             }
         }
+        let (code, key) = pressed_as.as_ref().map_or((code, key), |(c, k)| (c.as_str(), k.as_str()));
         self.inject_key(code, key, pressed);
     }
 
-    /// Releases every key the viewers still hold down.
-    pub fn release_all_keys(&self) {
+    /// Releases every key and mouse button the viewers still hold down.
+    pub fn release_all(&self) {
+        let buttons = std::mem::take(&mut *self.held_buttons.lock().unwrap());
+        for button in buttons {
+            self.mouse_up(button);
+        }
         let held = std::mem::take(&mut *self.held_keys.lock().unwrap());
         for (code, key) in held.iter().rev() {
             self.inject_key(code, key, false);
