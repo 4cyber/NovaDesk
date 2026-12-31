@@ -28,3 +28,7 @@
 -keep class com.google.mlkit.**.*Registrar {
   public <init>();
 }
+# Called by name from the page (androidApp.ts)
+-keepclassmembers class com.novadesk.app.MainActivity$ViewerBridge {
+  @android.webkit.JavascriptInterface <methods>;
+}

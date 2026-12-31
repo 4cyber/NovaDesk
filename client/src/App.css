@@ -245,14 +245,18 @@ button {
   transition: background 0.15s, color 0.15s;
 }
 
-.icon-btn:hover {
-  background: var(--surface-hover);
-  color: var(--text);
+@media (hover: hover) {
+  .icon-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
 }
 
-.icon-btn.danger:hover {
-  background: var(--danger-soft);
-  color: var(--danger);
+@media (hover: hover) {
+  .icon-btn.danger:hover {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
 }
 
 .icon-btn.done {
@@ -417,8 +421,10 @@ button {
   color: #fff;
 }
 
-.btn-primary:hover {
-  background: var(--accent-hover);
+@media (hover: hover) {
+  .btn-primary:hover {
+    background: var(--accent-hover);
+  }
 }
 
 .btn-secondary {
@@ -426,8 +432,10 @@ button {
   border-color: var(--border-strong);
 }
 
-.btn-secondary:hover {
-  background: var(--surface-hover);
+@media (hover: hover) {
+  .btn-secondary:hover {
+    background: var(--surface-hover);
+  }
 }
 
 .btn-sm {
@@ -480,9 +488,11 @@ button {
   transition: border-color 0.15s, background 0.15s;
 }
 
-.device-card:hover {
-  border-color: var(--border-strong);
-  background: var(--surface-2);
+@media (hover: hover) {
+  .device-card:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
 }
 
 .device-card.selected {
@@ -772,8 +782,10 @@ button {
   font-weight: 500;
 }
 
-.unattended-link:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  .unattended-link:hover {
+    text-decoration: underline;
+  }
 }
 
 .modal-backdrop {
@@ -995,9 +1007,11 @@ button {
   color: var(--danger);
 }
 
-.btn-danger:hover {
-  background: var(--danger);
-  color: #fff;
+@media (hover: hover) {
+  .btn-danger:hover {
+    background: var(--danger);
+    color: #fff;
+  }
 }
 
 .btn:disabled {
@@ -1029,16 +1043,19 @@ button {
 
 .toast {
   position: fixed;
-  left: 50%;
-  bottom: 24px;
-  transform: translateX(-50%);
+  /* Centered by its margins: `left: 50%` left it only half of a phone's width */
+  left: 16px;
+  right: 16px;
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  margin-inline: auto;
+  width: fit-content;
   z-index: 10000;
   display: flex;
   align-items: center;
   gap: 10px;
-  max-width: min(560px, calc(100vw - 32px));
+  max-width: 560px;
   padding: 10px 16px;
-  border-radius: 999px;
+  border-radius: 20px;
   background: #1f2430;
   color: #eef1f6;
   border: 1px solid #2e3543;
@@ -1048,13 +1065,13 @@ button {
   animation: toast-in 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.toast svg { flex-shrink: 0; }
 .toast.success svg { color: #3ad283; }
 .toast.warning svg { color: #ff6b77; }
 .toast.info svg { color: #8fadff; }
 
 @keyframes toast-in {
-  from { opacity: 0; transform: translate(-50%, 12px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
+  from { opacity: 0; transform: translateY(12px); }
 }
 
 /* ---------- Remote viewer (always dark) ---------- */
@@ -1116,10 +1133,10 @@ button {
   gap: 4px;
   padding: 5px;
   border-radius: 12px;
-  background: rgba(22, 25, 32, 0.92);
+  /* No blur: it was computed again at every frame of the stream below */
+  background: rgba(22, 25, 32, 0.96);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(12px);
   transform: translate(-50%, 0);
   transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.22s;
   white-space: nowrap;
@@ -1274,9 +1291,11 @@ button {
   transition: background 0.15s, color 0.15s;
 }
 
-.hud-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
+@media (hover: hover) {
+  .hud-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+  }
 }
 
 .hud-btn.active {
@@ -1322,8 +1341,10 @@ button {
   text-align: left;
 }
 
-.hud-menu-item:hover {
-  background: rgba(255, 255, 255, 0.08);
+@media (hover: hover) {
+  .hud-menu-item:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
 }
 
 .hud-menu-item kbd {
@@ -1332,9 +1353,11 @@ button {
   color: #8f98aa;
 }
 
-.hud-btn.danger:hover {
-  background: rgba(240, 82, 95, 0.2);
-  color: #fff;
+@media (hover: hover) {
+  .hud-btn.danger:hover {
+    background: rgba(240, 82, 95, 0.2);
+    color: #fff;
+  }
 }
 
 .segmented {
@@ -1701,8 +1724,10 @@ button {
   font-size: 13px;
 }
 
-.fm-row:hover {
-  background: var(--surface-hover);
+@media (hover: hover) {
+  .fm-row:hover {
+    background: var(--surface-hover);
+  }
 }
 
 .fm-row.selected {
@@ -2045,4 +2070,174 @@ button {
 .fm-head-host {
   color: var(--text-muted);
   font-weight: 400;
+}
+
+.fm-note {
+  align-self: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* ---------- Fingers: larger targets, feedback on touch ---------- */
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+html {
+  overscroll-behavior: none;
+}
+
+@media (pointer: coarse) {
+  .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .btn,
+  .input {
+    height: 48px;
+  }
+
+  .btn-sm {
+    height: 42px;
+  }
+
+  .btn,
+  .icon-btn,
+  .hud-btn,
+  .kb-fab {
+    transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.12s;
+  }
+
+  .btn:active,
+  .icon-btn:active,
+  .hud-btn:active,
+  .kb-fab:active {
+    transform: scale(0.95);
+  }
+
+  .device-card {
+    padding: 16px;
+  }
+
+  .device-card:active {
+    background: var(--surface-2);
+  }
+
+  /* Star, rename and remove far enough apart not to remove a PC by mistake */
+  .device-actions {
+    gap: 4px;
+  }
+
+  .device-actions .icon-btn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .device-card .device-text {
+    padding-right: 116px;
+  }
+
+  .device-connect {
+    gap: 8px;
+  }
+
+  .fm-row {
+    min-height: 48px;
+  }
+
+  .fm-places {
+    height: 44px;
+  }
+
+  .hud {
+    flex-wrap: wrap;
+    justify-content: center;
+    width: max-content;
+    max-width: calc(100% - 16px);
+    border-radius: 16px;
+  }
+
+  .hud-btn {
+    height: 42px;
+    min-width: 42px;
+  }
+
+  .segmented .hud-btn {
+    height: 38px;
+  }
+
+  .hud-menu {
+    max-height: calc(100dvh - 150px);
+    overflow-y: auto;
+  }
+
+  .hud-menu-item {
+    padding: 12px;
+  }
+}
+
+/* Phone app: the saved PCs are what it is opened for */
+.main-inner.saved-first .saved-section {
+  order: -1;
+}
+
+@media (max-width: 720px) {
+  .main-inner {
+    gap: 26px;
+  }
+
+  .app-shell {
+    height: auto;
+    min-height: 100%;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+
+  .fm-head-host {
+    display: block;
+    font-size: 12.5px;
+  }
+
+  .fm-head-host i {
+    display: none;
+  }
+
+  .connect-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .connect-buttons .btn {
+    padding: 0 14px;
+  }
+}
+
+/* Phones, both ways up: the toolbar in as few rows as possible */
+@media (pointer: coarse) and (max-width: 480px), (pointer: coarse) and (max-height: 480px) {
+  .hud .hud-host .mono,
+  .hud .hud-btn.danger span,
+  .hud .hud-sep {
+    display: none;
+  }
+
+  .hud-btn {
+    min-width: 38px;
+    padding: 0 6px;
+  }
+
+  .segmented .hud-btn {
+    padding: 0 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *:not(.spin) {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

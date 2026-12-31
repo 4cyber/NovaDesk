@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { onBack } from '../androidApp';
 import type { FC, FormEvent, MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
@@ -41,8 +42,12 @@ const PasswordPrompt: FC<{ target: PasswordPromptTarget; onCancel(): void; onCon
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onCancel(); };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onCancel]);
+    const offBack = onBack(onCancel);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      offBack();
+    };
+  }, []);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (password) onConnect(password);
@@ -64,6 +69,7 @@ const PasswordPrompt: FC<{ target: PasswordPromptTarget; onCancel(): void; onCon
               type="password"
               className="input"
               placeholder="Temporanea o fissa"
+              enterKeyHint="go"
               autoFocus
               autoComplete="off"
               value={password}
@@ -767,7 +773,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
         </aside>}
 
         <main className="main">
-          <div className="main-inner">
+          <div className={`main-inner${MOBILE_APP && savedDevices.length > 0 ? ' saved-first' : ''}`}>
             {DESKTOP_APP && <ActiveSessions onToast={onToast} onCount={setControlledBy} />}
             {updatedTo && (
               <div className="update-banner" role="status">
@@ -804,7 +810,9 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
 
             <section>
               <h1 className="page-title">Connetti a un computer</h1>
-              <p className="page-subtitle">Inserisci l'ID (o l'indirizzo) e la password mostrati su NovaDesk nell'altro PC.</p>
+              <p className="page-subtitle">{MOBILE_APP
+                ? 'Inquadra il QR sul PC, oppure scrivi ID e password.'
+                : "Inserisci l'ID (o l'indirizzo) e la password mostrati su NovaDesk nell'altro PC."}</p>
 
               <div className="connect-card">
                 <form className="connect-form" onSubmit={handleSubmitConnect}>
@@ -815,6 +823,8 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
                       className="input mono"
                       placeholder={IN_TAURI ? '213 483 503 o 192.168.1.50' : '192.168.1.50'}
                       autoComplete="off"
+                      autoCapitalize="off"
+                      enterKeyHint="next"
                       spellCheck={false}
                       value={targetHost}
                       onChange={(e) => setTargetHost(e.target.value)}
@@ -829,6 +839,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
                       type="password"
                       className="input"
                       placeholder="Temporanea o fissa"
+                      enterKeyHint="go"
                       value={targetPassword}
                       onChange={(e) => setTargetPassword(e.target.value)}
                     />
@@ -861,7 +872,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
                     </button>
                   </div>
                 </form>
-                <p className="connect-note">La porta predefinita è 7860: scrivi <span className="mono">indirizzo:porta</span> solo se è diversa.</p>
+                {!MOBILE_APP && <p className="connect-note">La porta predefinita è 7860: scrivi <span className="mono">indirizzo:porta</span> solo se è diversa.</p>}
               </div>
             </section>
 
@@ -927,7 +938,7 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword 
               </section>
             )}
 
-            <section>
+            <section className="saved-section">
               <div className="section-head">
                 <h2 className="section-title">
                   Rubrica

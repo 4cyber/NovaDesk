@@ -26,6 +26,7 @@ import { TransferClient, baseName, droppedFiles, filesSource, formatSize, joinPa
 import type { Transfer, UploadSource } from '../transfers';
 import { localSink, localSource } from '../localFiles';
 import { FileManager } from './FileManager';
+import { ANDROID_APP, onBack, setViewerMode } from '../androidApp';
 
 interface RemoteViewerProps {
   host: string;
@@ -69,10 +70,6 @@ const QUALITY: Record<Quality, { label: string; hint: string; scale: number; qua
   high: { label: 'Alta', hint: 'Sempre vicina alla qualità piena, anche a costo di meno fluidità sui collegamenti lenti', scale: 1.0, quality: 85, adaptive: false },
   balanced: { label: 'Bilanciata', hint: 'Immagine a tre quarti: meno banda e meno lavoro per il PC remoto', scale: 0.75, quality: 65, adaptive: false },
   fast: { label: 'Veloce', hint: 'Immagine a metà: la più leggera', scale: 0.5, quality: 45, adaptive: false },
-};
-const qualityMessage = (profile: Quality) => {
-  const { scale, quality, adaptive } = QUALITY[profile];
-  return { type: 'set_quality', scale, quality, adaptive };
 };
 /** A LAN address that does not answer within this is not there (a wrong network drops
  *  the packets and the socket would wait for a minute). */
@@ -126,7 +123,14 @@ const FINE_POINTER = typeof window !== 'undefined' && !!window.matchMedia?.('(po
 /** `KeyboardEvent.metaKey` follows the Win key (not on Linux desktops' WebKitGTK). */
 const META_STATE_RELIABLE = typeof navigator !== 'undefined'
   && (/Android/.test(navigator.userAgent) || !/Linux/.test(navigator.userAgent));
+/** Lowest scale of "Auto" on a phone: below it text gets too rough. */
+const MIN_FIT_SCALE = 0.6;
+/** Shortest time between two whole pictures asked again to the host. */
+const REDRAW_INTERVAL_MS = 1500;
 const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+
+/** Phone or tablet: the picture is small and fingers are the only pointer. */
+const PHONE = IS_TOUCH && !FINE_POINTER;
 
 /** Keys of the on-screen keyboard sent as key presses (text and Backspace go through the field). */
 /** A key as the host expects it: DOM `code` and `key`. */
@@ -190,6 +194,25 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   const [quality, setQuality] = useState<Quality>('auto');
   const qualityRef = useRef(quality);
   qualityRef.current = quality;
+  /** Screen being watched, in its own pixels (`null`: older host). */
+  const monitorRef = useRef<HostMonitor | null>(null);
+  const sentScaleRef = useRef(1);
+  /** "Auto" on a phone: no more pixels than its display has for the picture. A 4K screen
+   *  in a 1080 px wide one was sent, decrypted and decoded whole, then shrunk. */
+  const fitScale = () => {
+    const m = monitorRef.current;
+    if (!PHONE || !m || m.width <= 0 || m.height <= 0) return 1;
+    // The keyboard takes half of the screen for a moment: not worth another picture size
+    if (wantKeyboardRef.current) return sentScaleRef.current;
+    const width = Math.min(window.innerWidth, window.innerHeight * m.width / m.height) * window.devicePixelRatio;
+    return Math.min(1, Math.max(MIN_FIT_SCALE, Math.ceil(width / m.width * 20) / 20));
+  };
+  const qualityMessage = (profile: Quality) => {
+    const { quality, adaptive } = QUALITY[profile];
+    const scale = profile === 'auto' ? fitScale() : QUALITY[profile].scale;
+    sentScaleRef.current = scale;
+    return { type: 'set_quality', scale, quality, adaptive };
+  };
   /** Picked by hand: a relayed connection no longer lowers it. */
   const qualityChosenRef = useRef(false);
   /** Host's pointer drawn in the frames (it trails behind the local one). */
@@ -275,8 +298,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     isTwoFinger: boolean;
     twoFingerLastX: number;
     twoFingerLastY: number;
-    /** The right click of a held finger was sent: lifting it clicks nothing more. */
+    /** Held still long enough: lifting it is a right click, moving it a drag. */
     longPressed: boolean;
+    /** Left button down on the host while the finger moves. */
+    dragging: boolean;
     /** Last touch event: mouse events right after it are the browser's emulation. */
     lastTouch: number;
   }>({
@@ -290,6 +315,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     twoFingerLastX: 0,
     twoFingerLastY: 0,
     longPressed: false,
+    dragging: false,
     lastTouch: -Infinity,
   });
 
@@ -325,11 +351,15 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       lastMoveAtRef.current = move.t;
       pendingMoveRef.current = null;
     }
+    // Whole pixels, the rest waits for the next move: the host rounds every message, and
+    // a slow finger (less than half a pixel at a time) did not move the pointer at all
     const rel = pendingRelRef.current;
-    if (rel.dx !== 0 || rel.dy !== 0) {
-      sendWs({ type: 'mouse_move_relative', dx: rel.dx, dy: rel.dy });
+    const dx = Math.trunc(rel.dx);
+    const dy = Math.trunc(rel.dy);
+    if (dx !== 0 || dy !== 0) {
+      sendWs({ type: 'mouse_move_relative', dx, dy });
       lastRelAtRef.current = performance.now();
-      pendingRelRef.current = { dx: 0, dy: 0 };
+      pendingRelRef.current = { dx: rel.dx - dx, dy: rel.dy - dy };
     }
   }, [sendWs]);
 
@@ -430,6 +460,33 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     sendWs(qualityMessage(profile));
   };
 
+  // Phone turned, bars hidden, another screen picked: the size that fits changes
+  useEffect(() => {
+    if (!PHONE || phase !== 'live') return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const refit = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        // Every change costs a whole picture: only if there is one
+        if (qualityRef.current === 'auto' && fitScale() !== sentScaleRef.current) sendWs(qualityMessage('auto'));
+      }, 500);
+    };
+    monitorRef.current = monitors[monitorIndex] ?? null;
+    refit();
+    window.addEventListener('resize', refit);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('resize', refit);
+    };
+  }, [phase, monitors, monitorIndex]);
+
+  // Android: display on and full screen during the session
+  useEffect(() => {
+    if (phase !== 'live' || filesOnly) return;
+    setViewerMode(true);
+    return () => setViewerMode(false);
+  }, [phase, filesOnly]);
+
   const toggleRemoteCursor = () => {
     const show = !remoteCursor;
     setRemoteCursor(show);
@@ -492,6 +549,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
   }, []);
 
+  const hudPinnedRef = useRef(hudPinned);
+  hudPinnedRef.current = hudPinned;
   useEffect(() => {
     if (!shortcutsOpen) return;
     // The toolbar holding the menu stays up while it is open
@@ -500,8 +559,29 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       if (!shortcutsRef.current?.contains(e.target as Node)) setShortcutsOpen(false);
     };
     document.addEventListener('pointerdown', close);
-    return () => document.removeEventListener('pointerdown', close);
-  }, [shortcutsOpen, keepHud]);
+    return () => {
+      document.removeEventListener('pointerdown', close);
+      if (!hudPinnedRef.current) scheduleHideHud(3000);
+    };
+  }, [shortcutsOpen, keepHud, scheduleHideHud]);
+
+  // Android's Back closes what is open, then asks twice before leaving the session: with
+  // the trackpad a finger easily starts from the edge, which is the same gesture
+  const shortcutsOpenRef = useRef(shortcutsOpen);
+  shortcutsOpenRef.current = shortcutsOpen;
+  useEffect(() => {
+    let last = -Infinity;
+    return onBack(() => {
+      if (phaseRef.current !== 'live') onDisconnectRef.current();
+      else if (shortcutsOpenRef.current) setShortcutsOpen(false);
+      else if (filesOpenRef.current && !filesOnly) setFilesOpen(false);
+      else if (performance.now() - last < 2500) onDisconnectRef.current();
+      else {
+        last = performance.now();
+        onToastRef.current('Torna indietro di nuovo per disconnetterti', 'info');
+      }
+    });
+  }, [filesOnly]);
 
   // Revealed from the top edge: hides again unless the pointer moves onto it
   const revealHud = useCallback(() => {
@@ -562,6 +642,22 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         if (channel.ready && ws.readyState === WebSocket.OPEN) channel.sendJson({ type: 'set_quality', video: [] });
       },
     });
+    // A whole picture again: this one lost pieces, and the host only sends what changes.
+    // Every `set_quality` makes any host send one
+    let redrawnAt = -Infinity;
+    const redraw = () => {
+      const now = performance.now();
+      if (closedByUs || filesOnly || !trustedRef.current || !channel.ready || now - redrawnAt < REDRAW_INTERVAL_MS) return;
+      redrawnAt = now;
+      channel.sendJson(qualityMessage(qualityRef.current));
+    };
+    // The GPU forgot the canvas (driver reset, phone back from the background): it is black
+    const canvas = canvasRef.current;
+    canvas?.addEventListener('contextrestored', redraw);
+    const onVisible = () => {
+      if (PHONE && !document.hidden) redraw();
+    };
+    document.addEventListener('visibilitychange', onVisible);
     const idle = [...decoders];
     // `w`, `h`: the area a smaller patch is stretched over (`KIND_STRETCH`)
     type Area = { x: number; y: number; w?: number; h?: number };
@@ -652,7 +748,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             version: typeof msg.version === 'string' ? msg.version : null,
             features: Array.isArray(msg.features) ? msg.features : null,
           });
-          if (Array.isArray(msg.monitors)) setMonitors(msg.monitors);
+          if (Array.isArray(msg.monitors)) {
+            setMonitors(msg.monitors);
+            monitorRef.current = msg.monitors[typeof msg.monitor === 'number' ? msg.monitor : 0] ?? null;
+          }
           // Hosts from 1.0.14 prove their identity key (the same as their Internet ID)
           const deviceId = typeof msg.device_id === 'string' ? msg.device_id : null;
           const identityKey = deviceId && 'identity' in msg ? channel.verifyIdentity(msg.identity, deviceId) : null;
@@ -704,6 +803,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           return;
         }
         if (msg?.type === 'monitor' && typeof msg.index === 'number') {
+          // Resolution changed, or a screen plugged or unplugged during the session
+          if (Array.isArray(msg.monitors)) setMonitors(msg.monitors);
           setMonitorIndex(msg.index);
           return;
         }
@@ -817,10 +918,12 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     };
     const show = (result: Drawn) => {
       if ('whole' in result) {
-        if (result.whole && !closedByUs) draw(result.whole);
+        if (!result.whole) redraw();
+        else if (!closedByUs) draw(result.whole);
         result.whole?.close();
         return;
       }
+      if (result.patches.some(p => !p.bitmap)) redraw();
       for (const p of result.patches) {
         if (p.bitmap && !closedByUs) drawPatch(p.bitmap, p);
         p.bitmap?.close();
@@ -936,6 +1039,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       stopClipboard();
       clearInterval(watchTimer);
       if (connectTimer) clearTimeout(connectTimer);
+      canvas?.removeEventListener('contextrestored', redraw);
+      document.removeEventListener('visibilitychange', onVisible);
       transfers?.dispose();
       channel.close();
       decoders.forEach(d => d.dispose());
@@ -1272,10 +1377,22 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   }, [sendWs]);
 
   // Touch (direct touch and trackpad modes)
+  /** The left button of a finger drag goes up (also if the touch was interrupted). */
+  const endDrag = () => {
+    const ts = touchStateRef.current;
+    if (!ts.dragging) return;
+    ts.dragging = false;
+    if (heldButtonsRef.current.delete(0)) sendWithMoves({ type: 'mouse_up', button: 0 });
+  };
+
   const handleTouchStart = (e: TouchEvent<HTMLCanvasElement>) => {
     const ts = touchStateRef.current;
     ts.lastTouch = performance.now();
+    // Working on the remote screen: the toolbar gets out of the way
+    if (hudVisible && !hudPinned) setHudVisible(false);
     if (e.touches.length === 1) {
+      endDrag();
+      pendingRelRef.current = { dx: 0, dy: 0 };
       ts.isTwoFinger = false;
       const t = e.touches[0];
       ts.startX = t.clientX;
@@ -1285,19 +1402,16 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       ts.startTime = performance.now();
 
       if (ts.longPressTimer) clearTimeout(ts.longPressTimer);
-      // Held still: right click where the finger is (direct) or where the pointer is (trackpad)
+      // Held still: lifted now it is a right click, moved it drags with the left button
       ts.longPressTimer = setTimeout(() => {
         ts.longPressTimer = null;
         ts.longPressed = true;
-        if (touchMode === 'direct') {
-          const p = toRemote(ts.startX, ts.startY);
-          if (p) queueMove(p.x, p.y, performance.now());
-        }
-        sendWithMoves({ type: 'mouse_click', button: 2 });
         navigator.vibrate?.(30);
       }, LONG_PRESS_MS);
       ts.longPressed = false;
     } else if (e.touches.length === 2) {
+      endDrag();
+      ts.longPressed = false;
       ts.isTwoFinger = true;
       ts.twoFingerLastX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
       ts.twoFingerLastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
@@ -1318,6 +1432,17 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       if (dist > 8 && ts.longPressTimer) {
         clearTimeout(ts.longPressTimer);
         ts.longPressTimer = null;
+      }
+
+      if (ts.longPressed && !ts.dragging) {
+        if (dist <= 8) return;
+        ts.dragging = true;
+        if (touchMode === 'direct') {
+          const p = toRemote(ts.startX, ts.startY);
+          if (p) queueMove(p.x, p.y, performance.now());
+        }
+        heldButtonsRef.current.add(0);
+        sendWithMoves({ type: 'mouse_down', button: 0 });
       }
 
       if (touchMode === 'trackpad') {
@@ -1360,14 +1485,18 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
       if (wantKeyboardRef.current) softKeyboardRef.current?.focus();
 
-      if (!ts.longPressed && duration < LONG_PRESS_MS && dist < 10) {
-        // Tap -> left click
+      if (ts.dragging) {
+        endDrag();
+      } else if (ts.longPressed || (duration < LONG_PRESS_MS && dist < 10)) {
+        // Tap -> left click, held -> right click: where the finger is (direct) or where
+        // the pointer is (trackpad)
         if (touchMode === 'direct') {
           const p = toRemote(ts.startX, ts.startY);
           if (p) queueMove(p.x, p.y, performance.now());
         }
-        sendWithMoves({ type: 'mouse_click', button: 0 });
+        sendWithMoves({ type: 'mouse_click', button: ts.longPressed ? 2 : 0 });
       }
+      ts.longPressed = false;
     }
   };
 
@@ -1377,7 +1506,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     ts.lastTouch = performance.now();
     if (ts.longPressTimer) clearTimeout(ts.longPressTimer);
     ts.longPressTimer = null;
-    ts.longPressed = true;
+    endDrag();
+    ts.longPressed = false;
+    // A finger still down has nothing left to do
+    ts.isTwoFinger = true;
   };
 
   /** On-screen keyboard: text goes as text_input, editing keys as key presses. */
@@ -1572,8 +1704,15 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
 
       <div
         className={`hud${hudVisible ? '' : ' hidden'}`}
-        onMouseEnter={keepHud}
-        onMouseLeave={() => { if (!hudPinned) scheduleHideHud(); }}
+        // A tap makes up a mouse entering and never one leaving: the toolbar stayed there
+        // for good. After a touch it hides by itself
+        onPointerEnter={e => { if (e.pointerType === 'mouse') keepHud(); }}
+        onPointerLeave={e => { if (e.pointerType === 'mouse' && !hudPinned) scheduleHideHud(); }}
+        onPointerDown={e => {
+          if (e.pointerType === 'mouse' || hudPinned || shortcutsOpen) return;
+          setHudVisible(true);
+          scheduleHideHud(4000);
+        }}
         // Clicking a button does not take the focus: Enter and Space typed afterwards
         // go to the remote PC instead of pressing that button again
         onMouseDown={e => e.preventDefault()}
@@ -1733,9 +1872,12 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
           >
             <EyeOff size={16} />
           </button>
-          <button className="hud-btn" title={isFullscreen ? 'Esci da schermo intero' : 'Schermo intero'} onClick={toggleFullscreen}>
-            {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-          </button>
+          {/* The Android app is always full screen here (setViewerMode) */}
+          {!ANDROID_APP && (
+            <button className="hud-btn" title={isFullscreen ? 'Esci da schermo intero' : 'Schermo intero'} onClick={toggleFullscreen}>
+              {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+            </button>
+          )}
           <button
             className={`hud-btn${hudPinned ? ' active' : ''}`}
             title={hudPinned ? 'Nascondi automaticamente la barra' : 'Tieni la barra sempre visibile'}

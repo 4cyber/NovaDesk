@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ANDROID_APP } from '../androidApp';
 import type { ChangeEvent, DragEvent, FC, KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import {
   ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Download, Eye, EyeOff, File as FileIcon, Folder, FolderPlus,
@@ -335,7 +336,7 @@ export const FileManager: FC<FileManagerProps> = ({ client, hasLocal, onClose, o
   return (
     <div className="fm">
       <header className="fm-head">
-        <h2>Trasferimento file{remoteLabel && <span className="fm-head-host mono"> · {remoteLabel}</span>}</h2>
+        <h2>Trasferimento file{remoteLabel && <span className="fm-head-host mono"><i> · </i>{remoteLabel}</span>}</h2>
         {remoteLabel ? (
           <button className="btn btn-secondary btn-sm" onClick={onClose}>Disconnetti</button>
         ) : (
@@ -363,9 +364,14 @@ export const FileManager: FC<FileManagerProps> = ({ client, hasLocal, onClose, o
             <button className="btn btn-primary btn-sm" disabled={!remote.listing} onClick={() => fileInputRef.current?.click()}>
               <Upload size={15} /><span>Carica</span>
             </button>
-            <button className="btn btn-secondary btn-sm" disabled={!remote.selected.length} onClick={receive}>
-              <Download size={15} /><span>Scarica</span>
-            </button>
+            {ANDROID_APP ? (
+              // The webview drops downloads made by the page: it said "completato" and saved nothing
+              <span className="fm-note">Dal telefono per ora si possono solo inviare file.</span>
+            ) : (
+              <button className="btn btn-secondary btn-sm" disabled={!remote.selected.length} onClick={receive}>
+                <Download size={15} /><span>Scarica</span>
+              </button>
+            )}
           </div>
         )}
 
