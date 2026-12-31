@@ -80,6 +80,8 @@ export function App() {
     setActiveSession({ host, port, password, credential, socketUrl, record, filesOnly, expectedIdentity });
   };
 
+  /** PC whose saved password no longer works: asked again on the dashboard. */
+  const [askPassword, setAskPassword] = useState<{ host: string; port: number; filesOnly: boolean } | null>(null);
   const handleDisconnect = useCallback(() => {
     setActiveSession(null);
   }, []);
@@ -95,7 +97,14 @@ export function App() {
   return (
     <>
       {!activeSession && (
-        <Dashboard onConnect={handleStartConnect} onToast={showToast} />
+        <Dashboard
+          onConnect={(...args) => {
+            setAskPassword(null);
+            void handleStartConnect(...args);
+          }}
+          onToast={showToast}
+          askPassword={askPassword}
+        />
       )}
 
       {/* When connected, display high-performance RemoteViewer */}
@@ -110,14 +119,18 @@ export function App() {
             const r = activeSession.record ?? activeSession;
             rememberCredential(r.host, r.port, c);
           }}
-          onInternetId={id => {
+          onStaleCredential={() => {
+            const { record, host, port, filesOnly } = activeSession;
+            setAskPassword({ host: (record ?? { host }).host, port: (record ?? { port }).port, filesOnly: !!filesOnly });
+          }}
+          onInternetId={(id, identityKey, verified) => {
             // Only a LAN connection tells which ID to use from outside
-            if (activeSession.port !== INTERNET_PORT && rememberInternetId(activeSession.host, activeSession.port, id)) {
+            if (activeSession.port !== INTERNET_PORT && rememberInternetId(activeSession.host, activeSession.port, id, identityKey, verified)) {
               showToast('ID Internet di questo PC salvato: fuori dalla rete locale NovaDesk si collegherà da solo via Internet', 'info');
             }
           }}
           expectedIdentity={activeSession.expectedIdentity}
-          onDeviceId={(id, identityKey) => {
+          onDeviceId={(id, identityKey, verified) => {
             const { record, expectedIdentity, host, port } = activeSession;
             // The saved PC proved it is the one at its new address: the card moves there
             if (record && expectedIdentity && identityKey === expectedIdentity && port !== INTERNET_PORT) {
@@ -129,7 +142,7 @@ export function App() {
             }
             // Kept with the saved PC: found again on the LAN when its IP changes
             const r = record ?? activeSession;
-            rememberDeviceId(r.host, r.port, id, identityKey);
+            rememberDeviceId(r.host, r.port, id, identityKey, verified);
           }}
           onUnreachable={() => {
             // A saved PC that does not answer at its address: through its Internet ID, if

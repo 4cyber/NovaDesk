@@ -121,6 +121,8 @@ interface DashboardProps {
     /** The host must prove this identity key (the saved PC `record`, seen elsewhere). */
     expectedIdentity?: string,
   ) => void;
+  /** Opens asking the password of this saved PC (the remembered one no longer works). */
+  askPassword?: { host: string; port: number; filesOnly: boolean } | null;
   onToast: (msg: string, type?: 'info' | 'success' | 'warning') => void;
 }
 
@@ -173,7 +175,7 @@ const CopyButton: FC<{ text: string; label: string; onToast: DashboardProps['onT
   );
 };
 
-export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
+export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast, askPassword }) => {
   const [targetHost, setTargetHost] = useState('');
   const [targetPassword, setTargetPassword] = useState('');
   const passwordRef = useRef<HTMLInputElement | null>(null);
@@ -193,7 +195,11 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   /** QR code of this PC for the phone app (SVG made by the app itself, see `connect_qr`). */
   const [connectQr, setConnectQr] = useState<string | null>(null);
   /** "Connetti" with no password typed nor saved: asked before connecting. */
-  const [prompt, setPrompt] = useState<PasswordPromptTarget | null>(null);
+  const [prompt, setPrompt] = useState<PasswordPromptTarget | null>(() => {
+    if (!askPassword) return null;
+    const saved = recentDevices.find(d => d.id === `${askPassword.host}:${askPassword.port}`);
+    return { ...askPassword, label: saved?.name ?? askPassword.host };
+  });
   const [settingsNews, setSettingsNews] = useState(false);
   // Shown once after an update: the version is new compared to the last one seen
   const [updatedTo, setUpdatedTo] = useState<string | null>(null);
@@ -411,7 +417,8 @@ export const Dashboard: FC<DashboardProps> = ({ onConnect, onToast }) => {
   const connectTo = async (host: string, port: number, filesOnly = false, name?: string, password: string | null = null) => {
     const lan = lanDevices.find(d => d.host === host && d.port === port);
     const saved = recentDevices.find(d => d.id === `${host}:${port}`);
-    const credential = saved?.credential;
+    // A password written by hand, or none on purpose ("Chiedi di accettare"), wins
+    const credential = password === null ? saved?.credential : undefined;
     if (password === null) {
       if (!targetPassword && !credential) {
         const label = lan?.name ?? saved?.name ?? name ?? (port === INTERNET_PORT ? `PC ${shortInternetId(host)}` : host);

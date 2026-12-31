@@ -59,9 +59,10 @@ export interface ChannelHandlers {
   onWaitingApproval?(timeout: number, code: string | null): void;
   /** Wrong password, locked out, outdated host, tampering... The socket should be closed. */
   onFailure(message: string): void;
-  /** Authenticated with the fixed password (to remember), or `null`: the
-   *  remembered one no longer matches the host and should be forgotten. */
+  /** Authenticated with the fixed password: to remember. */
   onCredential?(credential: SavedCredential | null): void;
+  /** The saved password does not fit this host (`onFailure` follows): ask for it. */
+  onStaleCredential?(): void;
 }
 
 const enc = (s: string) => utf8ToBytes(s);
@@ -191,6 +192,8 @@ export class SecureChannel {
   /** Access request: nonce committed to in `pake_init`, and the code shown on both screens. */
   private requestNonce: Uint8Array | null = null;
   private requestCode: string | null = null;
+  /** The host said it is asking whoever sits there: the code has been shown here. */
+  private codeShown = false;
   /** Ask for file transfer only (no screen, no input); set before the first message. */
   filesOnly = false;
   /** Opens the host's messages off the main thread, see `useWorker`. */
@@ -325,8 +328,16 @@ export class SecureChannel {
       return;
     }
     if (msg.type === 'auth_wait' && this.state === 'ok') {
-      const code = msg.kind === 'request' ? this.requestCode : null;
-      this.handlers.onWaitingApproval?.(typeof msg.timeout === 'number' ? msg.timeout : 30, code);
+      // Which exchange this is, is known here: `msg.kind` is not authenticated, and someone
+      // in between could change it so that the code to compare never shows up
+      if (this.exchanges.request) {
+        if (!this.requestCode) {
+          this.fail('Risposta del PC remoto non valida');
+          return;
+        }
+        this.codeShown = true;
+      }
+      this.handlers.onWaitingApproval?.(typeof msg.timeout === 'number' ? msg.timeout : 30, this.requestCode);
       return;
     }
     if (this.state === 'hello' && msg.type === 'hello') {
@@ -410,12 +421,17 @@ export class SecureChannel {
         }));
         return;
       }
-      this.exchanges.session = new Exchange(sessionPrs(this.password), this.sid, 'session');
       const u = hello.unattended;
       const useSaved = !this.password && !!this.saved;
+      // Only secrets the user really has: an exchange with an empty password would accept
+      // any host, since everybody knows it
+      if (!useSaved) this.exchanges.session = new Exchange(sessionPrs(this.password), this.sid, 'session');
       if (useSaved && this.saved!.salt !== u?.salt) {
-        // The fixed password was changed or removed on the host
-        this.handlers.onCredential?.(null);
+        // Changed or removed on the host, or another PC answers here: nothing proves
+        // which one (`hello` is in clear), so the saved password is not forgotten
+        this.handlers.onStaleCredential?.();
+        this.fail('La password fissa salvata non vale più per questo PC: scrivi la password e riprova');
+        return;
       }
       if (u) {
         if (!argon2ParamsOk(u)) {
@@ -423,7 +439,7 @@ export class SecureChannel {
           return;
         }
         // Same Argon2id computation that produced the hash stored on the host
-        const prs = useSaved && this.saved!.salt === u.salt
+        const prs = useSaved
           ? fromB64(this.saved!.key)
           : await argon2idAsync(enc(this.password), fromB64(u.salt), {
             t: u.t, m: u.m, p: u.p, dkLen: u.len, asyncTick: 10,
@@ -439,7 +455,7 @@ export class SecureChannel {
     this.state = 'reply';
     this.handlers.send(JSON.stringify({
       type: 'pake_init',
-      session: toB64(this.exchanges.session.share),
+      session: this.exchanges.session ? toB64(this.exchanges.session.share) : null,
       unattended: this.exchanges.unattended ? toB64(this.exchanges.unattended.share) : null,
       ...this.mode(),
     }));
@@ -499,6 +515,11 @@ export class SecureChannel {
     const keys = kind && this.exchanges[kind]!.keys;
     if (!keys) {
       this.fail('Il PC remoto non ha dimostrato di conoscere la password: connessione interrotta');
+      return;
+    }
+    if (kind === 'request' && !this.codeShown) {
+      // Accepted without the wait every host announces: nobody could compare the code
+      this.fail('Il PC remoto ha accettato senza far confrontare il codice: connessione interrotta');
       return;
     }
     if (kind === 'unattended' && this.credential) this.handlers.onCredential?.(this.credential);

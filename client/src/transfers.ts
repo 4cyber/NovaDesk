@@ -72,6 +72,8 @@ interface Waiter {
 interface ActiveDownload {
   transfer: Transfer;
   sink: DownloadSink;
+  /** Names of the items asked for: the host may only send these and what is inside them. */
+  names: Set<string>;
   files: { rel: string; size: number }[];
   /** Writes happen in order, one after the other. */
   queue: Promise<void>;
@@ -245,7 +247,7 @@ export class TransferClient {
     const t = this.newTransfer('down', label);
     return new Promise(resolve => {
       this.downloads.set(t.id, {
-        transfer: t, sink, files: [], queue: Promise.resolve(), open: false, errors: [], maxTotal,
+        transfer: t, sink, names: new Set(paths.map(baseName)), files: [], queue: Promise.resolve(), open: false, errors: [], maxTotal,
         resolve: () => resolve(t),
       });
       this.channel.sendJson({ type: 'download_start', id: t.id, paths });
@@ -255,6 +257,11 @@ export class TransferClient {
   private onDownloadMessage(msg: any) {
     const d = this.downloads.get(msg.id);
     if (!d) return;
+    const refuse = (error: string) => {
+      this.channel.sendJson({ type: 'download_cancel', id: msg.id });
+      d.errors.push(error);
+      this.finishDownload(msg.id, 'error');
+    };
     const closeCurrent = () => {
       if (d.open) {
         d.open = false;
@@ -273,9 +280,12 @@ export class TransferClient {
         // The files' own sizes count too: each one is written up to the size given for it
         if (d.maxTotal !== undefined && !(typeof msg.total === 'number' && msg.total <= d.maxTotal
           && Array.isArray(msg.files) && msg.files.reduce((n: number, f: any) => n + (Number.isFinite(f?.size) && f.size >= 0 ? f.size : Infinity), 0) <= d.maxTotal)) {
-          this.channel.sendJson({ type: 'download_cancel', id: msg.id });
-          d.errors.push('Il PC remoto manda più dati di quanti ne aveva annunciati');
-          this.finishDownload(msg.id, 'error');
+          refuse('Il PC remoto manda più dati di quanti ne aveva annunciati');
+          break;
+        }
+        // Asked for `foto.jpg`, a hostile host could list `.config/autostart/x.desktop`
+        if (!validList(msg, d.names)) {
+          refuse('Il PC remoto ha mandato file diversi da quelli richiesti: trasferimento interrotto');
           break;
         }
         d.files = msg.files;
@@ -286,7 +296,11 @@ export class TransferClient {
         break;
       case 'download_file': {
         closeCurrent();
-        const f = d.files[msg.index];
+        const f = Number.isInteger(msg.index) ? d.files[msg.index] : undefined;
+        if (!f) {
+          refuse('Risposta del PC remoto non valida');
+          break;
+        }
         d.open = true;
         d.queue = d.queue.then(() => d.sink.begin(f.rel, f.size));
         break;
@@ -296,11 +310,11 @@ export class TransferClient {
         break;
       case 'download_skip':
         closeCurrent();
-        d.errors.push(msg.error);
+        d.errors.push(String(msg.error));
         break;
       case 'download_end':
         closeCurrent();
-        if (msg.error) d.errors.push(msg.error);
+        if (msg.error) d.errors.push(String(msg.error));
         this.finishDownload(msg.id, d.errors.length ? 'error' : 'done');
         break;
     }
@@ -310,7 +324,7 @@ export class TransferClient {
     const d = this.downloads.get(id);
     if (!d) return;
     this.downloads.delete(id);
-    if (status === 'cancelled' && d.open) {
+    if (d.open) {
       d.open = false;
       d.queue = d.queue.then(() => d.sink.end(false));
     }
@@ -328,6 +342,19 @@ export class TransferClient {
         d.resolve();
       });
   }
+}
+
+/** A `download_list` with only the items in `names` and what is inside them. The host
+ *  starts each `rel` with the name of the item asked for (transfer.rs, `collect`). */
+function validList(msg: any, names: Set<string>): boolean {
+  const asked = (rel: unknown) => {
+    if (typeof rel !== 'string') return false;
+    const parts = rel.split(/[\\/]/);
+    return names.has(parts[0]) && !parts.includes('..');
+  };
+  return Array.isArray(msg.files) && Array.isArray(msg.dirs) && Number.isSafeInteger(msg.total) && msg.total >= 0
+    && msg.files.every((f: any) => asked(f?.rel) && Number.isSafeInteger(f.size) && f.size >= 0)
+    && msg.dirs.every(asked);
 }
 
 /** Upload source from browser `File`s (file picker, drag and drop, web client). */

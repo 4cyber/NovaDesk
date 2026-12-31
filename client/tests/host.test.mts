@@ -17,13 +17,16 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { argon2id } from '@noble/hashes/argon2.js';
 import { SecureChannel, _requestCodeVector, _testVector } from '../src/secure/channel.ts';
+import type { SavedCredential } from '../src/secure/channel.ts';
 import { CipherState } from '../src/secure/cipher.ts';
 import { TransferClient, type DownloadSink } from '../src/transfers.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const BIN = process.env.NOVADESK_BIN ?? join(here, '../src-tauri/target/debug/client');
 const PASSWORD = 'prova-host-1234';
+const FIXED_PASSWORD = 'password-fissa-5678';
 
 let host: ChildProcess;
 let port = 0;
@@ -42,6 +45,14 @@ const freePort = () =>
 before(async () => {
   root = mkdtempSync(join(tmpdir(), 'novadesk-host-test-'));
   port = await freePort();
+  // Fixed password, as `hash_password` in settings.rs stores it (Argon2 PHC string)
+  const salt = randomBytes(16);
+  const phc = (b: Uint8Array) => Buffer.from(b).toString('base64').replace(/=+$/, '');
+  const hash = argon2id(FIXED_PASSWORD, new Uint8Array(salt), { t: 2, m: 19456, p: 1, dkLen: 32 });
+  mkdirSync(join(root, 'config', 'novadesk'), { recursive: true });
+  writeFileSync(join(root, 'config', 'novadesk', 'settings.json'), JSON.stringify({
+    unattended_password_hash: `$argon2id$v=19$m=19456,t=2,p=1$${phc(salt)}$${phc(hash)}`,
+  }));
   const env = { ...process.env, XDG_CONFIG_HOME: join(root, 'config'), XDG_SESSION_TYPE: 'tty' };
   delete env.DISPLAY;
   delete env.WAYLAND_DISPLAY;
@@ -68,6 +79,8 @@ interface Session {
   /** Resolves with the first JSON message matching `pred` (also one already received). */
   next(pred: (m: any) => boolean, timeoutMs?: number): Promise<any>;
   closed: Promise<void>;
+  /** What the channel asked to remember. */
+  credential?: SavedCredential | null;
 }
 
 /**
@@ -118,13 +131,14 @@ class FakeDecryptWorker {
 }
 
 /** Connects and authenticates; rejects with the host's message if refused. */
-function connect(password: string, filesOnly = false, worker?: FakeDecryptWorker): Promise<Session> {
+function connect(password: string, filesOnly = false, worker?: FakeDecryptWorker, saved?: SavedCredential): Promise<Session> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     ws.binaryType = 'arraybuffer';
     const messages: any[] = [];
     const waiters: { pred: (m: any) => boolean; resolve: (m: any) => void }[] = [];
     let transfers: TransferClient;
+    let remembered: SavedCredential | null | undefined;
     const closed = new Promise<void>(r => ws.addEventListener('close', () => r()));
     const channel = new SecureChannel(password, {
       send: d => ws.send(d),
@@ -142,10 +156,16 @@ function connect(password: string, filesOnly = false, worker?: FakeDecryptWorker
             w.resolve(m);
           }
         }
-        if (m.type === 'auth_result' && m.success) resolve(session);
+        if (m.type === 'auth_result' && m.success) {
+          session.credential = remembered;
+          resolve(session);
+        }
       },
       onFailure: message => reject(new Error(message)),
-    });
+      onCredential: c => {
+        remembered = c;
+      },
+    }, saved);
     channel.filesOnly = filesOnly;
     if (worker) channel.useWorker(worker as unknown as Worker);
     transfers = new TransferClient(channel, () => ws.bufferedAmount);
@@ -314,6 +334,101 @@ test('decifratura in un worker: messaggi e pezzi di file nello stesso ordine', a
   await s.closed;
 });
 
+test('password fissa: ricordata, riusata senza scriverla, mai dimenticata per un hello diverso', async () => {
+  const s = await connect(FIXED_PASSWORD);
+  assert.ok(s.channel.verified);
+  assert.ok(s.credential?.key && s.credential.salt);
+  s.ws.close();
+  await s.closed;
+  const again = await connect('', false, undefined, s.credential!);
+  assert.ok(again.channel.verified);
+  again.ws.close();
+  await again.closed;
+  // Another salt (password changed there, or another PC): stops, and keeps what was saved
+  const other = { ...s.credential!, salt: Buffer.from(randomBytes(16)).toString('base64') };
+  let stale = false;
+  const channel = new SecureChannel('', {
+    send: () => assert.fail('niente va mandato'),
+    onReady: () => assert.fail('non deve collegarsi'),
+    onJson() {},
+    onFrame() {},
+    onFailure() {},
+    onCredential: () => assert.fail('la password salvata non va toccata'),
+    onStaleCredential: () => {
+      stale = true;
+    },
+  }, other);
+  const raw = await rawSocket();
+  channel.receive(JSON.stringify(raw.hello));
+  assert.ok(stale);
+  raw.ws.close();
+  await raw.closed;
+});
+
+test('con la password salvata il viewer non prova mai la password vuota', async () => {
+  const sent: any[] = [];
+  const raw = await rawSocket();
+  const channel = new SecureChannel('', {
+    send: d => sent.push(JSON.parse(d as string)), onReady() {}, onJson() {}, onFrame() {}, onFailure() {},
+  }, { salt: raw.hello.unattended.salt, key: Buffer.from(randomBytes(32)).toString('base64') });
+  channel.receive(JSON.stringify(raw.hello));
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].session, null);
+  assert.ok(sent[0].unattended);
+  raw.ws.close();
+  await raw.closed;
+});
+
+test('richiesta senza password: senza il codice da confrontare non si entra', async () => {
+  const failures: string[] = [];
+  const codes: (string | null)[] = [];
+  const channel: any = new SecureChannel('', {
+    send() {}, onReady: () => assert.fail('non deve collegarsi'), onJson() {}, onFrame() {},
+    onFailure: m => failures.push(m), onWaitingApproval: (_t, code) => codes.push(code),
+  });
+  const tag = new Uint8Array(32).fill(9);
+  const keys = { serverTag: tag, c2s: tag, s2c: tag };
+  // The state after `pake_confirm`, with a host that knows the exchange's keys
+  Object.assign(channel, { state: 'ok', exchanges: { request: { keys } }, requestCode: '123 456' });
+  channel.receive(JSON.stringify({ type: 'auth_wait', kind: 'unattended', timeout: 30 }));
+  assert.deepEqual(codes, ['123 456']);
+  Object.assign(channel, { codeShown: false });
+  channel.receive(JSON.stringify({ type: 'pake_ok', tag: Buffer.from(tag).toString('base64') }));
+  assert.equal(failures.length, 1);
+  assert.match(failures[0], /codice/);
+});
+
+test('download: solo i file richiesti e ciò che contengono', async () => {
+  const attempt = async (list: object) => {
+    const calls: string[] = [];
+    let id = 0;
+    const client = new TransferClient({ sendJson: (m: any) => { if (m.type === 'download_start') id = m.id; } } as any, () => 0);
+    const done = client.download('prova', ['C:\\Utenti\\x\\foto.jpg', '/home/x/Album'], {
+      mkdirs: async d => void calls.push(...d),
+      begin: async rel => void calls.push(rel),
+      write: async () => {},
+      end: async () => {},
+    });
+    client.handleJson({ type: 'download_list', id, ...list });
+    client.handleJson({ type: 'download_file', id, index: 0 });
+    client.handleJson({ type: 'download_end', id });
+    return { status: (await done).status, calls };
+  };
+  const good = await attempt({ files: [{ rel: 'foto.jpg', size: 0 }, { rel: 'Album/a.txt', size: 0 }], dirs: ['Album'], total: 0 });
+  assert.deepEqual(good, { status: 'done', calls: ['Album', 'foto.jpg'] });
+  for (const list of [
+    { files: [{ rel: 'altro/x.desktop', size: 0 }], dirs: [], total: 0 },
+    { files: [{ rel: 'Album/../altro/x', size: 0 }], dirs: [], total: 0 },
+    { files: [{ rel: 'foto.jpg', size: 0 }], dirs: ['altro'], total: 0 },
+    { files: [{ rel: 'foto.jpg', size: -1 }], dirs: [], total: 0 },
+    { files: [{ rel: 7, size: 0 }], dirs: [], total: 0 },
+    { files: 'x', dirs: [], total: 0 },
+  ]) {
+    assert.deepEqual(await attempt(list), { status: 'error', calls: [] });
+  }
+});
+
 test('blocco input e oscuramento: risposta chiara dove non sono supportati', async t => {
   if (process.platform === 'win32') return t.skip('su Windows sono supportati');
   const s = await connect(PASSWORD);
@@ -368,7 +483,7 @@ test('troppi tentativi: indirizzo bloccato, tutto nel registro accessi', async (
   const outcomes = new Set(log.map(e => e.outcome));
   assert.ok(outcomes.has('wrong_password') && outcomes.has('locked_out') && outcomes.has('connected'));
   const sessions = log.filter(e => e.outcome === 'connected');
-  assert.ok(sessions.every(e => e.end && e.credential === 'temporary'), 'sessioni senza fine o con la password sbagliata');
+  assert.ok(sessions.every(e => e.end && ['temporary', 'fixed'].includes(e.credential)), 'sessioni senza fine o con la password sbagliata');
   assert.ok(sessions.some(e => e.files_only) && sessions.some(e => !e.files_only), 'sessioni solo file non segnate');
   const wrong = log.filter(e => e.outcome === 'wrong_password').reduce((n, e) => n + e.count, 0);
   assert.equal(wrong, 6);

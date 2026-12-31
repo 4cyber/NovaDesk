@@ -68,6 +68,8 @@ pub struct AppState {
     auth_failures_total: Mutex<[(u32, Instant); 2]>,
     /// Connections that have not authenticated yet, apart in the same way.
     pending_auth: [AtomicUsize; 2],
+    /// The same per address, so that a single one cannot take every slot.
+    pending_by_address: Mutex<HashMap<IpAddr, usize>>,
     pub access_log: AccessLog,
     /// Requests waiting for someone at the host (temporary password).
     pub approvals: Approvals,
@@ -107,6 +109,8 @@ const AUTH_MAX_FAILURES_TOTAL: u32 = 30;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 /// Connections allowed to be in the handshake at the same time.
 const MAX_PENDING_AUTH: usize = 32;
+/// Of those, how many from one address.
+const MAX_PENDING_PER_ADDRESS: usize = 8;
 /// Index of the LAN and of the Internet in the limits shared by every address.
 const LAN: usize = 0;
 const INTERNET: usize = 1;
@@ -130,12 +134,19 @@ fn auth_key(ip: IpAddr) -> IpAddr {
 }
 
 /// A connection counted in `AppState::pending_auth` until it authenticates or closes.
-struct PendingAuth<'a>(Option<&'a AtomicUsize>);
+struct PendingAuth<'a>(Option<(&'a AppState, usize, IpAddr)>);
 
 impl PendingAuth<'_> {
     fn done(&mut self) {
-        if let Some(count) = self.0.take() {
-            count.fetch_sub(1, Ordering::AcqRel);
+        if let Some((state, path, address)) = self.0.take() {
+            state.pending_auth[path].fetch_sub(1, Ordering::AcqRel);
+            let mut by_address = state.pending_by_address.lock().unwrap();
+            if let Some(count) = by_address.get_mut(&address) {
+                *count -= 1;
+                if *count == 0 {
+                    by_address.remove(&address);
+                }
+            }
         }
     }
 }
@@ -185,11 +196,17 @@ impl AppState {
     }
 
     /// Reserves a handshake slot; `None` if too many connections are already waiting.
-    fn begin_pending_auth(&self, internet: bool) -> Option<PendingAuth<'_>> {
-        let count = &self.pending_auth[path_index(internet)];
-        let previous = count.fetch_add(1, Ordering::AcqRel);
-        let guard = PendingAuth(Some(count));
-        (previous < MAX_PENDING_AUTH).then_some(guard)
+    fn begin_pending_auth(&self, ip: IpAddr, internet: bool) -> Option<PendingAuth<'_>> {
+        let (path, address) = (path_index(internet), auth_key(ip));
+        let previous = self.pending_auth[path].fetch_add(1, Ordering::AcqRel);
+        let from_address = {
+            let mut by_address = self.pending_by_address.lock().unwrap();
+            let count = by_address.entry(address).or_insert(0);
+            *count += 1;
+            *count
+        };
+        let guard = PendingAuth(Some((self, path, address)));
+        (previous < MAX_PENDING_AUTH && from_address <= MAX_PENDING_PER_ADDRESS).then_some(guard)
     }
 }
 
@@ -393,6 +410,7 @@ pub(crate) fn state_with_settings(settings: Settings) -> Arc<AppState> {
         auth_failures: Mutex::new(HashMap::new()),
         auth_failures_total: Mutex::new([(0, Instant::now()); 2]),
         pending_auth: [AtomicUsize::new(0), AtomicUsize::new(0)],
+        pending_by_address: Mutex::new(HashMap::new()),
         // Tests must not touch the real log
         access_log: AccessLog::open(if cfg!(test) { None } else { AccessLog::default_path() }),
         internet: tokio::sync::Mutex::new(None),
@@ -1187,7 +1205,7 @@ pub async fn handle_session(
     // Viewers through iroh come with a label (internet.rs)
     let internet = label.is_some();
     // Too many connections still in the handshake: refuse before doing any work
-    let Some(mut pending) = state.begin_pending_auth(internet) else { return };
+    let Some(mut pending) = state.begin_pending_auth(peer, internet) else { return };
 
     let expected_password = {
         state.config.read().unwrap().password.clone()
@@ -3466,14 +3484,22 @@ mod tests {
     #[test]
     fn handshakes_in_progress_are_limited() {
         let state = state_with_settings(Settings::default());
-        let mut slots: Vec<_> = (0..MAX_PENDING_AUTH).map(|_| state.begin_pending_auth(true).unwrap()).collect();
-        assert!(state.begin_pending_auth(true).is_none());
+        let ip = |n: usize| IpAddr::from([10, 0, 0, n as u8]);
+        let mut slots: Vec<_> =
+            (0..MAX_PENDING_AUTH).map(|n| state.begin_pending_auth(ip(n / MAX_PENDING_PER_ADDRESS), true).unwrap()).collect();
+        assert!(state.begin_pending_auth(ip(99), true).is_none());
         // Handshakes from the Internet leave the LAN's free
-        assert!(state.begin_pending_auth(false).is_some());
+        assert!(state.begin_pending_auth(ip(99), false).is_some());
         slots.pop();
-        assert!(state.begin_pending_auth(true).is_some());
+        assert!(state.begin_pending_auth(ip(99), true).is_some());
         slots[0].done();
         drop(slots);
+        // One address alone cannot take every slot
+        let slots: Vec<_> = (0..MAX_PENDING_PER_ADDRESS).map(|_| state.begin_pending_auth(ip(1), false).unwrap()).collect();
+        assert!(state.begin_pending_auth(ip(1), false).is_none());
+        assert!(state.begin_pending_auth(ip(2), false).is_some());
+        drop(slots);
+        assert!(state.pending_by_address.lock().unwrap().is_empty());
         assert_eq!(state.pending_auth[INTERNET].load(Ordering::Acquire), 0);
         assert_eq!(state.pending_auth[LAN].load(Ordering::Acquire), 0);
     }

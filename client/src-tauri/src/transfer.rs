@@ -93,6 +93,10 @@ pub fn safe_relative(rel: &str) -> Option<PathBuf> {
         if part.is_empty() {
             continue;
         }
+        // Windows: `file.txt:x` is a hidden stream of `file.txt`, not a file
+        if cfg!(windows) && part.contains(':') {
+            return None;
+        }
         let mut components = Path::new(part).components();
         match (components.next(), components.next()) {
             (Some(Component::Normal(c)), None) => out.push(c),
@@ -211,25 +215,25 @@ pub fn is_config_path(path: &Path) -> bool {
     config_dirs().iter().any(|cfg| is_within(&resolved, cfg))
 }
 
-/// Windows: a network path (`\\server\share`, `\\?\UNC\..`, `\\.\device`). Just opening
-/// one makes Windows connect to that server and hand it the user's NTLM hash, so remote
-/// requests never touch them; verbatim local paths (`\\?\C:\..`) are fine.
+/// Windows: anything but a full path on a drive (`C:\..`, `\\?\C:\..`): network paths
+/// (`\\server\share`, `\\?\UNC\..`, `\??\UNC\..`), devices, relative paths. Just opening a
+/// network one makes Windows connect to that server and hand it the user's NTLM hash,
+/// and `\??\C:\..` would not be recognized as one of our own folders, so remote requests
+/// never touch them. Listing what is good rather than what is bad: Windows has many
+/// spellings of the same path.
 fn is_network_path(path: &Path) -> bool {
     if !cfg!(windows) {
         return false;
     }
     let s = path.to_string_lossy().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        let b = rest.as_bytes();
-        return !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
-    }
-    s.starts_with(r"\\")
+    let b = s.strip_prefix(r"\\?\").unwrap_or(&s).as_bytes();
+    !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
 }
 
 fn reject_config_path(path: &Path) -> Result<(), String> {
     // Before anything resolves it: resolving already contacts the server
     if is_network_path(path) {
-        return Err("Percorsi di rete non ammessi da remoto".into());
+        return Err("Percorso non ammesso da remoto: serve quello completo su un disco (es. C:\\Cartella)".into());
     }
     if is_config_path(path) { Err(CONFIG_DENIED.into()) } else { Ok(()) }
 }
@@ -826,12 +830,16 @@ mod tests {
 
     #[test]
     fn network_paths_are_refused_on_windows() {
-        for p in [r"\\attaccante\share", "//attaccante/share", r"\\?\UNC\attaccante\share", r"\\.\pipe\x", r"\\?\GLOBALROOT\Device"] {
+        for p in [r"\\attaccante\share", "//attaccante/share", r"\\?\UNC\attaccante\share", r"\\.\pipe\x", r"\\?\GLOBALROOT\Device",
+            r"\??\UNC\attaccante\share", "/??/UNC/attaccante/share", r"\??\C:\Users\a", "NUL", "C:relativo", r"\Users\a", ""] {
             assert_eq!(is_network_path(Path::new(p)), cfg!(windows), "{}", p);
         }
         assert!(!is_network_path(Path::new(r"\\?\C:\Users\a")));
         assert!(!is_network_path(Path::new(r"C:\Users\a")));
-        assert!(!is_network_path(Path::new("/home/a")));
+        assert!(!is_network_path(Path::new("C:/Users/a")));
+        assert!(!is_network_path(Path::new(r"C:\")));
+        assert_eq!(is_network_path(Path::new("/home/a")), cfg!(windows));
+        assert_eq!(safe_relative("foto.txt:nascosto").is_none(), cfg!(windows));
     }
 
     #[test]

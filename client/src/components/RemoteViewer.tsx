@@ -37,10 +37,13 @@ interface RemoteViewerProps {
   credential?: SavedCredential;
   onCredential?: (credential: SavedCredential | null) => void;
   /** The host's Internet ID (`null`: Internet access off), told after authentication. */
-  onInternetId?: (id: string | null) => void;
+  onInternetId?: (id: string | null, identityKey: string | null, verified: boolean) => void;
   /** The host's NovaDesk ID (hosts from 21/11 on) and the identity key it proved
-   *  (`null`: older host, no proof). */
-  onDeviceId?: (id: string, identityKey: string | null) => void;
+   *  (`null`: older host, no proof). `verified`: it proved it knows the password too.
+   *  Told before `onInternetId`: the card may move or start over. */
+  onDeviceId?: (id: string, identityKey: string | null, verified: boolean) => void;
+  /** The saved password no longer fits this host. */
+  onStaleCredential?: () => void;
   /** The host must prove this identity key (a saved PC tried at the address where
    *  discovery saw it): another PC there is left at once. */
   expectedIdentity?: string;
@@ -158,6 +161,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   onCredential,
   onInternetId,
   onDeviceId,
+  onStaleCredential,
   expectedIdentity,
   onUnreachable,
   onDisconnect,
@@ -249,6 +253,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
   onInternetIdRef.current = onInternetId;
   const onDeviceIdRef = useRef(onDeviceId);
   onDeviceIdRef.current = onDeviceId;
+  const onStaleCredentialRef = useRef(onStaleCredential);
+  onStaleCredentialRef.current = onStaleCredential;
   const onUnreachableRef = useRef(onUnreachable);
   onUnreachableRef.current = onUnreachable;
   const onDisconnectRef = useRef(onDisconnect);
@@ -287,8 +293,11 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     lastTouch: -Infinity,
   });
 
+  /** False until the host proves `expectedIdentity`, when there is one: nothing typed
+   *  here goes to it before that. */
+  const trustedRef = useRef(!expectedIdentity);
   const sendWs = useCallback((msg: object) => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (trustedRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       channelRef.current?.sendJson(msg);
     }
   }, []);
@@ -510,6 +519,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     const ws = new WebSocket(socketUrl ?? `ws://${host}:${port}/ws`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
+    trustedRef.current = !expectedIdentity;
     let closedByUs = false;
     let authFailed = false;
     let firstFrame = true;
@@ -576,6 +586,16 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         }
       }, stopClipboard);
     };
+    const startClipboard = () => {
+      if (!DESKTOP_APP || filesOnly || clipTimer) return;
+      // What was copied before connecting can be pasted on the host right away, if
+      // the host proved it knows the password. Without one (access request) nothing
+      // proves who it is: only what is copied during the session goes there, not a
+      // password copied a minute ago
+      if (channel.verified) pollClipboard();
+      else invoke<string | null>('clipboard_get').then(text => { clipLast = text ?? null; }, () => {});
+      clipTimer = setInterval(pollClipboard, CLIPBOARD_POLL_MS);
+    };
 
     let transfers: TransferClient | null = null;
     const channel = new SecureChannel(password, {
@@ -584,17 +604,11 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
       },
       onReady: () => {
         setPhase(p => (p === 'live' ? p : 'waiting'));
-        if (DESKTOP_APP && !filesOnly) {
-          // What was copied before connecting can be pasted on the host right away, if
-          // the host proved it knows the password. Without one (access request) nothing
-          // proves who it is: only what is copied during the session goes there, not a
-          // password copied a minute ago
-          if (channel.verified) pollClipboard();
-          else invoke<string | null>('clipboard_get').then(text => { clipLast = text ?? null; }, () => {});
-          clipTimer = setInterval(pollClipboard, CLIPBOARD_POLL_MS);
-        }
+        if (trustedRef.current) startClipboard();
       },
       onJson: msg => {
+        // `auth_result` comes first and proves the identity: nothing else counts before it
+        if (!trustedRef.current && msg?.type !== 'auth_result') return;
         if (msg?.type === 'host_status') {
           hostBeats = true;
           setProtectedDesktop(!!msg.protected_desktop);
@@ -648,6 +662,8 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             onDisconnectRef.current();
             return;
           }
+          trustedRef.current = true;
+          startClipboard();
           if ('identity' in msg && !identityKey) {
             // A proof that does not check out: remember nothing this host claims
             console.warn('NovaDesk: prova d\'identità del PC remoto non valida');
@@ -655,8 +671,10 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
             const internetId = typeof msg.internet_id === 'string' ? msg.internet_id : null;
             // Hosts before 28/10 do not send it: nothing to change then. Hosts with a
             // proof can only announce their own key as Internet ID
-            if ('internet_id' in msg) onInternetIdRef.current?.(identityKey && internetId !== identityKey ? null : internetId);
-            if (deviceId) onDeviceIdRef.current?.(deviceId, identityKey);
+            if (deviceId) onDeviceIdRef.current?.(deviceId, identityKey, channel.verified);
+            if ('internet_id' in msg) {
+              onInternetIdRef.current?.(identityKey && internetId !== identityKey ? null : internetId, identityKey, channel.verified);
+            }
           }
           if (typeof msg.monitor === 'number') setMonitorIndex(msg.monitor);
           // Only what changes on the screen, drawn over the picture already here, lighter
@@ -706,11 +724,13 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         }
       },
       onCredential: c => onCredentialRef.current?.(c),
+      onStaleCredential: () => onStaleCredentialRef.current?.(),
       // From the decryption worker the frame has a buffer of its own: no copy
       onFrame: jpeg => onFrame(jpeg.byteOffset === 0 && jpeg.byteLength === jpeg.buffer.byteLength
         ? jpeg.buffer as ArrayBuffer
         : jpeg.slice().buffer),
       onPatch: payload => {
+        if (!trustedRef.current) return;
         // See `pack_patches` in server.rs: count, then x, y, length and JPEG of each
         const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
         const patches: (Area & { data: ArrayBuffer })[] = [];
@@ -723,6 +743,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         onFrame({ patches });
       },
       onStretch: payload => {
+        if (!trustedRef.current) return;
         // See `pack_stretched` in server.rs: count, then x, y, width, height, length and JPEG of each
         const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
         const patches: (Area & { data: ArrayBuffer })[] = [];
@@ -741,6 +762,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
         onFrame({ patches });
       },
       onVideo: payload => {
+        if (!trustedRef.current) return;
         if (lastCodec !== 'video') setCodec(lastCodec = 'video');
         countFrame();
         video.push(payload);
@@ -870,6 +892,7 @@ export const RemoteViewer: FC<RemoteViewerProps> = ({
     }
 
     function onFrame(data: ArrayBuffer | Extract<Job, { patches: unknown }>) {
+      if (!trustedRef.current) return;
       {
         if (lastCodec !== 'jpeg') setCodec(lastCodec = 'jpeg');
         countFrame();

@@ -5,7 +5,7 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { lanAddressOf, loadDevices, moveDevice, rememberDeviceId, storeDevices } from '../src/devices.ts';
+import { lanAddressOf, loadDevices, moveDevice, rememberDeviceId, rememberInternetId, storeDevices } from '../src/devices.ts';
 import type { SavedDevice } from '../src/types.ts';
 
 // localStorage for Node
@@ -95,4 +95,25 @@ test('un altro PC al vecchio indirizzo non eredita nome e ID Internet', () => {
   assert.equal(d.internetId, undefined);
   assert.equal(d.deviceId, '999-888-777');
   assert.equal(d.identityKey, OTHER_KEY);
+});
+
+test('una scheda ascolta solo chi prova la sua chiave, e una richiesta non prende il posto di un altro PC', () => {
+  const at = ['192.168.1.63', 7860] as const;
+  const saved: SavedDevice = { id: '192.168.1.63:7860', host: at[0], port: at[1], name: 'Ufficio', named: true, favorite: true, credential: cred, deviceId: '213-483-503', identityKey: KEY, internetId: KEY };
+  // No proof: nothing changes, even with a right password
+  storeDevices([saved]);
+  rememberDeviceId(...at, '111-111-111', null, true);
+  rememberInternetId(...at, OTHER_KEY, null, true);
+  assert.deepEqual(loadDevices(), [saved]);
+  // Another key without a password (access request): nothing either
+  rememberDeviceId(...at, '111-111-111', OTHER_KEY, false);
+  rememberInternetId(...at, OTHER_KEY, OTHER_KEY, false);
+  assert.deepEqual(loadDevices(), [saved]);
+  // A new PC reached with a request: ID, key and then Internet ID are all learned
+  storeDevices([{ id: saved.id, host: at[0], port: at[1], name: 'PC nuovo' }]);
+  rememberDeviceId(...at, '111-111-111', OTHER_KEY, false);
+  assert.equal(rememberInternetId(...at, OTHER_KEY, OTHER_KEY, false), true);
+  const [learned] = loadDevices();
+  assert.equal(learned.identityKey, OTHER_KEY);
+  assert.equal(learned.internetId, OTHER_KEY);
 });

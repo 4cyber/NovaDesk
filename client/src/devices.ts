@@ -24,13 +24,23 @@ export function storeDevices(devices: SavedDevice[]) {
   }
 }
 
+/** Whether what a host says about itself may change its card. `identityKey`: the key it
+ *  proved in this session, if any; `verified`: it also proved it knows the password.
+ *  A card with a key listens only to hosts that prove one, and a host let in without a
+ *  password (access request) cannot take over the card of another PC. */
+function mayTeach(d: SavedDevice, identityKey: string | null, verified: boolean): boolean {
+  if (d.identityKey && !identityKey) return false;
+  if (verified) return true;
+  return d.identityKey ? d.identityKey === identityKey : !d.credential && !d.internetId;
+}
+
 /** Remembers the Internet ID a LAN host announced (`null`: it has Internet access off).
  *  True if the device had no ID, or another one, until now. */
-export function rememberInternetId(host: string, port: number, internetId: string | null): boolean {
+export function rememberInternetId(host: string, port: number, internetId: string | null, identityKey: string | null, verified: boolean): boolean {
   const id = `${host}:${port}`;
   let learned = false;
   storeDevices(loadDevices().map(d => {
-    if (d.id !== id) return d;
+    if (d.id !== id || !mayTeach(d, identityKey, verified)) return d;
     const { internetId: old, ...rest } = d;
     learned = !!internetId && old !== internetId;
     return internetId ? { ...rest, internetId } : rest;
@@ -93,11 +103,11 @@ function merge(into: SavedDevice, others: SavedDevice[]): SavedDevice {
  *  Other entries of the same PC (its old IP) are folded into this one only when they
  *  were saved with that same key: a NovaDesk ID is just a claim, any host can send
  *  another PC's, and folding takes that PC's name, star, password and Internet ID. */
-export function rememberDeviceId(host: string, port: number, deviceId: string, identityKey: string | null) {
+export function rememberDeviceId(host: string, port: number, deviceId: string, identityKey: string | null, verified = true) {
   const id = `${host}:${port}`;
   const devices = loadDevices();
   const current = devices.find(d => d.id === id);
-  if (!current) return;
+  if (!current || !mayTeach(current, identityKey, verified)) return;
   let base: SavedDevice = current;
   if (identityKey && current.identityKey && current.identityKey !== identityKey) {
     // Another PC now has this address (the router gave it away): what the card
