@@ -77,6 +77,11 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    # PowerShell guarda solo l'esito dell'ultimo comando di ogni passo: un clippy fallito
+    # seguito da una build riuscita risultava verde. bash si ferma al primo errore
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 

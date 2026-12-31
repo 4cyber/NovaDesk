@@ -109,6 +109,8 @@ const AUTH_MAX_FAILURES_TOTAL: u32 = 30;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 /// Connections allowed to be in the handshake at the same time.
 const MAX_PENDING_AUTH: usize = 32;
+/// How often a session checks whether the monitors changed.
+const MONITOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Of those, how many from one address.
 const MAX_PENDING_PER_ADDRESS: usize = 8;
 /// Index of the LAN and of the Internet in the limits shared by every address.
@@ -1072,7 +1074,7 @@ struct ScreenGeometry {
 }
 
 /// A monitor the viewer can pick (sent in `auth_result`).
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Debug, Serialize)]
 struct MonitorInfo {
     name: String,
     x: i32,
@@ -1098,6 +1100,16 @@ fn is_wayland() -> bool {
 
 /// Monitors of this computer, never empty.
 fn list_monitors() -> Vec<MonitorInfo> {
+    let list = detect_monitors();
+    if list.is_empty() {
+        let name = "Schermo".to_string();
+        return vec![MonitorInfo { name, x: 0, y: 0, width: 1920, height: 1080, primary: true, connector: None }];
+    }
+    list
+}
+
+/// Monitors of this computer; empty if none answers (all off, or changing right now).
+fn detect_monitors() -> Vec<MonitorInfo> {
     #[cfg(target_os = "linux")]
     if is_wayland()
         && let Some(list) = crate::screencast::wayland_monitors()
@@ -1116,7 +1128,7 @@ fn list_monitors() -> Vec<MonitorInfo> {
             })
             .collect();
     }
-    let list: Vec<MonitorInfo> = Monitor::all()
+    Monitor::all()
         .unwrap_or_default()
         .iter()
         .map(|m| MonitorInfo {
@@ -1128,12 +1140,41 @@ fn list_monitors() -> Vec<MonitorInfo> {
             primary: m.is_primary().unwrap_or(false),
             connector: None,
         })
-        .collect();
-    if list.is_empty() {
-        let name = "Schermo".to_string();
-        return vec![MonitorInfo { name, x: 0, y: 0, width: 1920, height: 1080, primary: true, connector: None }];
+        .collect()
+}
+
+/// Tells when resolution, position or number of the monitors change, until the session
+/// stops. Only once the new layout is seen twice in a row: during a change it goes
+/// through states that do not last.
+async fn watch_monitors(changed: watch::Sender<Vec<MonitorInfo>>, mut stop_rx: watch::Receiver<bool>) {
+    let mut candidate: Option<Vec<MonitorInfo>> = None;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(MONITOR_POLL_INTERVAL) => {}
+            _ = stopped(&mut stop_rx) => break,
+        }
+        let now = tokio::task::spawn_blocking(detect_monitors).await.unwrap_or_default();
+        if now.is_empty() || now == *changed.borrow() {
+            candidate = None;
+        } else if candidate.as_ref() == Some(&now) {
+            candidate = None;
+            if changed.send(now).is_err() {
+                break;
+            }
+        } else {
+            candidate = Some(now);
+        }
     }
-    list
+}
+
+/// Where the monitor `current` is in the new `list`; the primary one if it is gone.
+fn same_monitor(list: &[MonitorInfo], current: &MonitorInfo, index: usize) -> usize {
+    let same = |m: &MonitorInfo| m.connector == current.connector && m.name == current.name;
+    // Two identical models have the same name: the one in the same place comes first
+    if list.get(index).is_some_and(same) {
+        return index;
+    }
+    list.iter().position(same).unwrap_or_else(|| primary_index(list))
 }
 
 fn primary_index(monitors: &[MonitorInfo]) -> usize {
@@ -1271,6 +1312,9 @@ pub async fn handle_session(
     // Monitors of the host and the one being streamed (known after authentication)
     let mut monitors: Vec<MonitorInfo> = Vec::new();
     let mut monitor_index = 0usize;
+    // New layouts while the session runs (`watch_monitors`); quiet until it starts
+    let (monitors_tx, mut monitors_rx) = watch::channel(Vec::new());
+    let mut monitors_tx = Some(monitors_tx);
     let mut clipboard: Option<Arc<ClipboardSync>> = None;
     let mut transfers: Option<Transfers> = None;
 
@@ -1346,6 +1390,30 @@ pub async fn handle_session(
                 _ = closed_by_host(&mut kicked) => {
                     println!("🔌 [NovaDesk] Sessione chiusa da chi è al PC");
                     break;
+                }
+                // The pattern never matches again once the watcher has ended
+                Ok(()) = monitors_rx.changed() => {
+                    let list = monitors_rx.borrow_and_update().clone();
+                    let index = same_monitor(&list, &monitors[monitor_index], monitor_index);
+                    let restart = list[index] != monitors[monitor_index];
+                    monitors = list;
+                    monitor_index = index;
+                    if restart {
+                        println!("🖥️ [NovaDesk] Schermi cambiati: riparto da {}", monitors[index].name);
+                        stop_streamer(streamer.take()).await;
+                        geometry = monitors[index].geometry();
+                        streamer = Some(spawn_streamer(&state, &out_tx, &settings, &flow, &monitors[index]));
+                    }
+                    let msg = serde_json::json!({
+                        "type": "monitor",
+                        "index": monitor_index,
+                        "width": geometry.width,
+                        "height": geometry.height,
+                        // Viewers before 1.0.16 only read the index
+                        "monitors": monitors,
+                    });
+                    let _ = out_tx.send(Outgoing::Json(msg.to_string())).await;
+                    continue;
                 }
                 next = async {
                     match limit {
@@ -1687,6 +1755,11 @@ pub async fn handle_session(
                 tokio::spawn(send_heartbeats(state.clone(), out_tx.clone(), stop_rx.clone(), input_blocked.clone()));
 
                 if !files_only {
+                    if let Some(tx) = monitors_tx.take() {
+                        tx.send_replace(monitors.clone());
+                        monitors_rx.mark_unchanged();
+                        tokio::spawn(watch_monitors(tx, stop_rx.clone()));
+                    }
                     streamer = Some(spawn_streamer(&state, &out_tx, &settings, &flow, &monitors[monitor_index]));
                 }
             }
@@ -2039,11 +2112,13 @@ async fn run_streamer(
         }
     }
 
-    // xcap's capture plays the screenshot sound on GNOME/X11
+    // Without a screen cast, GNOME on Wayland is captured by its screenshot service, which
+    // plays a sound every time. Not on X11 (x11capture.rs): the setting is the user's, and
+    // it would stay off if the app were killed during a session
     #[cfg(target_os = "linux")]
     let _quiet = match screencast {
-        None => tokio::task::spawn_blocking(QuietSounds::new).await.ok(),
-        Some(_) => None,
+        None if is_wayland() => tokio::task::spawn_blocking(QuietSounds::new).await.ok(),
+        _ => None,
     };
 
     // The viewer sends its profile right after the login: the first picture waits for
@@ -3517,6 +3592,22 @@ mod tests {
         }
         assert!(!state.begin_auth_attempt("fdee::".parse().unwrap(), true));
         assert!(state.begin_auth_attempt("192.168.1.50".parse().unwrap(), false));
+    }
+
+    #[test]
+    fn the_watched_monitor_is_found_again() {
+        let monitor = |name: &str, x: i32, width: u32, primary: bool| MonitorInfo {
+            name: name.into(), x, y: 0, width, height: 1080, primary, connector: None,
+        };
+        let (a, b) = (monitor("A", 0, 1920, true), monitor("B", 1920, 1920, false));
+        // Other resolution, same place
+        assert_eq!(same_monitor(&[a.clone(), monitor("B", 1920, 1280, false)], &b, 1), 1);
+        // The first one unplugged: it moves up in the list
+        assert_eq!(same_monitor(&[monitor("B", 0, 1920, true)], &b, 1), 0);
+        // Unplugged itself: the primary one
+        assert_eq!(same_monitor(&[monitor("C", 0, 1920, false), a.clone()], &b, 1), 1);
+        // Twins with the same name
+        assert_eq!(same_monitor(&[a.clone(), a.clone()], &a, 1), 1);
     }
 
     #[test]

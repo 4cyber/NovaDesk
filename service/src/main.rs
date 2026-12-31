@@ -38,6 +38,11 @@ mod service;
 #[allow(dead_code, clippy::duplicate_mod)]
 #[path = "../../client/src-tauri/src/agent.rs"]
 mod app_agent;
+// Used by the module above
+#[cfg(all(windows, test))]
+#[allow(dead_code)]
+#[path = "../../client/src-tauri/src/channel.rs"]
+mod channel;
 #[cfg(all(windows, test))]
 #[allow(dead_code)]
 #[path = "../../client/src-tauri/src/sysservice.rs"]
